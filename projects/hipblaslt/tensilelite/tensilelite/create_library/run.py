@@ -1127,7 +1127,7 @@ def _writeBenchmarkSource(writer, data, options, splitGSU, asmDir, irPath, kerne
     result = processKernelSource(writer, data, options, splitGSU, kernel, **irKwargs)
     try:
         if not result.err:
-            writeAssembly(asmDir, result, irPath=irPath)
+            writeAssembly(asmDir, result, **irKwargs)
         return result._replace(src=None, header=None)
     finally:
         del result
@@ -1276,7 +1276,11 @@ def writeSolutionsAndKernelsTCL(
         **({} if irOutputPath is None else {"irPath": irOutputPath}),
     )
 
-    unaryWriteAssembly = functools.partial(writeAssembly, assemblyTmpPath, irPath=irOutputPath)
+    # Same rule as the processKernelSource partial above: with no dump requested the call keeps
+    # exactly the arguments it always had.
+    unaryWriteAssembly = functools.partial(
+        writeAssembly, assemblyTmpPath, **({} if irOutputPath is None else {"irPath": irOutputPath})
+    )
     def compose(assemble, unaryWriteAssembly, unaryProcessKernelSource):
         def composed_function(kernel):
             processed_kernel = unaryProcessKernelSource(kernel)
