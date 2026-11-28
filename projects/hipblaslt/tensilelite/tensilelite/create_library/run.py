@@ -488,19 +488,24 @@ def _emitKernel(kernelWriterAssembly, splitGSU, kernel, compress=False,
     """Run codegen on a single kernel after rocisa state has been set up."""
     _assertCorrectBackendForKernel(kernel)
     asmFilename = getKernelFileBase(splitGSU, kernel)
+    verifyOnly = bool(globalParameters.get("LoopModelIRVerifyOnly", False))
     try:
-        err, src = kernelWriterAssembly.getSourceFileString(kernel)
+        if verifyOnly:
+            err = kernelWriterAssembly.verifyLoopModel(kernel)
+            src = ""
+        else:
+            err, src = kernelWriterAssembly.getSourceFileString(kernel)
     except Exception:
         _writeFailedLoopModelDumps(kernelWriterAssembly, kernel, asmFilename, irPath)
         raise
     if compress:
         src = memCompress(src)
-    header = kernelWriterAssembly.getHeaderFileString(kernel)
+    header = "" if verifyOnly else kernelWriterAssembly.getHeaderFileString(kernel)
     objFilename = kernel._state.get("codeObjectFile", None)
     pgr = int(kernel["PrefetchGlobalRead"])
     customKernelDef = kernel._state.get("CustomKernel", None)
     cuocc = kernel["CUOccupancy"]
-    if cuocc <= 0 and getVerbosity() >= 2:
+    if not verifyOnly and cuocc <= 0 and getVerbosity() >= 2:
         print2(
             f"[codegen] CUOccupancy={cuocc} (<=0) after codegen for kernel {asmFilename}; "
             f"runtime will clamp to 1."
@@ -1086,6 +1091,14 @@ def finishSolutionsAndKernels(build: BenchmarkKernelBuild):
         passPostKernelInfoToSolution(
             asmResults, asmKernels, solutions, splitGSU
         )
+
+    if globalParameters.get("LoopModelIRVerifyOnly", False):
+        if not build.generateSourcesAndExit:
+            raise RuntimeError(
+                "LoopModelIRVerifyOnly requires GenerateSourcesAndExit=True"
+            )
+        build.asmResults = None
+        return codeObjectFiles, numKernels
 
     # assemble goes to the pool workers: it must not refer to build (helperBuild is a Future).
     def assemble(ret):
