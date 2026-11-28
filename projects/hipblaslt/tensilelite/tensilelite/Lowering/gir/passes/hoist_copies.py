@@ -7,6 +7,8 @@ in the wmma stream its own consumer reaches.
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 from ..nodes import Mma, Move
 from ..analyses.frame_hazards import SchedulingFrameHazards, RAW
 from ..analyses.reg_hazards import RegHazards
@@ -262,9 +264,26 @@ class HoistCopiesPass(Pass):
     def run(self, prog, am):
         def apply(*, copies, reads):
             lds, reg = am.get(SchedulingFrameHazards(), prog), am.get(RegHazards(), prog)
+
+            def by_block(hazards):
+                indexed = defaultdict(list)
+                for hazard in hazards:
+                    indexed[hazard.producer.block].append(hazard)
+                    if hazard.consumer.block != hazard.producer.block:
+                        indexed[hazard.consumer.block].append(hazard)
+                return indexed
+
+            lds_by_block, reg_by_block = by_block(lds), by_block(reg)
             moved = False
             for blk in prog.blocks.values():
-                order = hoisted(blk, lds, reg, self.group, reads, copies)
+                order = hoisted(
+                    blk,
+                    lds_by_block.get(blk.label, ()),
+                    reg_by_block.get(blk.label, ()),
+                    self.group,
+                    reads,
+                    copies,
+                )
                 if order is not None:
                     blk.body[:] = order
                     moved = True

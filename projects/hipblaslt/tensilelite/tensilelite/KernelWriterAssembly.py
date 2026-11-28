@@ -127,8 +127,8 @@ from .Common.RegisterPool import RegisterPool, allocTmpGpr, allocTmpGprList, tmp
 from .Components.WorkGroupMappingAlgos import DefaultWGM, wgmXCC, SpaceFillingCurveWalk, \
   FusedA2AWgRemap, clusterRemapEnabled
 
-from .KernelWriter import KernelWriter, ABMatrixInfo
-from .SolutionStructs.Naming import getKernelFileBase
+from .KernelWriter import KernelWriter, ABMatrixInfo, StateValues
+from .SolutionStructs.Naming import getKernelFileBase, getKernelNameMin
 from .Toolchain.Component import Assembler
 
 import rocisa.instruction as _rocisaInstr
@@ -234,7 +234,10 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems
 from .Components.LoopModel.Program import loopModelGirProgram
-from .Components.LoopModel.Registers import operandNumVgprBuffer
+from .Components.LoopModel.Registers import (
+  loopModelRegBuffers, loopModelRegisterLayout, loopModelValuRegs,
+  operandNumVgprBuffer, operandValuPuVaVg,
+)
 from .Components.LoopModel.TdmRegion import tdmDescriptorEnableGir, tdmGirIsIter, \
     tdmIncrementGir, tdmLoadRegionGir, tdmMaskShortMembers, tdmRegionIncrementGir, \
     tdmSplitDim1ForRegion
@@ -296,6 +299,62 @@ class KernelWriterAssembly(KernelWriter):
     # initTDMDescriptorWaveSeparated); reset per kernel in getSourceFileString
     self._tfSplitDefer = None
     self._tfSplitPending = []
+
+  def verifyLoopModel(self, kernel) -> int:
+    """Run the exact initialized LoopModel pipeline without emitting assembly."""
+    try:
+      if not kernel.get("UseLoopModel", False):
+        raise RuntimeError("LoopModelIRVerifyOnly requires UseLoopModel=True")
+      problemType = kernel.get("ProblemType", {})
+      # The exhaustive MX sweep needs only the target facts and register layout consumed below.
+      # Keep every path whose initialization has extra semantics on the ordinary full initializer.
+      needsFullInit = (
+        kernel.get("UseSubtileImpl", False)
+        or isPersistent(kernel)
+        or not (problemType.get("MXBlockA", 0) and problemType.get("MXBlockB", 0))
+        or problemType.get("Sparse", 0)
+        or kernel.get("ConvertAfterDS", False)
+        or any(kernel.get("DirectToVgpr" + tc, False)
+               for tc in ("A", "B", "MXSA", "MXSB", "SparseMetadata"))
+      )
+      if needsFullInit:
+        self._initKernel(kernel, {}, {})
+      else:
+        version = tuple(kernel["ISA"])
+        ti = rocIsa.getInstance()
+        ti.setKernel(version, kernel["WavefrontSize"])
+        self.states = StateValues(
+          version=version,
+          kernel=kernel,
+          kernelName=getKernelNameMin(kernel, self.debugConfig.splitGSU),
+        )
+        self.states.asmCaps = ti.getAsmCaps()
+        self.states.archCaps = ti.getArchCaps()
+        self.states.regCaps = ti.getRegCaps()
+        self.states.IncLdsBufSwitch = kernel["NumLdsBlk"] >= 3
+        self.states.packDTVA = self.states.packDTVB = False
+        self.states.convDTVA = self.states.convDTVB = False
+        self.states.loopModelRegBufferWidths = loopModelRegBuffers(self, kernel)
+        self.states.loopModelValuVgprs = loopModelValuRegs(self, kernel)
+        self.states.loopModelRegisterLayout = loopModelRegisterLayout(self, kernel)
+        operands = [
+          ("A", problemType["MacDataTypeA"].numBytes(), "numVgprBufferA"),
+          ("B", problemType["MacDataTypeB"].numBytes(), "numVgprBufferB"),
+        ]
+        if problemType["MXBlockA"]:
+          operands.append(("MXSA", None, "numVgprBufferMXSA"))
+        if problemType["MXBlockB"]:
+          operands.append(("MXSB", None, "numVgprBufferMXSB"))
+        self.states.loopModelValuAlloc = {}
+        for tc, bpe, bufferName in operands:
+          allocation = operandValuPuVaVg(self, kernel, tc, bpe)
+          setattr(self.states, bufferName, allocation.va)
+          self.states.loopModelValuAlloc[tc] = allocation
+      loopModelGirProgram(self, kernel)
+      return 0
+    except RuntimeError as e:
+      printWarning(f"Failed to verify LoopModel IR for {kernel}: {e}")
+      return -2
 
   def _getCustomKernelSource(self, kernel, customKernelDirectory=None):
     kernelName = getKernelFileBase(self.debugConfig.splitGSU, kernel)

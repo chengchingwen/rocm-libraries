@@ -271,6 +271,7 @@ globalParameters["AsanBuild"] = False  # build with asan
 globalParameters["KeepBuildTmp"] = False  # If true, do not remove artifacts in build_tmp
 globalParameters["OutputLoopIR"] = False  # If true, also dump the LoopModel θ-IR to a sibling ir/ dir
 globalParameters["LoopModelIRVerify"] = False  # Set True for verifying LoopModel IR.
+globalParameters["LoopModelIRVerifyOnly"] = False  # Verify LoopModel IR without emitting assembly.
 globalParameters["GIRScheduleDumpPath"] = ""  # Directory for editable per-kernel GIR schedules.
 globalParameters["GIRScheduleLoadPath"] = ""  # Directory containing edited GIR schedules.
 
@@ -1115,6 +1116,12 @@ def assignGlobalParameters(config, isaInfoMap: Dict[IsaVersion, IsaInfo]):
 
     if "LoopModelIRVerify" in config:
         globalParameters["LoopModelIRVerify"] = config["LoopModelIRVerify"]
+
+    if "LoopModelIRVerifyOnly" in config:
+        globalParameters["LoopModelIRVerifyOnly"] = config["LoopModelIRVerifyOnly"]
+
+    if globalParameters["LoopModelIRVerifyOnly"]:
+        globalParameters["LoopModelIRVerify"] = True
 
     dumpSchedule = config.get("GIRScheduleDumpPath", "")
     loadSchedule = config.get("GIRScheduleLoadPath", "")

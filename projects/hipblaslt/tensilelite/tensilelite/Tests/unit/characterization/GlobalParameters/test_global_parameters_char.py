@@ -148,6 +148,13 @@ def test_assign_global_parameters_loop_model_overrides(isolate_globals, isa_info
     assert GP.globalParameters["LoopModelIRVerify"] is True
 
 
+def test_loop_model_verify_only_implies_verification(isolate_globals, isa_info_map, monkeypatch):
+    _set_rocm_version(monkeypatch)
+    GP.assignGlobalParameters({"LoopModelIRVerifyOnly": True}, isa_info_map)
+    assert GP.globalParameters["LoopModelIRVerifyOnly"] is True
+    assert GP.globalParameters["LoopModelIRVerify"] is True
+
+
 def test_assign_global_parameters_gir_schedule_paths_are_exclusive(
         isolate_globals, isa_info_map, monkeypatch, tmp_path):
     """Dumping and loading one schedule at once has no defined order; it is refused."""
