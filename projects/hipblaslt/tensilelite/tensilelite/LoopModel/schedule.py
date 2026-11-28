@@ -18,9 +18,9 @@ from .traversal import (CLOBBER, axis_strides,
                         reloads_whole_set, requested_read_ahead, ring_slot,
                         transfer_extents)
 
-def _placeable_read_ahead(theta, operand, depths) -> int:
+def _placeable_read_ahead(theta, operand, _depths) -> int:
     """The requested lead; physical occupancy controls placement, not realization."""
-    return requested_read_ahead(theta, operand, depths)
+    return requested_read_ahead(theta, operand)
 
 def copy_must_be_first(theta, operand, depths, plans=None):
     plans = Schedule(theta, depths) if plans is None else plans

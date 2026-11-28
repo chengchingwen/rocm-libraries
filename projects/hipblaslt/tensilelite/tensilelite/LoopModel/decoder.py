@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 import heapq
 import itertools
 
@@ -639,6 +639,7 @@ class _Decoder:
         )
         self._read_cache = {}
         self._compute_cache = None
+        self._register_occurrence_cache = {}
 
     def _declare_axes(self):
         runtime = 0
@@ -1860,6 +1861,20 @@ class _Decoder:
     ):
         descriptor = self.theta.op(tile.operand.name)
         coordinate = self._tile_coordinate(tile)
+        bindings = {
+            getattr(axis, "name", axis): int(value)
+            for axis, value in (placement_environment or {}).items()
+        }
+        cache_key = (
+            descriptor.name,
+            tuple(sorted(coordinate.items())),
+            tuple(sorted(bindings.items())),
+            int(prefetch_steps),
+            tuple(groups or ()),
+        )
+        cached = self._register_occurrence_cache.get(cache_key)
+        if cached is not None:
+            return cached
         labels = tuple(descriptor.fragment.groups()) or ("g0",)
         group_number = geometry.group_index(self.theta, descriptor, coordinate)
         group_number = min(max(0, int(group_number)), len(labels) - 1)
@@ -1876,7 +1891,6 @@ class _Decoder:
                 plans=self.schedule,
             )
             expression = slots[0][1]
-            bindings = dict(placement_environment or {})
             for axis in expression.free_axes():
                 value = bindings.get(axis, bindings.get(axis.name, 0))
                 bindings[axis] = value
@@ -1898,7 +1912,9 @@ class _Decoder:
             int(coordinate.get(outer, 0)),
             tuple((name, int(coordinate.get(name, 0))) for name in varying),
         )
-        return (descriptor.name, group, int(slot), int(unit)), value, ordinal
+        occurrence = (descriptor.name, group, int(slot), int(unit)), value, ordinal
+        self._register_occurrence_cache[cache_key] = occurrence
+        return occurrence
 
     def _schedule_refill_run(self, operations):
         """Stable occurrence schedule satisfying physical-register RAW/WAR edges."""
@@ -1926,6 +1942,8 @@ class _Decoder:
         reads = []
         resident = {}
         previous_output = {}
+        compute_predecessor = {}
+        requirements = defaultdict(list)
         wrap_edges = set()
         hard_edges = set()
 
@@ -1945,6 +1963,7 @@ class _Decoder:
                         continue
                     key, value, ordinal = self._register_occurrence(tile)
                     users[key][value].append(index)
+                    requirements[index].append((key, value))
                     ordinals[key][value] = ordinal
                     resident.setdefault(key, value)
                 output = operation.writes[0] if operation.writes else None
@@ -1953,6 +1972,7 @@ class _Decoder:
                     output_key = tuple(sorted(coordinate.items()))
                     if output_key in previous_output:
                         add_edge(previous_output[output_key], index)
+                        compute_predecessor[index] = previous_output[output_key]
                     previous_output[output_key] = index
             elif isinstance(operation, Movement) and operation.op is DS_LOAD:
                 definitions = []
@@ -1999,14 +2019,13 @@ class _Decoder:
                    for flat in [[position for positions in values.values()
                                  for position in positions]]
                    if flat}
-        if not carried and not any(
+        program_order_has_no_apparent_hazard = not carried and not any(
             span[0] < read_index < span[1]
             for read_index, definitions in reads
             for key, _value, _ordinal, _old_value in definitions
             for span in [span_of.get(key)]
             if span
-        ):
-            return None
+        )
 
         for user, read_index in carried:
             add_edge(user, read_index)
@@ -2050,6 +2069,201 @@ class _Decoder:
                     key_reads, key_reads[1:]):
                 add_edge(left, right)
 
+        read_definitions = dict(reads)
+        requirements = {
+            index: tuple(dict.fromkeys(values))
+            for index, values in requirements.items()
+        }
+        read_writes = {}
+        for read_index, definitions in reads:
+            writes = defaultdict(set)
+            for key, value, _ordinal, _old_value in definitions:
+                writes[key].add(value)
+            read_writes[read_index] = {
+                key: frozenset(values) for key, values in writes.items()
+            }
+
+        def entry_state():
+            state = {}
+            for key, values in users.items():
+                entering = []
+                for value, value_users in values.items():
+                    if not value_users:
+                        continue
+                    first_user = min(value_users)
+                    defining_read = define_index.get((key, value))
+                    if defining_read is None or defining_read > first_user:
+                        entering.append((first_user, value))
+                if not entering:
+                    continue
+                _first, seed = min(entering, key=lambda item: item[0])
+                descriptor = self.theta.op(key[0])
+                coverage = descriptor.trajectory.fragment_fill.coverage
+                if coverage is None:
+                    state[key] = frozenset((seed,))
+                    continue
+                seed_trip, seed_coord = seed
+                seed_carrier = geometry.coverage_carrier_of(
+                    self.theta, descriptor, coverage, dict(seed_coord))
+                state[key] = frozenset(
+                    value for _position, value in entering
+                    if value[0] == seed_trip
+                    and geometry.coverage_carrier_of(
+                        self.theta, descriptor, coverage, dict(value[1]))
+                    == seed_carrier
+                )
+            return state
+
+        def order_reads_own_values(order):
+            state = entry_state()
+            for index in order:
+                if index in read_writes:
+                    state.update(read_writes[index])
+                elif isinstance(operations[index], Compute):
+                    if any(
+                        value not in state.get(key, ())
+                        for key, value in requirements[index]
+                    ):
+                        return False
+            return True
+
+        if (
+            program_order_has_no_apparent_hazard
+            and order_reads_own_values(range(len(operations)))
+        ):
+            return None
+
+        def stateful_order():
+            """Find a value-safe order one register-fill transition at a time."""
+            all_computes = frozenset(
+                index for index, operation in enumerate(operations)
+                if isinstance(operation, Compute)
+            )
+
+            producers = defaultdict(list)
+            for read_index, writes in read_writes.items():
+                for key, values in writes.items():
+                    for value in values:
+                        producers[(key, value)].append(read_index)
+
+            def freeze(state):
+                return tuple(sorted(
+                    (key, tuple(sorted(values))) for key, values in state.items()
+                ))
+
+            def thaw(frozen):
+                return {key: frozenset(values) for key, values in frozen}
+
+            @lru_cache(maxsize=None)
+            def search(pending_reads, pending_computes, frozen_state):
+                pending_reads = frozenset(pending_reads)
+                pending_computes = frozenset(pending_computes)
+                state = thaw(frozen_state)
+                emitted = all_computes - pending_computes
+
+                prefix = []
+                while True:
+                    ready = [
+                        index for index in pending_computes
+                        if compute_predecessor.get(index) in emitted
+                        or index not in compute_predecessor
+                        if all(value in state.get(key, ())
+                               for key, value in requirements[index])
+                    ]
+                    if not ready:
+                        break
+                    index = min(ready)
+                    prefix.append(index)
+                    emitted = emitted | {index}
+                    pending_computes = pending_computes - {index}
+
+                if not pending_computes:
+                    return tuple(prefix) + tuple(sorted(pending_reads))
+
+                consumers = sorted(
+                    index for index in pending_computes
+                    if compute_predecessor.get(index) in emitted
+                    or index not in compute_predecessor
+                )
+                missing = {
+                    need
+                    for consumer in consumers
+                    for need in requirements[consumer]
+                    if need[1] not in state.get(need[0], ())
+                }
+                candidates = {
+                    read_index
+                    for need in missing
+                    for read_index in producers.get(need, ())
+                    if read_index in pending_reads
+                }
+                # Reads with identical physical writes are interchangeable in this state model.
+                # Retain one representative so restoring copies do not multiply the search.
+                by_signature = {}
+                for read_index in sorted(candidates):
+                    signature = tuple(sorted(read_writes[read_index].items()))
+                    by_signature.setdefault(signature, read_index)
+
+                branches = {}
+                for read_index in by_signature.values():
+                    trial = dict(state)
+                    clobbered = set()
+                    for key, values in read_writes[read_index].items():
+                        held = trial.get(key, frozenset())
+                        clobbered.update((key, value) for value in held - values)
+                        trial[key] = values
+
+                    restorable = 0
+                    legal = True
+                    for key, value in clobbered:
+                        if not any(index in pending_computes
+                                   for index in users[key].get(value, ())):
+                            continue
+                        restores = [
+                            index for index in producers.get((key, value), ())
+                            if index in pending_reads and index != read_index
+                        ]
+                        if not restores:
+                            legal = False
+                            break
+                        restorable += 1
+                    if not legal:
+                        continue
+
+                    newly_ready = sum(
+                        1 for index in consumers
+                        if all(value in trial.get(key, ())
+                               for key, value in requirements[index])
+                    )
+                    score = (
+                        restorable,
+                        -newly_ready,
+                        len(read_writes[read_index]),
+                        read_index,
+                    )
+                    branches.setdefault(
+                        (read_index, freeze(trial)),
+                        score,
+                    )
+
+                for (read_index, trial), _score in sorted(
+                    branches.items(), key=lambda item: item[1]
+                ):
+                    suffix = search(
+                        pending_reads - {read_index},
+                        pending_computes,
+                        trial,
+                    )
+                    if suffix is not None:
+                        return tuple(prefix) + (read_index,) + suffix
+                return None
+
+            return search(
+                frozenset(read_definitions),
+                all_computes,
+                freeze(entry_state()),
+            )
+
         indegree = [0] * len(operations)
         for source in range(len(operations)):
             for target in edges[source]:
@@ -2091,7 +2305,6 @@ class _Decoder:
                         heapq.heappush(ready, (priority, target))
         if len(ordered) != len(operations):
             ordered = list(range(len(units)))
-            changed = False
             while True:
                 positions = {
                     operation_index: position
@@ -2116,14 +2329,17 @@ class _Decoder:
                         continue
                     ordered.pop(read_position)
                     ordered.insert(last_use, read_index)
-                    changed = deferred = True
+                    deferred = True
                     break
                 if not deferred:
                     break
-            return (
-                tuple(units[index] for index in ordered)
-                if changed else None
-            )
+        if not order_reads_own_values(ordered):
+            repaired = stateful_order()
+            if repaired is None:
+                raise RuntimeError(
+                    "no value-safe refill schedule for this LoopOrder and register-ring shape"
+                )
+            ordered = list(repaired)
         return (
             None
             if ordered == list(range(len(units)))

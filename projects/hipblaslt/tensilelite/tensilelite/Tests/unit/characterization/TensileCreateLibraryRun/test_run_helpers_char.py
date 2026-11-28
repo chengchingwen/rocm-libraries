@@ -49,6 +49,38 @@ def test_kernel_min_result_fields():
     assert (r.err, r.cuoccupancy, r.pgr, r.mathclk) == (1, 4, 5, 6)
 
 
+def test_verify_only_emits_no_assembly_source(monkeypatch):
+    class _Kernel(dict):
+        pass
+
+    kernel = _Kernel(
+        UseLoopModel=True,
+        ISA=[12, 5, 0],
+        WavefrontSize=32,
+        CUOccupancy=-1,
+        PrefetchGlobalRead=2,
+        MathClocksUnrolledLoop=0,
+    )
+    kernel._state = {}
+    calls = []
+    writer = SimpleNamespace(
+        verifyLoopModel=lambda actual: calls.append(actual) or 0,
+        getSourceFileString=lambda _kernel: pytest.fail("assembly source was emitted"),
+        getHeaderFileString=lambda _kernel: pytest.fail("assembly header was emitted"),
+    )
+    monkeypatch.setitem(M.globalParameters, "LoopModelIRVerifyOnly", True)
+    monkeypatch.setitem(M.globalParameters, "OutputLoopIR", False)
+    monkeypatch.setattr(M, "_assertCorrectBackendForKernel", lambda _kernel: None)
+    monkeypatch.setattr(M, "getKernelFileBase", lambda _split, _kernel: "verified")
+
+    result = M._emitKernel(writer, False, kernel)
+
+    assert calls == [kernel]
+    assert result.err == 0
+    assert result.src == ""
+    assert result.header == ""
+
+
 # ---------------------------------------------------------------------------
 # _stinky_asm_verify_wanted / _stinky_out
 # ---------------------------------------------------------------------------
