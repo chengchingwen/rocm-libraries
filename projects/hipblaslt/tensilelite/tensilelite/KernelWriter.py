@@ -12741,7 +12741,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
             keptItems.append(item)
           elif isinstance(item, SBarrier) \
                and "-3" not in str(item).split("//", 1)[0] \
-               and "single-loop PGR bypass sync" not in str(item):
+               and "PGR bypass sync" not in item.comment:
+            # The PGR bypass syncs are escape barriers, not LDS fences, so GIR does not own
+            # them: keep both the single-loop and the loop-skip one. Matched on the comment
+            # attribute, since str() drops comments under --disable-asm-comments.
             removedCount += 1
             continue
           else:
