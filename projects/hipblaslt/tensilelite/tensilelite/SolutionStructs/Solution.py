@@ -7942,6 +7942,13 @@ class Solution(collections.abc.Mapping):
           reject(state, printRejectionReason, "TDMPlusLdsBuf is not supported with ScheduleIterAlg != 0")
           return
         state["TDMPlusLdsBuf"] = 0
+      # Auto is off outside the loop model. -1 is truthy, so the numLdsBlk assignment below
+      # already reads the unresolved value as "on" and takes a third buffer that nothing on
+      # the legacy path asked for -- it then collides with rules placing exactly two, such as
+      # segPairedReason. Only UseLoopModel models a ring of any depth, so only it opts in.
+      # An explicit TDMPlusLdsBuf=1 is a stated choice and is left alone on both paths.
+      if state["TDMPlusLdsBuf"] == -1 and not state.get("UseLoopModel", False):
+        state["TDMPlusLdsBuf"] = 0
 
     if decouplePGR and state["1LDSBuffer"] == -1:
       # Resolve before a later rule can force 1LDSBuffer=1 over the per-tensor layout.
