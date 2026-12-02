@@ -467,6 +467,7 @@ _CLASSIC_KERNEL_BASE = {
     "GuaranteeNoPartialA": False,
     "GuaranteeNoPartialB": False,
     "HalfPLR": 0,
+    "_HalfPLR": 0,
     "NoTailLoop": False,
     "PrefetchGlobalRead": 2,
     "PrefetchGL2": 0,
@@ -519,11 +520,14 @@ def _setup_new_tile_tdm_kernel(prefetch_across_persistent=1, **overrides):
 
 def _pap_wrapper_kernel(**overrides):
     overrides.setdefault("TileProcessingStrategy", "StreamK")
-    return _classic_kernel(
+    kernel = _classic_kernel(
         PrefetchAcrossPersistent=1,
         SpaceFillingAlgo=[],
         **overrides,
     )
+    # Off UseLoopModel the derived value is the request; the scaffold reads the former.
+    kernel["_HalfPLR"] = kernel["HalfPLR"]
+    return kernel
 
 
 def _tensor_parameters(*, with_mx=False, with_metadata=False):

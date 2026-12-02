@@ -1112,7 +1112,7 @@ def tailFoldable(state):
     or state["PrefetchGlobalRead"] not in (1, 2)
     # PGR1 without a NoLoadLoop and without HalfPLR's TDM disable loads one k-tile past K (its TDM kernel does
     # not assemble on develop either: the last-iteration SrdA/SrdB limit write)
-    or (state["SuppressNoLoadLoop"] and not state["HalfPLR"])
+    or (state["SuppressNoLoadLoop"] and not state["_HalfPLR"])
     or du & (du - 1) != 0
     # one wave holds one descriptor per tensor (MX scales fold on the wave-separated sets only)
     or (not tdmWaveSeparated(state) and (state.get("NumWaves", 1) != 1 or isMX))
@@ -1393,7 +1393,9 @@ class Solution(collections.abc.Mapping):
 
     # The traversal order is only meaningful on the LoopModel path.  Naming a non-default one off
     # that path is a no-op that would spawn redundant, mis-deduped baseline kernels, so reject it.
-    if (int(state.get("WmmaInnerOrder", 1) or 1) != 1
+    # -1 is "derive", not a stated order, and off this path it derives to the only value that
+    # was ever reachable here.
+    if (int(state.get("WmmaInnerOrder", -1) or -1) not in (-1, 1)
         or int(state.get("WmmaOuterOrder", 0) or 0) != 0) \
         and not state.get("UseLoopModel", False):
       reject(state, printRejectionReason,
@@ -1479,13 +1481,8 @@ class Solution(collections.abc.Mapping):
         # The metadata LAYOUT gates (enableTDMMetadata, the unroll-major image) are derived
         # later; they are checked beside UseLoopModel's other read-path gate.
 
-      if state["HalfPLR"]:
-        reject(state, printRejectionReason,
-               "UseLoopModel does not support HalfPLR: under theta `VgprGroup` IS the prefetch "
-               "unit, so halving it also halves what PrefetchLocalRead counts and HalfPLR's own "
-               "PLR==1 requirement no longer describes the same schedule.  Say the shape "
-               "directly -- VgprGroupA/B=2 with VgprAllocA/B=3 is HalfPLR's 1.5 buffers.")
-        return
+      # HalfPLR is not rejected: `halfPlrLoopModelDials` already spent it on the halved
+      # operand's PrefetchLocalRead/VgprGroup/VgprAlloc, so it reads 0 from here on.
 
       if (state.get("UseSubtileImpl", False) or
           state["InnerUnroll"] != 1 or
@@ -3049,6 +3046,16 @@ class Solution(collections.abc.Mapping):
         state.pop(Solution.DCP_LDS_CAPACITY_REFUSED, None)
       return
 
+    # Below the dispatcher above, so this runs once per attempt, on pristine input.
+    # Legacy HalfPLR is hand-emitted: the read split, the three register groups, its own tail
+    # fixup. UseLoopModel derives the same shape from the dials, so `_HalfPLR` -- what the
+    # emitter branches on -- is 0 there. `HalfPLR` keeps the request, and so does the name.
+    if Solution.halfPlrLoopModelDials(state, printRejectionReason):
+      return
+    state["_HalfPLR"] = 0 if state.get("UseLoopModel", False) else int(state["HalfPLR"])
+    state["HalfPLRA"] = bool(state["_HalfPLR"] & 0x01)
+    state["HalfPLRB"] = bool(state["_HalfPLR"] & 0x02)
+
     isa = tuple(state["ISA"])
 
     if state["WavefrontSize"] == -1:
@@ -3479,7 +3486,7 @@ class Solution(collections.abc.Mapping):
         # paths are validated in their own blocks. Only an explicitly requested
         # SuppressNoLoadLoop is visible here, and HalfPLR is exempted so that
         # asking for it twice is not an error.
-        if state.get("SuppressNoLoadLoop", False) and not state["HalfPLR"]:
+        if state.get("SuppressNoLoadLoop", False) and not state["_HalfPLR"]:
           reject(state, printRejectionReason, "PrefetchAcrossPersistent NLL path requires NoLoadLoop if not using HalfPLR")
         if state["ProblemType"]["Sparse"]:
           reject(state, printRejectionReason, "PrefetchAcrossPersistent NLL path not supported with sparse")
@@ -4731,13 +4738,10 @@ class Solution(collections.abc.Mapping):
     _savedVWA = state["VectorWidthA"]
     _savedVWB = state["VectorWidthB"]
 
-    halfPLR: int = state["HalfPLR"]
-    state["HalfPLRA"] = bool(halfPLR & 0x01)
-    state["HalfPLRB"] = bool(halfPLR & 0x02)
-
     # Save the inputs before the first DepthU attempt.
     # Start each interleave attempt from a fresh copy of those inputs.
     layoutInputs = None
+
     while True:
       for backup in backupValues:
         state[backup[0]] = backup[1]
@@ -5283,6 +5287,83 @@ class Solution(collections.abc.Mapping):
            "with _WaveTileContiguousA=False")
     return baseline, baseOutput
 
+  ########################################
+  @staticmethod
+  def halfPlrSpelled(vg, plr, va) -> bool:
+    """Do these three dials say "half a prefetch unit per buffer, plus the extra half"?
+
+    ONLY what the forward rule could have written: it doubles the global count, so an odd one is
+    some other ring and halving it back would not round-trip.
+    """
+    return vg == 2 and plr is not None and plr >= 0 and plr % 2 == 0 and va == plr + 1
+
+  ########################################
+  @staticmethod
+  def halfPlrLoopModelDials(state, printRejectionReason) -> bool:
+    """Write the halved operand's dials, in the order the three of them depend on each other.
+
+    VgprGroup is the half, so it must be 2 -- derived here or stated as 2, anything else is a
+    contradiction.  PrefetchLocalRead derives from the global one and is then OVERWRITTEN at
+    VG times that, because PLR counts buffers and a half-size buffer needs twice as many to
+    hold the same read-ahead.  VgprAlloc is the overwritten count plus one, the extra "half".
+    A stated VgprAlloc is used when it agrees and rejected when it does not.
+
+    HALFPLR IS FINAL WHEN THIS RETURNS.  `WmmaInnerOrder` derives from it, and the nest decides
+    the LDS layout, so the bit cannot still be moving when anything reads it: the reverse mark
+    happens HERE, off the dials as stated plus the one value a bare `VgprGroup=2` will derive
+    to, rather than after `Registers.calculate`.
+    """
+    if not state.get("UseLoopModel", False):
+      return False
+    halfPlr = int(state["HalfPLR"])
+    globalPlr = max(0, int(state["PrefetchLocalRead"]))
+    plr = 2 * globalPlr
+    for bit, side in ((0x01, "A"), (0x02, "B")):
+      vgName, plrName, vaName = "VgprGroup" + side, "PrefetchLocalRead" + side, "VgprAlloc" + side
+      # PrefetchLocalRead{A,B}=0 is a real value, so test against -1 rather than falsiness.
+      def _stated(name):
+        value = state.get(name)
+        return None if value is None or int(value) == -1 else int(value)
+      if halfPlr & bit:
+        if _stated(vgName) not in (None, 2):
+          return reject(state, printRejectionReason,
+                        "HalfPLR=%u halves %s, which is VgprGroup%s=2; got %d"
+                        % (halfPlr, side, side, _stated(vgName)))
+        if _stated(vaName) not in (None, plr + 1):
+          return reject(state, printRejectionReason,
+                        "HalfPLR=%u gives %s VgprAlloc%s=%d (PrefetchLocalRead%s=%d plus the "
+                        "half); got %d"
+                        % (halfPlr, side, side, plr + 1, side, plr, _stated(vaName)))
+        state[vgName], state[plrName], state[vaName] = 2, plr, plr + 1
+      else:
+        # An auto PrefetchLocalRead<side> takes the global count, so the half is readable now:
+        # VgprGroup is only ever 2 because it was STATED (it derives to 1).
+        elected = _stated(plrName)
+        elected = globalPlr if elected is None else elected
+        if Solution.halfPlrSpelled(_stated(vgName), elected, _stated(vaName)):
+          state["HalfPLR"] |= bit
+    return False
+
+  ########################################
+  @staticmethod
+  def halfPlrRestoreGlobalPlr(state) -> None:
+    """Put the global PrefetchLocalRead back after `Registers.calculate` raised it.
+
+    It raises the global count to the largest per-operand one, which for a halved operand is the
+    DOUBLED one, so the kernel would state a read-ahead nobody asked for.  READ-ONLY on HalfPLR:
+    the bit is already final (`halfPlrLoopModelDials`), because `WmmaInnerOrder` derived from it
+    long before this point.
+    """
+    if not state.get("UseLoopModel", False):
+      return
+    halfPlr = int(state["HalfPLR"])
+    halved = [int(state.get("PrefetchLocalRead" + side, -1) or -1)
+              for bit, side in ((0x01, "A"), (0x02, "B")) if halfPlr & bit]
+    halved = [plr for plr in halved if plr >= 0 and plr % 2 == 0]
+    if halved:
+      state["PrefetchLocalRead"] = min(halved) // 2
+
+  ########################################
   @staticmethod
   def depthUIteration(
       state,
@@ -6186,7 +6267,7 @@ class Solution(collections.abc.Mapping):
                 state["LocalReadVectorWidthA"] //= 2
             # HalfPLR has room for one local-read iteration in each of its
             # two active half-blocks; do not coalesce multiple iterations.
-            if state["HalfPLR"] & 0x01:
+            if state["_HalfPLR"] & 0x01:
               state["LocalReadVectorWidthA"] = min(
                 state["LocalReadVectorWidthA"], state["MIInputPerThreadA"])
 
@@ -6226,7 +6307,7 @@ class Solution(collections.abc.Mapping):
                 # if only have 1 iteration with wider local read, reduce LRVW to have better scheduling (at least 2 iterations)
                 state["LocalReadVectorWidthB"] //= 2
             # See the HalfPLR A-side restriction above.
-            if state["HalfPLR"] & 0x02:
+            if state["_HalfPLR"] & 0x02:
               state["LocalReadVectorWidthB"] = min(
                 state["LocalReadVectorWidthB"], state["MIInputPerThreadB"])
 
@@ -8489,7 +8570,7 @@ class Solution(collections.abc.Mapping):
 
     # HalfPLR disables pointer expansion; resolve this before choosing the paired
     # layout so rotation on/off uses the same buffering policy.
-    if state["HalfPLR"]:
+    if state["_HalfPLR"]:
       state["ExpandPointerSwap"] = False
 
     # Resolve paired placement before LDS occupancy, epilogue reuse and MaxLDS checks.
@@ -9022,7 +9103,7 @@ class Solution(collections.abc.Mapping):
     if state["LoopIters"] < 1:
       reject(state, printRejectionReason, "LoopIters need to greater than 0")
       return
-    if state["HalfPLR"] and state["LoopIters"] == 1:
+    if state["_HalfPLR"] and state["LoopIters"] == 1:
       reject(state, printRejectionReason, "HalfPLR only supports LoopIters > 1")
       return
 
@@ -9055,6 +9136,8 @@ class Solution(collections.abc.Mapping):
       except (RuntimeError, ValueError) as error:
         reject(state, printRejectionReason, str(error))
         return
+      # HalfPLR was decided before the nest derived from it; this only undoes the raise.
+      Solution.halfPlrRestoreGlobalPlr(state)
     if not state["EnableMatrixInstruction"]:
       state["ClusterLocalRead"] = 0
       # dot2: allow PLR=1
@@ -9189,7 +9272,7 @@ class Solution(collections.abc.Mapping):
     # HalfPLR forces ClusterLocalRead=0. That has to land before the wider
     # local-read check below, which treats ClusterLocalRead as a legal way to
     # support LocalReadVectorWidth > MIInputPerThread.
-    if state["HalfPLR"]:
+    if state["_HalfPLR"]:
       state["ClusterLocalRead"] = 0
       for _tc in ("A", "B"):
         if "ClusterLocalRead" + _tc in state:

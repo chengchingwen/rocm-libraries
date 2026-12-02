@@ -72,7 +72,7 @@ _BASE = {
     "MIWaveTile": [2, 2], "MIWaveGroup": [1, 1],
     "MIBlock": [16, 16, 32, 1, 1, 1, 1, 1],
     "DepthU": 64, "WavefrontSize": 32,
-    "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1, "HalfPLR": 0,
+    "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1, "HalfPLR": 0, "_HalfPLR": 0,
     "ProblemType": {"DataType": _Bytes(2), "DestDataType": _Bytes(2),
                     "ComputeDataType": _Bytes(4), "TransposeA": False, "TransposeB": True},
     "LoopOrder": "KMN", "NumLdsBlk": 2, "1LDSBuffer": -1,
@@ -831,7 +831,7 @@ def test_the_covering_invariant_uses_the_derived_steady_period():
 # ---------------------------------------------------------------------------
 def _half_plr_kernel(order, half_plr):
     k = _kernel(_mxf8(), _mi("fp8", (2, 2), (2, 2)), 2, 2, order, 0, 0, 1)
-    k.update(HalfPLR=0, ClusterLocalRead=0,
+    k.update(HalfPLR=0, _HalfPLR=0, ClusterLocalRead=0,
              ClusterLocalReadA=0, ClusterLocalReadB=0)
     for side, bit in (("A", 1), ("B", 2)):
         stated = bool(half_plr & bit)
@@ -1067,7 +1067,7 @@ def test_halfplr_lowers_drain_free_over_its_three_copies(half_plr):
 # ---------------------------------------------------------------------------
 def _split_half_plr_theta(order, half_plr, sa, sb, wt=(2, 2), clr=0, pgr=2):
     k = _kernel(_mxf8(), _mi("fp8", wt, (1, 1)), pgr, 2, order, sa, sb, 1)
-    k.update(HalfPLR=0, ClusterLocalRead=clr,
+    k.update(HalfPLR=0, _HalfPLR=0, ClusterLocalRead=clr,
              ClusterLocalReadA=clr, ClusterLocalReadB=clr)
     for side, bit in (("A", 1), ("B", 2)):
         stated = bool(half_plr & bit)
