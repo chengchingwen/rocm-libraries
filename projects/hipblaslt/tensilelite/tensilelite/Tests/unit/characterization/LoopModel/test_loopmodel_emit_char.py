@@ -35,7 +35,7 @@ class _Writer:
         self.codes = _Codes(perIterLocalWrite)
         self.calls = []
 
-    def openPrefetchGlobalRead2orMore(self, kernel, gen):
+    def openPrefetchGlobalRead2orMore(self, kernel, tPA, tPB, gen):
         self.calls.append(("open", gen))
         return f"open{gen}"
 
