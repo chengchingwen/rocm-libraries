@@ -688,7 +688,7 @@ def tdmHalfPlrMaskedIncs(ks):
     on a parity row. One wave masks its increments in a temporary and keeps GlobalReadIncs, except
     on the subtile path, which zeroes every live tensor's own. Empty for HalfPLR 0.
     """
-    if not ks.get("HalfPLR"):
+    if not ks.get("_HalfPLR"):
         return ()
     if ks.get("NumWaves", 1) <= 1:
         return ("A", "B") + tdmLiveScales(ks) if ks.get("UseSubtileImpl") else ()

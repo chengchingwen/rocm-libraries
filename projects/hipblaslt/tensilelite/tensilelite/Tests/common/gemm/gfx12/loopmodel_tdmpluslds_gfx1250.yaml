@@ -44,6 +44,27 @@ BenchmarkProblems:
         - ScheduleIterAlg: [0, 4]
         - TDMPlusLdsBuf: [0, 1]
         - UseSubtileImpl: [false]
+        # EVERY loop order: the ring rotates off one shared increment whichever operand leads,
+        # so the nest must not decide which one advances.  MIWaveTile is 2 and LoopIters is
+        # DepthU/MI_K (2 or 4), so 2 is the only extent any factor can take besides 1.
+        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaOuterOrder: [-1, 0, 1, 2, 3]
+        - Groups:
+          - - WmmaFactorM: -1      # derive: 2 where TDMSplit cuts, else 1
+              WmmaFactorN: -1
+              WmmaFactorK: -1
+            - WmmaFactorM: 1       # no extra axis at all
+              WmmaFactorN: 1
+              WmmaFactorK: 1
+            - WmmaFactorM: 2       # one extra outer axis, on each role in turn
+              WmmaFactorN: 1
+              WmmaFactorK: 1
+            - WmmaFactorM: 1
+              WmmaFactorN: 2
+              WmmaFactorK: 1
+            - WmmaFactorM: 1
+              WmmaFactorN: 1
+              WmmaFactorK: 2
         - UseLoopModel: [true]
         - TDMInst: [3]
         - LDSTrInst: [true]

@@ -210,7 +210,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -491,7 +491,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -760,7 +760,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -1044,7 +1044,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -1345,7 +1345,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -1626,7 +1626,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -1921,7 +1921,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -2205,7 +2205,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -2489,7 +2489,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -2761,7 +2761,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -3045,7 +3045,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([
@@ -3328,7 +3328,7 @@
       'WmmaFactorK': -1,
       'WmmaFactorM': -1,
       'WmmaFactorN': -1,
-      'WmmaInnerOrder': 1,
+      'WmmaInnerOrder': -1,
       'WmmaOuterOrder': -1,
       'WorkAssignment': 'StaticGrid',
       'WorkGroup': list([

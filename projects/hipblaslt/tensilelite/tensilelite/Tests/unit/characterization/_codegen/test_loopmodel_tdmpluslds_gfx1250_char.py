@@ -48,7 +48,7 @@ def _sequence(body, advance, use):
 @pytest.fixture(scope="module")
 def kernels():
     return emit_kernels_from_config(os.path.join(_DESIGNED, "loopmodel_tdmpluslds.yaml"),
-                                    limit=8, arch="gfx1250")
+                                    limit=96, arch="gfx1250")
 
 
 def test_three_lds_buffers_rotate_off_one_advanced_increment(kernels):

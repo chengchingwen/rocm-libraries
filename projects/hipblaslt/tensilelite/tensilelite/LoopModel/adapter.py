@@ -984,10 +984,11 @@ def _shape_params(elem_bytes, kernel, mi, wt0, wt1):
         "VgprAllocExplicitA": bool(kernel.get("VgprAllocExplicitA", False)),
         "VgprAllocExplicitB": bool(kernel.get("VgprAllocExplicitB", False)),
         "ClusterLocalReadB": kernel.get("ClusterLocalReadB", -1),
-        # The BITMASK and its two bits: HalfPLR=1 is A alone, so the pair is what theta reads.
-        "HalfPLR": kernel.get("HalfPLR", 0),
-        "HalfPLRA": bool(kernel.get("HalfPLRA", int(kernel.get("HalfPLR", 0) or 0) & 0x1)),
-        "HalfPLRB": bool(kernel.get("HalfPLRB", int(kernel.get("HalfPLR", 0) or 0) & 0x2)),
+        # The BITMASK and its two bits. Always 0 under UseLoopModel: the request was already
+        # spent on PrefetchLocalRead/VgprGroup/VgprAlloc.
+        "HalfPLR": kernel.get("_HalfPLR", 0),
+        "HalfPLRA": bool(kernel.get("HalfPLRA", int(kernel.get("_HalfPLR", 0) or 0) & 0x1)),
+        "HalfPLRB": bool(kernel.get("HalfPLRB", int(kernel.get("_HalfPLR", 0) or 0) & 0x2)),
         # DERIVED by Solution, not asked for: HalfPLR and RAP both turn it on.
         "SuppressNoLoadLoop": bool(kernel.get("SuppressNoLoadLoop", False)),
         "GlobalReadVectorWidthA": kernel.get("GlobalReadVectorWidthA", 8) or 8,

@@ -122,7 +122,15 @@ def calculate(kernel):
     raise ValueError("WmmaOuterOrder=%r must be 0..3" % outer)
 
   kernel["WmmaOuterOrder"] = outer
-  kernel["LoopOrder"] = loopOrder(kernel.get("WmmaInnerOrder", 1), outer, extra)
+
+  inner = int(kernel.get("WmmaInnerOrder", -1) or -1)
+  if inner == -1:
+    # Bit 0 of HalfPLR IS this nest on the legacy path: it swaps the wmma walk to M-outer, so
+    # HalfPLRA gives KMN and everything else KNM.  Off the loop model only 1 was ever reachable.
+    inner = (1 if int(kernel.get("HalfPLR", 0) or 0) & 0x1 else 2) \
+        if kernel.get("UseLoopModel") else 1
+  kernel["WmmaInnerOrder"] = inner
+  kernel["LoopOrder"] = loopOrder(inner, outer, extra)
 
 
 def axes(kernel):

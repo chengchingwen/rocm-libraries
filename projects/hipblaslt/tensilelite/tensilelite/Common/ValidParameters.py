@@ -1292,7 +1292,9 @@ validParameters = { # we need to make sure this matches develop
     # 4 : MKN
     # 5 : NMK
     # 6 : NKM
-    "WmmaInnerOrder": [1, 2, 3, 4, 5, 6],
+    # -1 : derive it -- 1 (KMN) when HalfPLR halves A, 2 (KNM) otherwise, which is the nest
+    #      bit 0 of HalfPLR already picks on the legacy path.
+    "WmmaInnerOrder": [-1, 1, 2, 3, 4, 5, 6],
     # Which logical axis is promoted outermost.
     # -1 : derive it -- 0 with no split, the split side's own axis when one side splits
     #  0 : no outer order, ordered by inner order

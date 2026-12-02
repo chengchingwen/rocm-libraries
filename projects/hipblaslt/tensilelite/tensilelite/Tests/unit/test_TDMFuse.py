@@ -428,7 +428,7 @@ def test_two_waves_put_both_scales_on_wave_1_and_stash_mxsb(fuse, owner, other):
     assert TF.tdmSetOwner(state, "MXSA") == owner
     assert TF.tdmSetOwner(state, "MXSB") == "MXSB"
     assert TF.tdmSharedScaleSetActive(state) is True
-    assert TF.tdmHalfPlrMaskedIncs(dict(state, HalfPLR=1)) == (other, "MXSB")
+    assert TF.tdmHalfPlrMaskedIncs(dict(state, HalfPLR=1, _HalfPLR=1)) == (other, "MXSB")
 
 
 def test_only_two_wave_both_scale_rows_stash_a_member():
@@ -2175,7 +2175,7 @@ _HALFPLR_MASKED_INCS = {
 @pytest.mark.parametrize("fuse", sorted(TDM_FUSE_GROUPING))
 def test_halfplr_masks_the_own_increment_of_every_set_without_a_shadow(fuse, mx, halfPLR, numWaves):
     """Parity and paired sets lose a shadow increment; every other tensor loses its own."""
-    state = dict(_maskState(fuse, mx, numWaves), HalfPLR=halfPLR)
+    state = dict(_maskState(fuse, mx, numWaves), HalfPLR=halfPLR, _HalfPLR=halfPLR)
     mxA, mxB = (bool(block) for block in _MX_STATES[mx])
     want = _HALFPLR_MASKED_INCS[(mxA, mxB)][fuse]
     if not halfPLR:
@@ -2217,7 +2217,7 @@ def test_halfplr_tail_reenables_every_set_the_last_iteration_disables(state):
 
 
 def _halfPlrMaskStates():
-    return [dict(state, HalfPLR=1, PrefetchAcrossPersistent=0, enableTDMMetadata=False)
+    return [dict(state, HalfPLR=1, _HalfPLR=1, PrefetchAcrossPersistent=0, enableTDMMetadata=False)
             for state in _acceptedMaskStates((1, 2, 4, 8))]
 
 
