@@ -122,7 +122,7 @@ def _needsPreLoopLocalReadDrain(kernel, numItersPLR, preLoopLocalReadDrainEmitte
 def clusterBarrierSplitWaveLoop(kernel):
   # InitCIterWmma clones every chain head and skips v_mov, so the wave-split
   # loop has to stay off or that clone cannot cover the accumulators.
-  return bool(kernel.get("HalfPLR", 0) and kernel.get("ClusterBarrier", False)
+  return bool(kernel.get("_HalfPLR", 0) and kernel.get("ClusterBarrier", False)
               and kernel.get("InitCIterWmma", 0) != 1)
 
 
@@ -1019,7 +1019,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     A's fill header zeroes every set's TDM enable word and A's increment module zeroes the
     increments; the double-buffered fill and increment that stay early must follow both.
     """
-    if not kernel["HalfPLR"]:
+    if not kernel["_HalfPLR"]:
       return []
     masks = []
     if fill.header.itemsSize():
@@ -1329,7 +1329,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # Default schedule is other, local reads, then local writes:
     if scheduleIterAlg == 0:
       # simple schedule, just add the modules in-order
-      if kernel["HalfPLR"]:
+      if kernel["_HalfPLR"]:
         # A/B packing is still illegal for HalfPLR. MXBlock=MI_K splat v_perm
         # is emitted next to the consuming WMMA in mfmaIter, not in packMXSA/B.
         if len(packCode.flatitems()) != 0:
@@ -1363,7 +1363,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
               break
         iterCode.add(localReadCodeSecondHalf.popFirstItem())
         # when HalfPLR == 3, we need to add mac before the second half of LR of B (the inner tile index for mac)
-        if kernel["HalfPLR"] == 3:
+        if kernel["_HalfPLR"] == 3:
           iterCode.addItems(macItems)
           iterCode.add(localReadCodeSecondHalf)
           macItems = []
@@ -5156,7 +5156,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         self.states.ldsReadTokenIdx = self._nextLdsToken(self.states.ldsReadTokenIdx)
         if self.states.dcpTokenGate:
           self._dcpAdvanceTokens("Read")
-      if kernel["HalfPLR"]:
+      if kernel["_HalfPLR"]:
         self.states.halfPLRGroups = self.getHalfPLRGroups(kernel, lc, (u+pflr))
       for iui in range(0,kernel["InnerUnroll"]):
         reverseLocalReadSides = self.states.localReadSideOrder[0] == "B"
@@ -6391,7 +6391,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           # if we insert pack[plrIdx] here.
           packPrePrefetchA = Module("Pack pre A code for prefetch")
           packPrePrefetchB = Module("Pack pre B code for prefetch")
-          if kernel["HalfPLR"]:
+          if kernel["_HalfPLR"]:
             self.states.halfPLRGroups = self.getHalfPLRGroups(kernel, 0, 0)
           for espi in range(0, 1):
             for iui in range(0,kernel["InnerUnroll"]):
@@ -6559,7 +6559,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           module.add(self.gl2PrefetchIssueLoad(kernel, tensorParametersA, tensorParametersB))
         module.add(skipGL2Label)
 
-    loopCopies = 3 if kernel["HalfPLR"] else 2 if expand else 1
+    loopCopies = 3 if kernel["_HalfPLR"] else 2 if expand else 1
     if kernel.get("UseLoopModel", False):
       # GIR's chain IS the unroll: a ring the trip does not close keeps turning, and emitting
       # fewer copies than it built leaves blocks whose frame edges name instructions nobody wrote.
@@ -8258,7 +8258,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # flag is always off there and the sentinel would take a body that does have the room.
       # 25 is the low end of a flat plateau. TODO: re-measure it per shape.
       stinky_module_options["PrefetchLeadWmmas"] = \
-        (25 if kernel.get("UseLoopModel") else 4) if not kernel["HalfPLR"] else \
+        (25 if kernel.get("UseLoopModel") else 4) if not kernel["_HalfPLR"] else \
         25 if kernel["ProblemType"]["DataTypeA"].numBytes() < 1 else 30
       if self.states.localReadSideOrder[0] == "B":
         stinky_module_options["DsReadOrder"] = 0  # Preserve selected B-then-A emission.
@@ -12554,7 +12554,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     same thing a second time, which both doubles the correction and adds labels the legacy
     kernel does not have.
     """
-    return bool(kernel["SuppressNoLoadLoop"] and kernel["HalfPLR"])
+    return bool(kernel["SuppressNoLoadLoop"] and kernel["_HalfPLR"])
 
   ##############################################################################
   # Function End

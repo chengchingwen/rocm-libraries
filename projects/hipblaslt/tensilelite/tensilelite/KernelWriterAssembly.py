@@ -9937,7 +9937,7 @@ class KernelWriterAssembly(KernelWriter):
         if kernel["SuppressNoLoadLoop"]:
           # Legacy HalfPLR owns its historical pointer repair. ULM TDM rebuilds its descriptors
           # below and only needs the enable word restored.
-          if kernel["HalfPLR"]:
+          if kernel["_HalfPLR"]:
             # In HalfPLR case, TDM will be disabled in the last unroll loop iterations. Also LDS buffer
             # is not aligned for TDM & local read address. So we need to re-enable TDM & align LDS buffer
             SkipHalfPLRAdjustLabel = Label("Skip_HPLR_Adjust", "")
@@ -10187,7 +10187,7 @@ class KernelWriterAssembly(KernelWriter):
     if pgr == 1:
       return 0 if kernel["SuppressNoLoadLoop"] else 1
     if pgr == 2:
-      return (0 if (kernel["HalfPLR"] or kernel.get("UseLoopModel", False)) else 1) \
+      return (0 if (kernel["_HalfPLR"] or kernel.get("UseLoopModel", False)) else 1) \
           if kernel["SuppressNoLoadLoop"] else 2
     if pgr >= 3:
       # openLoop early-exits to NoGlobalLoadLoop for LoopCounter <= PGR.
@@ -14652,7 +14652,7 @@ class KernelWriterAssembly(KernelWriter):
     #TDM Wave Separated
     if tdmA and tdmB and tPA and tPB and numWaves > 1:
       incCodeA = imod.add(Module("globalReadIncrementA"))
-      if kernel["HalfPLR"] and prefetchIndex == 0:
+      if kernel["_HalfPLR"] and prefetchIndex == 0:
         incCodeA.add(self.graIncrementMask(kernel, tPA, tPB))
       incCodeA.add(self.tdmIncrementABWaveSperated(kernel, tPA, tPB, loopIdx, prefetchIndex,
                                                   hoistedWrapUSel=self.tdmWrapUSelHoisted(kernel)))
@@ -14670,7 +14670,7 @@ class KernelWriterAssembly(KernelWriter):
       if not tdmA:
         self.globalReadIncrement(kernel, incCodeA, loopIdx, tPA, prefetchIndex)
       else:
-        if kernel["HalfPLR"] and prefetchIndex == 0:
+        if kernel["_HalfPLR"] and prefetchIndex == 0:
           incCodeA.add(self.graIncrementMask(kernel, tPA, tPB))
         incCodeA.add(self.tdmIncrementAB(kernel, tPA, loopIdx, prefetchIndex))
       if "MX" in tPA and not tdmA:
@@ -15571,7 +15571,7 @@ class KernelWriterAssembly(KernelWriter):
         # buffer-load kernel zeroes the SRD limit instead. Branchless on purpose
         # -- the load is issued in the densest part of the interleaved schedule,
         # and a branch there would split the block the scheduler works in.
-        if kernel["HalfPLR"] or kernel["ReuseAcrossPersistent"]: # only support TDM
+        if kernel["_HalfPLR"] or kernel["ReuseAcrossPersistent"]: # only support TDM
           if kernel["PrefetchGlobalRead"] > 0:
             # Re-applied on every load because the descriptor is rebuilt each
             # persistent iteration.
@@ -16247,7 +16247,7 @@ class KernelWriterAssembly(KernelWriter):
       module.add(lblEnd)
     return module
 
-  def tdmSwapLdsOffset(self, kernel, tP) -> Module:
+  def tdmSwapLdsOffset(self, kernel, tP, advanceSharedInc=None) -> Module:
     tc: str = tP["tensorChar"]
     strippedTc: str = tc[-1]
     oppositeStrippedTc = "A" if strippedTc == "B" else "B"
@@ -16283,13 +16283,16 @@ class KernelWriterAssembly(KernelWriter):
       # buffers (0 -> 1 -> 2 -> 0) instead of the binary xor toggle used for 2
       # buffers. The shared LDSBufferWriteInc sgpr tracks the current block
       # offset (0, blk, 2*blk, ... wrapping at numLDSBlk*blk). It is advanced
-      # once per swap, on the first tile ("A"); every tile (A/B/MX/Metadata) then
-      # adds the same signed delta so they all stay in the same physical buffer.
+      # once per swap and every tile (A/B/MX/Metadata) then adds the same signed
+      # delta, so they all stay in the same physical buffer. WHICH tile advances is
+      # the model's to name: one shared register is ONE pointer, and the placement
+      # pass orders its members. "A" is the legacy fallback, correct only where the
+      # scaffold happens to emit A first.
       blkSize: int = kernel["LdsOffsetA_Blk"]
       wrapDelta: int = -(blkSize * (self.states.numLDSBlk - 1))
       with self.allocTmpSgpr(1, tag="tdmSwapLdsOffset_incDelta") as tmpSgprRes:
         tmpSgprIdx: int = tmpSgprRes.idx
-        if tc == "A":
+        if (tc == "A") if advanceSharedInc is None else advanceSharedInc:
           module.add(SAddU32(sgpr("LDSBufferWriteInc"), "LdsOneBlockSize", sgpr("LDSBufferWriteInc"),
                              "advance LDS write block offset"))
           module.add(SCmpEQU32(sgpr("LDSBufferWriteInc"), "LdsBlockEndSize", "reached last block?"))
@@ -29205,7 +29208,7 @@ class KernelWriterAssembly(KernelWriter):
     increments after the unrolled loop, so the last-iteration increment is
     masked in a temporary instead of being cleared in place.
     """
-    return bool(kernel["HalfPLR"]) and prefetchIndex == 0 and kernel["NumWaves"] == 1 \
+    return bool(kernel["_HalfPLR"]) and prefetchIndex == 0 and kernel["NumWaves"] == 1 \
       and not kernel.get("UseSubtileImpl")
 
   def hplrLastIterCompare(self, kernel, tmpSgpr: Optional[int]) -> Module:
@@ -29297,7 +29300,7 @@ class KernelWriterAssembly(KernelWriter):
 
   def graIncrementMask(self, kernel, tPA, tPB) -> Module:
     mod = Module("graIncrementMask")
-    if not kernel["HalfPLR"]:
+    if not kernel["_HalfPLR"]:
       return mod
     # Only support TDM
     if self.hplrMasksLoopIncrement(kernel, 0):

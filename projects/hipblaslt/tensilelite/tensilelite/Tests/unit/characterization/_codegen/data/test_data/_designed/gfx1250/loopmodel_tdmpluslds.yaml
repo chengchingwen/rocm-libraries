@@ -39,6 +39,23 @@ BenchmarkProblems:
         - ScheduleIterAlg: [4]
         - TDMPlusLdsBuf: [1]
         - UseSubtileImpl: [false]
+        # EVERY loop order: the ring rotates off one shared increment whichever operand leads,
+        # so the nest must not decide which one advances.
+        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaOuterOrder: [-1, 0, 1, 2, 3]
+        - Groups:
+          - - WmmaFactorM: -1
+              WmmaFactorN: -1
+              WmmaFactorK: -1
+            - WmmaFactorM: 2
+              WmmaFactorN: 1
+              WmmaFactorK: 1
+            - WmmaFactorM: 1
+              WmmaFactorN: 2
+              WmmaFactorK: 1
+            - WmmaFactorM: 1
+              WmmaFactorN: 1
+              WmmaFactorK: 2
         - UseLoopModel: [true]
         - TDMInst: [3]
         - LDSTrInst: [true]

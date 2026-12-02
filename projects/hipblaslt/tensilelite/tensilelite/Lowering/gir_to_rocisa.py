@@ -129,6 +129,8 @@ class GirToRocisa:
         # The scaffold's loop body carries two masks GIR does not model; this block IS that body.
         in_loop = phase in steady_chain(prog)
         self._maskedCopy = self._maskedInc = not in_loop
+        # One advance of the shared LDS write increment per BLOCK, claimed by the first swap.
+        self._advancedWriteInc = False
 
         # A gl2_prefetch mark warms its own movement's fetch, so each emits only that movement's
         # tensors. A tensor no movement names -- the sparse metadata descriptor -- would then be
@@ -374,6 +376,18 @@ class GirToRocisa:
         """
         return tpByOperand.get(tdmSetOwner(self.kernel, unit[0]), fallback)
 
+    def _takeWriteAdvance(self) -> bool:
+        """Does THIS descriptor swap carry the shared LDSBufferWriteInc advance?
+
+        At 3+ LDS buffers every descriptor rebuilds its address from one increment register, so
+        the increment must move exactly once a trip and BEFORE any address built from it.  The
+        FIRST swap placed in the block claims it -- whichever operand the solver put first --
+        rather than a fixed "A", which is only right where the scaffold happens to emit A first.
+        """
+        first = not self._advancedWriteInc
+        self._advancedWriteInc = True
+        return first
+
     def _emit_swap(self, out, hop, who, tpByOperand, internalPointerSwap):
         """Realize ONE buffer-pointer swap via the scaffold's primitive.
 
@@ -391,12 +405,14 @@ class GirToRocisa:
                     advanceSharedInc=(index == 0)))
         elif len(who) > 1:
             tP, _peer = self._fused_tp(who, tpByOperand, "descriptor swap")
-            code = self.writer.tdmSwapLdsOffset(self.kernel, self._ownerTp(who, tpByOperand, tP))
+            code = self.writer.tdmSwapLdsOffset(self.kernel, self._ownerTp(who, tpByOperand, tP),
+                                                advanceSharedInc=self._takeWriteAdvance())
         else:
             tP = tpByOperand.get(who[0])
             if tP is None:
                 return
-            code = self.writer.tdmSwapLdsOffset(self.kernel, tP)
+            code = self.writer.tdmSwapLdsOffset(self.kernel, tP,
+                                                advanceSharedInc=self._takeWriteAdvance())
         if code is not None and code.count():
             self._append_tag(code, "swap %s %s-hop" % (self._who(who), hop))
             out.add(code)

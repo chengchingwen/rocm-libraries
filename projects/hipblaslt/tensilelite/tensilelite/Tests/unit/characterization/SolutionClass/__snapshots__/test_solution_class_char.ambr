@@ -408,6 +408,7 @@
       '_DepthUMetadata',
       '_DualPeriodMXFP8',
       '_GlobalAccumulation',
+      '_HalfPLR',
       '_HasTemporalHint',
       '_PersistentLoop',
       '_PersistentVectorEpilogueLds',

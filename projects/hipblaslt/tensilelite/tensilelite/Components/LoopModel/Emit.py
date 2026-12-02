@@ -88,7 +88,7 @@ def loopModelPrologueCopies(writer, kernel, tensorParametersA, tensorParametersB
   from, which is a different basic block.  Every other UseLoopModel shape keeps the single site,
   so nothing but HalfPLR moves.
   """
-  if kernel.get("UseLoopModel", False) and kernel["HalfPLR"]:
+  if kernel.get("UseLoopModel", False) and kernel["_HalfPLR"]:
     module.add(girEmitStage(writer, kernel, tensorParametersA, tensorParametersB, "prologue",
                             kinds=PROLOGUE_MOVEMENT))
     _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module)
@@ -101,7 +101,7 @@ def loopModelPrologue(writer, kernel, tensorParametersA, tensorParametersB, modu
   for plrIdx in range(0, writer.states.numItersPLR):
     packPre[plrIdx] = Module()
     pack[plrIdx] = Module()
-  early = bool(kernel["HalfPLR"])
+  early = bool(kernel["_HalfPLR"])
   module.add(girEmitStage(writer, kernel, tensorParametersA, tensorParametersB, "prologue",
                           kinds=PROLOGUE_FILL if early else None))
   if not early:

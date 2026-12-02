@@ -712,7 +712,7 @@ defaultBenchmarkCommonParameters = [
     {"ReuseAcrossPersistent": [0]},
     {"UseCustomMainLoopSchedule": [-1]},
     {"UseLoopModel": [False]},
-    {"WmmaInnerOrder": [1]},
+    {"WmmaInnerOrder": [-1]},
     {"WmmaOuterOrder": [-1]},
     {"WmmaFactorM": [-1]},
     {"WmmaFactorN": [-1]},

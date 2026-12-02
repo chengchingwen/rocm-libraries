@@ -632,7 +632,7 @@ def _brot_state(**ovr):
     assert r["applicable"] and r["aligned"], r["reason"]
     s.update({"LDSSegInterleaveOffsets": r["offsets"], "NumLdsBlk": 2, "1LDSBuffer": 0,
               "LdsOffsetA_Blk": 131072, "StoreSwapAddr": False, "ExpandPointerSwap": 0,
-              "LDSSegmentBRotate": 1, "HalfPLR": 0, "LocalSplitU": 1})
+              "LDSSegmentBRotate": 1, "HalfPLR": 0, "_HalfPLR": 0, "LocalSplitU": 1})
     s.update(ovr)
     return s
 
@@ -666,7 +666,7 @@ def _brot_tight_state(**ovr):
     assert r["applicable"] and r["reason"] == "tight", r["reason"]
     s.update({"LDSSegInterleaveOffsets": r["offsets"], "NumLdsBlk": 2, "1LDSBuffer": 0,
               "LdsOffsetA_Blk": 2 * r["offsets"]["writeStrideBytes"], "StoreSwapAddr": True,
-              "ExpandPointerSwap": 0, "LDSSegmentBRotate": 1, "HalfPLR": 3, "LocalSplitU": 1})
+              "ExpandPointerSwap": 0, "LDSSegmentBRotate": 1, "HalfPLR": 3, "_HalfPLR": 3, "LocalSplitU": 1})
     s.update(ovr)
     return s
 

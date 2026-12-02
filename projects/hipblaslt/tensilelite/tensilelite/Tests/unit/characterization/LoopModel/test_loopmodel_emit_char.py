@@ -68,6 +68,8 @@ def _kernel(**over):
         "numSubTiles": 2,
     }
     kernel.update(over)
+    # `_HalfPLR` is what Emit branches on; off UseLoopModel it is the request.
+    kernel.setdefault("_HalfPLR", 0 if kernel["UseLoopModel"] else kernel["HalfPLR"])
     return kernel
 
 
@@ -165,7 +167,7 @@ def test_prologue_copies_moves_only_the_global_fill_under_half_plr(monkeypatch, 
     _program(monkeypatch, meta={})
     module = _Module()
 
-    Emit.loopModelPrologueCopies(_Writer(), _kernel(HalfPLR=1), None, None, module)
+    Emit.loopModelPrologueCopies(_Writer(), _kernel(_HalfPLR=1), None, None, module)
 
     assert seam == [("prologue", Emit.PROLOGUE_MOVEMENT, False)]
 
@@ -175,6 +177,7 @@ def test_prologue_copies_moves_only_the_global_fill_under_half_plr(monkeypatch, 
     [
         _kernel(HalfPLR=0),                       # every other shape keeps one site
         _kernel(HalfPLR=1, UseLoopModel=False),   # legacy path is untouched
+        _kernel(HalfPLR=1),                       # asked for under ULM: spent on the dials
     ],
 )
 def test_prologue_copies_is_inert_off_the_half_plr_path(monkeypatch, seam, kernel):
@@ -204,7 +207,7 @@ def test_prologue_emits_only_the_fill_when_half_plr_took_the_copies_early(monkey
     _program(monkeypatch, meta={"prefetch_guard": {"gen": 1, "block": "g", "join": "j"}})
     module, pack, packPre = _Module(), {}, {}
 
-    Emit.loopModelPrologue(_Writer(), _kernel(HalfPLR=1), None, None, module, pack, packPre)
+    Emit.loopModelPrologue(_Writer(), _kernel(_HalfPLR=1), None, None, module, pack, packPre)
 
     assert seam == [("prologue", Emit.PROLOGUE_FILL, False)], "the ladder went with the copies"
 
