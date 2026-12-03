@@ -28101,11 +28101,15 @@ class KernelWriterAssembly(KernelWriter):
     A/B-selected WrapU would be the wrong offset for a scale descriptor on the wrap
     iteration; _hoistTdmSharedScaleWrapUSel instead folds each scale's own WrapU on the
     wave that carries it.
+
+    Every wave-separated row is hoisted, because the choice is the FUNCTION's to make, not
+    this predicate's: `hoistWaveParityWrapUSel` sends a shared-scale set to
+    `_hoistTdmSharedScaleWrapUSel` and an every-wave pair to an empty module. Narrowing this
+    to the `("A", "B")` row instead made the shared-scale arm unreachable, and
+    `tdmIncrementABWaveSperated` has no in-loop fallback there -- it reads the owner's WrapU
+    expecting it to be preselected, so the scales' waves wrapped by the owner's distance.
     """
-    if not (self.states.staggerUCode and self.isTdmWaveSeparated(kernel)):
-      return False
-    members, ranges = self.tdmFuseGroupOf(kernel, "A")
-    return ranges is None and tuple(members or ()) == ("A", "B")
+    return bool(self.states.staggerUCode and self.isTdmWaveSeparated(kernel))
 
   def tdmWaveIdxArgTypeBits(self, kernel) -> int:
     """Width of the ArgType side channel holding the wave index; bit 8 is its bit 0."""
