@@ -1055,9 +1055,16 @@ _ONE_SIDED_MI = {
     2: [16, 16, 128, 1, 1, 2, 4, 2, 1],
     4: [16, 16, 128, 1, 1, 2, 4, 2, 2],
 }
-# One scale leaves rows 2-4 the same two sets row 1 already gives, on a block wave layout
-# the split region step cannot express, so the solution gate declines them.
-_ONE_SIDED_DECLINED = (2, 3, 4)
+# One scale leaves a BLOCK row's set holding its data tensor and one scale. That is row 1's own
+# grouping when the survivor is the tensor's own scale, so the gate carries the solution over to
+# TDMFuse=1 rather than run a block wave layout the split region step cannot express; the other
+# pairing seats a tensor with the peer's scale, which no grouping names, and is declined.
+# Rows 0 and 4 seat the scales in a set of their own ({MXSA,MXSB}), so a dead scale costs them
+# nothing and they take a one-sided problem unchanged.
+_ONE_SIDED_DEMOTED = {(2, "mx_a"): 1, (3, "mx_b"): 1}
+_ONE_SIDED_DECLINED = [(fuse, mx) for fuse in (2, 3) for mx in ("mx_a", "mx_b")
+                       if (fuse, mx) not in _ONE_SIDED_DEMOTED]
+_ONE_SIDED_SCALE_SET_ROWS = (0, 4)
 _ONE_SIDED_CELLS = [(fuse, scale, numWaves)
                     for fuse in (0, 1)
                     for numWaves in (2, 4)
@@ -1372,20 +1379,56 @@ def test_onesided_mx_every_live_set_swaps_its_lds_buffer_inside_the_main_loop(
     assert not unswapped, unswapped
 
 
-@pytest.mark.parametrize("fuse", _ONE_SIDED_DECLINED)
-@pytest.mark.parametrize("mx", ["mx_a", "mx_b"])
+@pytest.mark.parametrize("fuse, mx", _ONE_SIDED_DECLINED,
+                         ids=["tdmfuse%d-%s" % cell for cell in _ONE_SIDED_DECLINED])
 @pytest.mark.parametrize("waves", [_TWO_WAVES, {}], ids=["2w", "4w"])
-def test_solution_rejects_a_block_set_with_one_mx_scale(
+def test_solution_rejects_a_block_set_seated_with_the_peers_mx_scale(
         _gp_gfx1250, gfx1250_iim, assembler, capsys, fuse, mx, waves):
-    """A lone scale puts rows 2-4 on a block wave layout that the split region step reads as parity.
+    """A block row's data tensor keeps the live scale only when the scale is its own.
 
-    The surviving rows name the same two sets, so the gate declines rather than silently
-    downgrading -- and the wave layout the emitted kernel then carries is parity throughout.
+    Row 2 is {A,MXSA,MXSB} and row 3 is {B,MXSA,MXSB}, so the surviving set of row 2 with only
+    MXSB -- or row 3 with only MXSA -- seats a tensor with the PEER's scale, which no grouping
+    names.
     """
     sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=fuse,
                        ProblemType=_ONE_SCALE[mx], **waves)
     assert sol.get("Valid") is not True, out
     assert "MX scales on one tensor only" in out, out
+
+
+@pytest.mark.parametrize("fuse", _ONE_SIDED_SCALE_SET_ROWS)
+@pytest.mark.parametrize("mx", sorted(_ONE_SCALE))
+@pytest.mark.parametrize("waves", [_TWO_WAVES, {}], ids=["2w", "4w"])
+def test_solution_keeps_a_scale_set_row_on_one_sided_mx(
+        _gp_gfx1250, gfx1250_iim, assembler, capsys, fuse, mx, waves):
+    """Rows 0 and 4 seat the scales in {MXSA,MXSB}, a set of their own: a dead scale shortens it
+    and seats nothing differently, so the row survives one-sided MX with its own number.
+
+    Row 4 also needs what it always needs -- the loop model and both tensors split alike
+    (`_acceptStaggeredRegions`) -- and that precondition is what it is tested against here; the
+    point is that the live-scale count does not enter it.
+    """
+    extra = {"UseLoopModel": True, "TDMSplitA": 1, "TDMSplitB": 1} if fuse == 4 else {}
+    sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=fuse,
+                       ProblemType=_ONE_SCALE[mx], **waves, **extra)
+    assert sol.get("Valid") is True, out
+    assert sol["TDMFuse"] == fuse, sol["TDMFuse"]
+
+
+@pytest.mark.parametrize("fuse, mx", sorted(_ONE_SIDED_DEMOTED),
+                         ids=["tdmfuse%d-%s" % cell for cell in sorted(_ONE_SIDED_DEMOTED)])
+@pytest.mark.parametrize("waves", [_TWO_WAVES, {}], ids=["2w", "4w"])
+def test_solution_carries_a_degenerate_block_set_over_to_tdmfuse_1(
+        _gp_gfx1250, gfx1250_iim, assembler, capsys, fuse, mx, waves):
+    """With the data tensor's OWN scale alive the block set is row 1's set, so the solution says so.
+
+    It must carry the row it RUNS, not the row it was asked for: a kernel still named by a block
+    row would take the block wave layout, which the split region step reads as parity.
+    """
+    sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=fuse,
+                       ProblemType=_ONE_SCALE[mx], **waves)
+    assert sol.get("Valid") is True, out
+    assert sol["TDMFuse"] == _ONE_SIDED_DEMOTED[(fuse, mx)], sol["TDMFuse"]
 
 
 @pytest.mark.parametrize("fuse", [1, 2, 3])
