@@ -18,7 +18,8 @@ from rocisa.instruction import SAddCU32, SAddU32, SAddU64, SCSelectB32, SCmpEQU3
 from .. import TDMSplit as _tdm_split
 from ...ExecutionPolicy import isPersistent, isStreamK
 from ..TensorDataMover import TensorDataMoverLoad
-from ..TDMFuse import tdmKDimField, tdmSetIncsSgpr
+from ..TDMFuse import TDM_SCALE_TENSORS, tdmKDimField, tdmSetIncsSgpr, tdmSetOwner, \
+    tdmTailFoldKDimField, tdmTailFoldKDimInRows
 
 
 def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
@@ -37,8 +38,11 @@ def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
   Under `_TailFolding` the advance also SHRINKS the descriptor's K extent by the k-tile it just
   stepped, the way `KernelWriterAssembly.tdmIncrementABWaveSperated` does: a folded kernel has no
   tail loop, and the partial last k-tile zero-fills only while K, measured from the moving base,
-  shrinks in step.  Same two conditions as the scaffold -- the stagger path derives the step from
-  the increment it selected, every other path from the set's stride.
+  shrinks in step.  WHICH members shrink WHICH field, and by what step, is the scaffold's split
+  read from the same predicates: a mixed set (data + MX scale) and a split pair (members whose K
+  fields or units differ) update on their own waves, a dim1 K dim counts k-tiles and takes the
+  StaggerU wrap itself, and only the uniform byte-stepped set reads its step off the selected
+  delta.  An unfused advance is one wave's whole descriptor, so its own increment is the step.
   """
   fused: bool = tPFused is not None
   if not (kernel.get("UseSubtileImpl") or fused):
@@ -63,20 +67,37 @@ def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
   tailFold: bool = bool(kernel.get("_TailFolding", False))
   # The scaffold's split: the stagger path owns the shrink because only it knows which increment
   # the wrap selected; RAP's K dim steps by a constant and takes the plain form either way.
-  tfStagger: bool = tailFold and staggered and not kernel["ReuseAcrossPersistent"]
-  if tailFold and not fused:
-    # Solution only folds a wave-separated A/B set (no separate descriptors, no pair on every
-    # wave, no MX/sparse), so every folded advance is the fused one.  A gap between that gate and
-    # this emitter is an error, never a silently unshrunk K dim.
+  tfWrap: bool = tailFold and staggered and not kernel["ReuseAcrossPersistent"]
+  # Which member of this set shrinks which K field, and by what step: the same four rows
+  # `tdmIncrementABWaveSperated` splits on, taken from the same predicates.  A MIXED set (a data
+  # tensor seated with MX scale(s): TDMFuse 1 paired, 2/3 block) and a SPLIT pair (members whose
+  # K fields or units differ) each update on their own waves; a dim1 K dim (an MX scale, NN / NT
+  # / TT data) counts k-tiles rather than address bytes, so it takes the StaggerU wrap itself
+  # rather than reading the step off the delta.
+  _fold: bool = tailFold and fused and not kernel["ReuseAcrossPersistent"]
+  _members = (writer.tdmFuseGroupOf(kernel, tc)[0] or ()) if fused else ()
+  tfMixed: bool = _fold and any(m in TDM_SCALE_TENSORS for m in _members) \
+      and any(m not in TDM_SCALE_TENSORS for m in _members)
+  tfSplit: bool = _fold and not tfMixed \
+      and not writer.tailFoldPairUniform(kernel, tc, tPFused["tensorChar"])
+  tfRows: bool = _fold and not tfMixed and not tfSplit and tdmTailFoldKDimInRows(kernel, tc)
+  # Only this row reads the step off the selected delta, so only it owes the extra SGPR pair.
+  tfStep: bool = tfWrap and fused and not (tfMixed or tfSplit or tfRows)
+  if tailFold and not fused and kernel["ReuseAcrossPersistent"]:
+    # RAP folds only a set that keeps K in one field for every member (tdmKDimTrackable), which is
+    # the paired set.  A gap between that gate and this emitter is an error, never a silently
+    # unshrunk K dim.
     raise RuntimeError(
-        f"tail folding: unfused GIR advance for {tc}, which has no paired K dim to shrink")
+        f"tail folding: unfused RAP GIR advance for {tc}, which has no paired K dim to shrink")
+  tfGroup1 = "tdm%sGroup1" % (writer._tdmPairedParityOrder(kernel, tP, tPFused)[0]["tensorChar"]
+                              if fused else tc)
 
   if staggered:
     # A fused advance needs two more temps: the parity compare and the wrap-lead compare both
     # land in SCC, so the wrap is materialized before the second compare overwrites it.
     with writer.allocTmpSgpr(4 if fused else 2, tag="tdmIncrementGir_tmpSgprInfo") as tmpSgprInfo, \
          (writer.allocTmpSgpr(2, 2, tag="tdmIncrementGir_tailFoldStep")
-          if tfStagger else contextlib.nullcontext()) as kStep:
+          if tfStep else contextlib.nullcontext()) as kStep:
       incTmpLo = tmpSgprInfo.idx
       incTmpHi = tmpSgprInfo.idx + 1
       if fused:
@@ -136,7 +157,7 @@ def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
                           comment="select WrapU or normal inc (lo)"))
       mod.add(SCSelectB32(dst=sgpr(incTmpHi), src0=wrapHi, src1=0,
                           comment="select WrapU or normal inc (hi)"))
-      if tfStagger:
+      if tfStep:
         # Read the step off the delta before (2) consumes it: on the wrapIter the address walks
         # back by -(splitIters-1)*inc, and the K dim owes exactly that same move.
         _shift = writer.tailFoldStepShift(kernel)
@@ -145,16 +166,41 @@ def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
       # (2) APPLY
       mod.add(SAddU64(dst=sgpr(f"{tdmGroup0}+2", 2), src0=sgpr(f"{tdmGroup0}+2", 2),
                       src1=sgpr(incTmpLo, 2), comment="TDM addr += inc (with wrap, 64-bit)"))
-      if tfStagger:
+      if tfStep:
         mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused,
                                                 (sgpr(kStep.idx), sgpr(kStep.idx + 1))))
+      elif tfMixed:
+        mod.add(writer.tailFoldMixedSet(kernel, tfGroup1, tdmSetOwner(kernel, tc),
+                                        incSel=incTmpLo, wrapPrefetchIndex=wrapLead))
+      elif tfSplit:
+        mod.add(writer.tailFoldSplitPair(kernel, tfGroup1, tc, tPFused["tensorChar"],
+                                         incSel=incTmpLo, wrapPrefetchIndex=wrapLead))
+      elif tfWrap and not fused:
+        # One wave holds this operand's whole descriptor, so its own increment is the whole step.
+        mod.add(writer.tailFoldTensorKDim(kernel, tfGroup1, tc, incSel=incTmpLo,
+                                          wrapPrefetchIndex=wrapLead))
+    if tfRows:
+      # Outside the temps above, as the scaffold does: a dim1 K dim steps by k-tiles, not by the
+      # delta, so it needs its own pair and none of the ones the address step held.
+      mod.add(writer.tailFoldScaleKDim(kernel, tfGroup1, tdmTailFoldKDimField(kernel, tc), None,
+                                       "step", wrapLead, fromInc=tc in TDM_SCALE_TENSORS))
   else:
     # `incSgprName` is the fused stride when fused; `GlobalReadIncs{tc}` is back in the pool.
     mod.add(comp.incrementGlobalAddr(writer, tdmGroup0, incSgprName))
 
-  if tailFold and not tfStagger:
+  if tailFold and not tfWrap:
     # No stagger delta to read: the set's own stride is the whole advance, so the K dim steps by it.
-    mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused))
+    if kernel["ReuseAcrossPersistent"]:
+      mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused))
+    elif not fused:
+      mod.add(writer.tailFoldTensorKDim(
+          kernel, tfGroup1, tc,
+          incOperand=writer.globalReadIncsOperand(tc, writer.states.unrollIdx)))
+    elif tfMixed:
+      mod.add(writer.tailFoldMixedSet(kernel, tfGroup1, tdmSetOwner(kernel, tc),
+                                      incOperand=sgpr(incSgprName)))
+    else:
+      mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused))
 
   # (3) No TDMSplit correction: GIR walks the regions itself and closes the walk with
   # `back=True`, so the descriptor sits at the chunk base and the stride above is the whole
@@ -341,17 +387,25 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool) -> None:
   if not kernel.get("_TailFolding", False):
     return
   tc = tP["tensorChar"]
-  fields = tdmKDimField(kernel, tc, allowIterate=not kernel["ReuseAcrossPersistent"])
-  assert fields is not None, f"tail folding: {tc} does not keep K in one field"
-  dword = fields[0]
-  group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
-  lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
-  shift = writer.tailFoldStepShift(kernel)
   # Same shape as the base's `_tailFoldingShrinkTdmKDim32`: build the step in the field's position
-  # and move the two halves with a borrow.  The inverse on the way back closes the walk.
+  # and move the two halves with a borrow.  The inverse on the way back closes the walk.  The
+  # step comes FIRST because an MT split moves no K at all, and a set that owes no K move owes no
+  # K field either.
   with writer.allocTmpSgpr(3, tag="tdmRegionIncrementGir_tailFoldK") as t:
     if not writer.tdmSplitUnrollRegionStep(mod, kernel, t.idx + 2, t.idx + 1, tc):
       return
+    fields = tdmKDimField(kernel, tc, allowIterate=not kernel["ReuseAcrossPersistent"])
+    shift = writer.tailFoldStepShift(kernel)
+    if fields is None or shift is None:
+      # The region step is a BYTE count, so a K dim that counts dim1 rows or MatrixInstK groups
+      # has no conversion for it; `Solution.loopModelCarriesFoldedKRegionWalk` keeps the tail loop
+      # for exactly this shape.  Say so rather than walk the extent by a wrong unit.
+      raise RuntimeError(
+          f"tail folding: {tc}'s K dim does not step by its address increment, so a DU split's "
+          f"region walk has no K step to move it by")
+    dword = fields[0]
+    group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
+    lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
     what = "region step (back)" if back else "region step"
     mod.add(SLShiftLeftB32(dst=sgpr(t.idx), shiftHex=hex(shift), src=sgpr(t.idx + 2),
                            comment="TailFolding: K dim %s << %u (low half)" % (what, shift)))
