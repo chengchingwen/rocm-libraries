@@ -457,7 +457,7 @@ class TestLoopModelScaleMerge:
     """The MODELLED merge must equal the grouping the scale reads actually emit.
 
     `loopModelTarget` tells theta how many tiles one scale ds_load covers, and theta turns that
-    into the carrier a consumer addresses.  Under `WaveTileContiguousA` a read group holds ONE
+    into the carrier a consumer addresses.  Under `_WaveTileContiguousA` a read group holds ONE
     scale tile, so taking the parent's configured VectorWidth doubles the modelled merge while
     the plan still emits pairs -- the consumer then reads a carrier the fill never wrote, which
     the register-dataflow check reports as WRONG SOURCE.
@@ -473,7 +473,7 @@ class TestLoopModelScaleMerge:
             # separates them, so a test that set just one of the two would not discriminate.
             "VectorWidthA": 2,
             "VectorWidthMXSA": 2,
-            "WaveTileContiguousA": contiguous,
+            "_WaveTileContiguousA": contiguous,
         }
 
     def test_merge_follows_the_scale_read_width(self):

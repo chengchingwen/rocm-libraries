@@ -81,7 +81,7 @@ def mxScaleBlockWidth(writer, kernel, tc, lrvw):
     return None
   caps = getattr(writer.states, "asmCaps", {}) or {}
   # THE SCALE'S OWN READ WIDTH, not the parent's configured one.  They are equal by derivation
-  # (`VectorWidthMXSA = VectorWidthA`) except under `WaveTileContiguousA`, where one read group
+  # (`VectorWidthMXSA = VectorWidthA`) except under `_WaveTileContiguousA`, where one read group
   # holds a single scale tile; taking the parent's 2 there doubles the modelled merge while the
   # plan still emits pairs, and the carrier a consumer addresses stops being the one filled.
   vw = int(mxReadVectorWidth(kernel, tc))
