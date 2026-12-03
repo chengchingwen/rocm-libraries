@@ -124,7 +124,7 @@ class TensorDataMoverLoad(TensorDataMover):
         # The wave offset shrinks only when the split cuts the wave's axis.
         _geo = writer.tdmSplitGeometry(kernel, tp)
         tdmSplit: int = _geo.factor
-        waveSplitDiv: int = 1 if _geo.splitDim == 0 else tdmSplit
+        waveSplitDiv: int = _geo.rowCountDivisor
         du: int = kernel["DepthU"]
         if "MXS" in tc:
             subTc0 = tc[3]
@@ -252,7 +252,7 @@ class TensorDataMoverLoad(TensorDataMover):
         # cuts dim1, i.e. when the geometry put the divisor there.
         _geo = writer.tdmSplitGeometry(kernel, tp)
         tdmSplit: int = _geo.factor
-        waveSplitDiv: int = 1 if _geo.splitDim == 0 else tdmSplit
+        waveSplitDiv: int = _geo.rowCountDivisor
         if tlu and ((kernel["ProblemType"]["Sparse"] == 1 and tc.endswith("A")) or (kernel["ProblemType"]["Sparse"] == 2 and tc.endswith("B"))):
             tile1Size = tile1Size // 2
         if ("MXS" in tc):
