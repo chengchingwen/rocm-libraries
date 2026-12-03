@@ -62,7 +62,7 @@ from ..Components.DecouplePGR import pgrLevelsForTensors, ldsBlocksForPgrLevel, 
 from ..Components.TDMFuse import TDM_FUSE_GROUPING, TDM_SCALE_TENSORS, tdmBothTensors, \
                                        tdmFusedGroups, tdmGroupingAccepted, \
                                        tdmGroupingName, tdmKDimTrackable, tdmLiveScales, \
-                                       tdmTailFoldKDimField, \
+                                       tdmSetGroup, tdmTailFoldKDimField, tdmTailFoldKDimInRows, \
                                        tdmABShareOneLoad, tdmPairOnEveryWave, \
                                        tdmPapRejectReason, tdmScaleSharesDataSet, tdmSeparateABDescriptors, \
                                        tdmSharedScaleSetActive, tdmFusePaired, \
@@ -1134,6 +1134,31 @@ def tailFoldable(state):
     # K dim units of a power-of-2 size: bytes for <= 1-byte types (F8/F6/F4), elements otherwise
     or any(b > 1 and b not in (2, 4, 8, 16) for b in elemBytes))
   return not unsupported
+
+
+def loopModelCarriesFoldedKRegionWalk(state):
+  """The loop model can move the folded K extent with its TDM region walk, so folding is emittable.
+
+  `tailFoldable` already excludes the scalar `TDMSplit`, but a per-operand `TDMSplitA/B` on the
+  reduction axis still walks storage regions ALONG K, and the walk moves the extent by the
+  region's step in BYTES (`Components/LoopModel/TdmRegion._tailFoldRegionKDim`).  A K dim counted
+  in dim1 rows (NN / NT / TT) has no byte step, and nothing else measures that walk, so such a
+  kernel keeps its tail loop rather than read a full region past K on the last k-tile.  Only the
+  loop model walks the regions itself; the scaffold's own walk is inside `globalReadDo`.
+
+  The walk belongs to the descriptor SET, not to the operand: one member's DU split steps the one
+  shared base, so a row-counted member of that set is unservable even when it is not the member
+  the walk is issued through.  An MT split walks the free axis and moves no K at all.
+  """
+  if not state.get("UseLoopModel", False):
+    return True
+  for tc in ("A", "B"):
+    if not tdmTailFoldKDimInRows(state, tc):
+      continue
+    members = tdmSetGroup(state, tc) or (tc,)
+    if any(TDMSplit.split_of(state, m)[1] == TDMSplit.AXIS_DU for m in members):
+      return False
+  return True
 
 
 class Solution(collections.abc.Mapping):
@@ -5101,7 +5126,7 @@ class Solution(collections.abc.Mapping):
     # K - StreamKLocalStart * DU (KernelWriterAssembly.tailFoldSkStart).
     if not state["ReuseAcrossPersistent"]:
       state.pop("_TailFolding", None)
-      if tailFoldable(state):
+      if tailFoldable(state) and loopModelCarriesFoldedKRegionWalk(state):
         state["_TailFolding"] = True
         state["NoTailLoop"] = True
 

@@ -758,8 +758,14 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SMaxI32(dst=kdim, src0=kdim, src1=0, comment="TailFolding: scale K dim >= 0"))
       if wrapPrefetchIndex is not None:
         if wrapPrefetchIndex:
-          module.add(SAddU32(dst=kt, src0=self.loopCounter(kernel, self.states.unrollIdx), src1=wrapPrefetchIndex,
-                             comment="remove pf(%u)" % wrapPrefetchIndex))
+          # GIR's lead can be negative (a steady advance runs a chunk behind the counter's frame)
+          # where the scaffold's prefetch index never is; s_add takes no negative literal.
+          if wrapPrefetchIndex > 0:
+            module.add(SAddU32(dst=kt, src0=self.loopCounter(kernel, self.states.unrollIdx), src1=wrapPrefetchIndex,
+                               comment="remove pf(%u)" % wrapPrefetchIndex))
+          else:
+            module.add(SSubU32(dst=kt, src0=self.loopCounter(kernel, self.states.unrollIdx), src1=-wrapPrefetchIndex,
+                               comment="GIR wrap lead(-%u)" % -wrapPrefetchIndex))
           module.add(SCmpEQU32(src0=sgpr("StaggerUIter"), src1=kt, comment="Is this wrapIter? (pf)"))
         else:
           module.add(SCmpEQU32(src0=self.loopCounter(kernel, self.states.unrollIdx), src1=sgpr("StaggerUIter"),
