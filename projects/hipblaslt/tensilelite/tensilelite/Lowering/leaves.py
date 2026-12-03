@@ -31,11 +31,11 @@ _VALU_STATE = {"A": "a", "B": "b", "MXSA": "mxsa", "MXSB": "mxsb", "Metadata": "
 
 
 def _contiguousStep(kernel, tc, matrixInstT) -> int:
-    """Free-axis elements per wave tile under `WaveTileContiguousA`, 0 when it is off.
+    """Free-axis elements per wave tile under `_WaveTileContiguousA`, 0 when it is off.
 
     It names A and the scale that rides with it; B keeps its wave-group distribution, which is
     the same pair `Components/LocalRead.py` and `LraTileAssignment` test."""
-    if tc not in ("A", "MXSA") or not kernel.get("WaveTileContiguousA"):
+    if tc not in ("A", "MXSA") or not kernel.get("_WaveTileContiguousA"):
         return 0
     return int(matrixInstT)
 
@@ -145,7 +145,7 @@ class LdsReadTileContext:
     segRowShape: int = 0
     segCompCols: int = 0
     segWriteStrideBytes: int = 0
-    # WaveTileContiguousA: the free-axis step PER WAVE TILE, 0 = the ordinary vector-group
+    # _WaveTileContiguousA: the free-axis step PER WAVE TILE, 0 = the ordinary vector-group
     # distribution.  See `lds_geometry.free_position`; the wave stride it pairs with is
     # `LraTileAssignment`'s (shared, so the base already carries it).
     contiguousStep: int = 0

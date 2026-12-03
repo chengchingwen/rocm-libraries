@@ -78,7 +78,7 @@ def free_position(ctx, t: int) -> int:
     business (`tile_row`); the position itself is not, which is why `wave_region_span`,
     `localReadDo` and this module can all ask for it and get one answer.
 
-    WaveTileContiguousA hands the wave CONSECUTIVE instruction rows instead, so the group jump
+    _WaveTileContiguousA hands the wave CONSECUTIVE instruction rows instead, so the group jump
     and the within-group jump become the same `contiguousStep` and the two terms collapse to
     `t * step`.  That is `localReadDo`'s contiguous arm (`vCols = vIdx*matrixInstT*vw`,
     `freeStep = matrixInstT`) and `localReadMX`'s (`mStep = MatrixInstM*vw`, `offset_val *=
