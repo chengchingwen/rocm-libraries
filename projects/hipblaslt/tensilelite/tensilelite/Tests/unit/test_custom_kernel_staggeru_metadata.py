@@ -1018,6 +1018,9 @@ class _Writer:
     def hoist(self, kernel, tcA="A"):
         return str(KernelWriterAssembly._hoistTdmSharedScaleWrapUSel(self, kernel, tcA))
 
+    def wrapUHoisted(self, kernel):
+        return KernelWriterAssembly.tdmWrapUSelHoisted(self, kernel)
+
     def declareStagger(self, kernel):
         return str(KernelWriterAssembly.declareStaggerParms(self, kernel))
 
@@ -1167,6 +1170,28 @@ def test_hoist_does_not_disturb_the_scale_wrapu_registers():
         if "s_cselect_b32" in line:
             assert line.split(",")[0].endswith("s[sgprWrapUA+0]") or \
                    line.split(",")[0].endswith("s[sgprWrapUA+1]")
+
+
+@pytest.mark.parametrize("tdmFuse", [0, 1, 2, 3])
+def test_every_wave_separated_row_asks_for_the_hoist(tdmFuse):
+    """Which fold to emit is `hoistWaveParityWrapUSel`'s to decide, not this gate's.
+
+    A gate that admits only the `{A, B}` row makes `_hoistTdmSharedScaleWrapUSel`
+    unreachable, and `tdmIncrementABWaveSperated` has no in-loop fallback on the
+    shared-scale arm -- it reads the SET OWNER's WrapU expecting this fold to have run,
+    so the scales' waves would wrap by the owner's distance.
+    """
+    kernel = _kernel(tdmFuse=tdmFuse)
+    assert _Writer(kernel).wrapUHoisted(kernel) is True
+
+
+def test_a_single_wave_or_no_stagger_code_asks_for_nothing():
+    kernel = _kernel(numWaves=1)
+    assert _Writer(kernel).wrapUHoisted(kernel) is False
+    kernel = _kernel()
+    writer = _Writer(kernel)
+    writer.states.staggerUCode = False
+    assert writer.wrapUHoisted(kernel) is False
 
 
 # ------------------------------------------------------ the packed argument ---
