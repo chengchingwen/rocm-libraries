@@ -1406,8 +1406,6 @@ _MX_PROBLEMS = {"mx": {}, "no_mx": _NO_MX, "mx_a": _MXSA_ONLY, "mx_b": _MXSB_ONL
 @pytest.mark.parametrize("mx", sorted(_MX_PROBLEMS))
 def test_solution_rejects_rows_one_to_three_on_one_wave(
         _gp_gfx1250, gfx1250_iim, assembler, capsys, fuse, mx):
-    if fuse == 1 and mx == "no_mx":
-        pytest.skip("downgrades to TDMFuse=0; see test_one_wave_no_scale_downgrades_to_zero")
     sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=fuse,
                        ProblemType=_MX_PROBLEMS[mx], **_ONE_WAVE_64X64)
     assert sol.get("Valid") is False
@@ -2336,9 +2334,9 @@ _LAYER_DECLINES = {
     "tdmsplit_one_wave": ((1, 2, 3), dict(_ONE_WAVE_64X64, TDMSplit=True),
                           "TDMSplit is currently disabled"),
     "one_wave": ((1, 2, 3), _ONE_WAVE_64X64, "needs more than one wave (NumWaves=1)"),
-    # TDMFuse=1 is absent: with no scale to pair on one wave the row IS TDMFuse=0, so
-    # derivation downgrades it instead of refusing (test_one_wave_no_scale_downgrades_to_zero).
-    "one_wave_no_mx": ((2, 3), dict(_ONE_WAVE_64X64, ProblemType=_NO_MX),
+    # TDMFuse=1 is here too: having no scale to pair does not make the row reachable, so one
+    # wave refuses it by the same rule as 2 and 3 rather than resolving it to TDMFuse=0.
+    "one_wave_no_mx": ((1, 2, 3), dict(_ONE_WAVE_64X64, ProblemType=_NO_MX),
                        "needs more than one wave (NumWaves=1)"),
     "subtile": ((1, 2, 3), _SUBTILE, _SUBTILE_RULE),
     "subtile_no_mx": ((1, 2, 3), dict(_SUBTILE, ProblemType=_NO_MX), _SUBTILE_RULE),
@@ -2362,17 +2360,18 @@ def test_every_layer_decline_is_rejected_by_an_earlier_named_rule(
 
 
 @pytest.mark.parametrize("subtile", [False, True], ids=["dense", "subtile"])
-def test_one_wave_no_scale_downgrades_to_zero(
+def test_one_wave_no_scale_rejects_row_one(
         _gp_gfx1250, gfx1250_iim, assembler, capsys, subtile):
-    """One wave shares no descriptor, so TDMFuse=1 with no scale to pair IS TDMFuse=0."""
+    """TDMFuse=1 on one wave is refused even with no scale to pair.
+
+    Resolving it to TDMFuse=0 instead would accept a second solution the name cannot tell apart
+    from the TDMFuse=0 fork, which is the duplicate the hint rules refuse elsewhere.
+    """
     overrides = dict(_ONE_WAVE_64X64, ProblemType=_NO_MX)
     if subtile:
         overrides["UseSubtileImpl"] = True
-    sol0, _ = _derive(gfx1250_iim, assembler, capsys, TDMFuse=0, **overrides)
     sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=1, **overrides)
-    assert sol.get("Valid") is sol0.get("Valid"), out
-    if sol.get("Valid"):
-        assert sol._state["TDMFuse"] == 0, out
+    assert sol.get("Valid") is False, out
 
 
 @pytest.mark.parametrize("mx", ["mx", "no_mx"])
@@ -2380,9 +2379,6 @@ def test_one_wave_no_scale_downgrades_to_zero(
 def test_one_wave_subtile_rows_are_rejected(
         _gp_gfx1250, gfx1250_iim, assembler, capsys, fuse, mx):
     """Subtile does not lift the one-wave limit: rows 1-3 are rejected, by it wherever TDMFuse=0 derives."""
-    if fuse == 1 and mx == "no_mx":
-        pytest.skip("one wave with no scale to pair downgrades TDMFuse=1 to 0; see "
-                    "test_one_wave_no_scale_downgrades_to_zero")
     overrides = dict(_ONE_WAVE_64X64, UseSubtileImpl=True, ProblemType=_MX_PROBLEMS[mx])
     sol0, out0 = _derive(gfx1250_iim, assembler, capsys, TDMFuse=0, **overrides)
     sol, out = _derive(gfx1250_iim, assembler, capsys, TDMFuse=fuse, **overrides)
