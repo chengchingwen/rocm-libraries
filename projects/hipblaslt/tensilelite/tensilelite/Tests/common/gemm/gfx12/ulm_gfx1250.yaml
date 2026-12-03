@@ -496,6 +496,73 @@ BenchmarkProblems:
           - Exact: [256, 256, 1, 416]
           - Exact: [257, 129, 1, 416]
 
+  # mxf8 TN at DepthU 512 -- the TDM ITERATE x TDMSplit diagonal.
+  #
+  # The derived VectorWidth is 4, so DepthU*bpe*VW = 2048 exceeds the 1024 B pad_interval and
+  # both operands enter iterate mode.  A DU split then packs the LDS image to a DepthU/2 row
+  # while the walk must still count MT/numComp rows.  DepthU 256 cannot reach this -- it gives
+  # exactly 1024, which is not > 1024, so every other block here is TDMIM0.
+  #
+  # Its own block rather than a second DepthU on the block above, and TDMFuse pinned to 0,
+  # because iterate mode costs 4 SGPRs per descriptor set (Group2/3) that DepthU 256 does not
+  # pay: MacroTile 128 reaches 104 of the 106 at TDMFuse 0, and TDMFuse 1/2/3 then overflow in
+  # `cmpNamedArgTypeEq` / `computeStoreSrdStart`.  That ceiling is pre-existing -- measured
+  # identical with and without the iterate split fix -- and is deliberately left alone here;
+  # widening the block above to DepthU 512 would have added 7920 failing kernels.
+  -
+    -
+      OperationType: GEMM
+      DataType: F8
+      DestDataType: s
+      ComputeDataType: s
+      HighPrecisionAccumulate: True
+      MXBlockA: 32
+      MXBlockB: 32
+      DataTypeMXSA: e8
+      DataTypeMXSB: e8
+      TransposeA: True
+      TransposeB: False
+      UseBeta: True
+      Batched: True
+
+    - InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 128, 1,  1,  4, 4,  2, 2]
+        - DepthU: [512]
+        - WavefrontSize: [32]
+        - UseLoopModel: [true]
+        - UseSubtileImpl: [false]
+        - TDMInst: [3]
+        - TDMIterateMode: [-1]
+        - LDSTrInst: [false, true]
+        - LDSSegmentInterleave: [0, 1]
+        - SourceSwap: [false]
+        - ExpandPointerSwap: [false]
+        - StaggerU: [0]
+        - PrefetchGlobalRead: [1, 2]
+        - PrefetchLocalRead: [1, 3]
+        - ScheduleIterAlg: [4]
+        - VectorWidthA: [-1, 1, 2, 4]
+        - VectorWidthB: [-1, 1, 2, 4]
+        - TDMSplitA: [0, 1, 2]
+        - TDMSplitB: [0, 1, 2]
+        - TDMFuse: [0]
+        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaOuterOrder: [-1]
+      BenchmarkForkParameters:
+      JoinParameters:
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: [256, 256, 1, 1024]
+          - Exact: [256, 256, 1, 512]
+          - Exact: [257, 129, 1, 1024]
+          - Exact: [256, 256, 1, 672]   # tail: DepthU + MatrixInstK + ASEM(32)
+          - Exact: [257, 129, 1, 672]   # edge+tail: both forks clamp one descriptor
+
   # mxf8 TN, scales on A only -- B's scale operand reads the all-ones ValuMXSDummy
   -
     -
