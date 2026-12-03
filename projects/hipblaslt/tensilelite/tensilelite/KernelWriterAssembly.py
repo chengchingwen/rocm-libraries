@@ -26165,15 +26165,19 @@ class KernelWriterAssembly(KernelWriter):
       return module
 
   @staticmethod
-  def _tdmIterTileDim1(kernel, tc, du, dtype) -> int:
+  def _tdmIterTileDim1(kernel, tc, du, dtype, rowWidthDiv: int = 1) -> int:
     """N-rows-per-iter for a TDM iterate-mode descriptor: how many rows of
-    `bytes_per_row = round(DepthU * bpe)` fit in one LDS pad block."""
+    `bytes_per_row = round(DepthU * bpe) // rowWidthDiv` fit in one LDS pad block.
+
+    `rowWidthDiv` is `TdmSplitGeometry.rowWidthDivisor`: a split that packs the LDS image
+    shortens the ROW.  It does not shorten the row COUNT -- that is `rowCountDivisor`, and
+    applying the factor to both is how a DU split loses half the macro tile."""
     lbspp = kernel["LdsBlockSizePerPad%s" % tc]
-    bytes_per_row = int(round(du * dtype.numBytes()))
+    bytes_per_row = int(round(du * dtype.numBytes())) // rowWidthDiv
     if bytes_per_row == 0 or lbspp % bytes_per_row != 0:
       raise RuntimeError(
           f"TDM iterate {tc}: LdsBlockSizePerPad({lbspp}) not a multiple of "
-          f"bytes_per_row({bytes_per_row}=round(DepthU*bpe)).")
+          f"bytes_per_row({bytes_per_row}=round(DepthU*bpe)//{rowWidthDiv}).")
     return lbspp // bytes_per_row
 
   def _emitTdmIterCount(self, mod, sIter, remainRowsSgpr, rows_per_il, tile_dim1):
@@ -26222,7 +26226,9 @@ class KernelWriterAssembly(KernelWriter):
     Only wave-separated mode shares one descriptor between A and B. Otherwise it
     serves A alone, so B must not take part in the parity select.
 
-    Callers are inside the TDMSplit branch, so dim1Divisor is 2."""
+    A caller being inside the TDMSplit branch says nothing about THIS member: under an
+    asymmetric split the partner is unsplit, and a split that packs the image shortens the
+    row rather than the row count.  Both divisors therefore come from its own geometry."""
     consts = []
     waveSeparated = self.isTdmWaveSeparated(kernel)
     tPs = (self.tPA, self.tPB) if waveSeparated else (self.tPA, None)
@@ -26238,8 +26244,10 @@ class KernelWriterAssembly(KernelWriter):
       dtype = kernel["ProblemType"]["DataType%s" % tc]
       # This member's own share of the tile; unseparated, every wave cooperates.
       loadsPerTile = tdmWaveComponents(kernel, tc)[0] if waveSeparated else kernel["NumWaves"]
-      rowsPerIl = mt // (loadsPerTile * 2)
-      consts.append((rowsPerIl, self._tdmIterTileDim1(kernel, tc, kernel["DepthU"], dtype)))
+      geo = self.tdmSplitGeometry(kernel, tP)
+      rowsPerIl = mt // (loadsPerTile * geo.rowCountDivisor)
+      consts.append((rowsPerIl, self._tdmIterTileDim1(kernel, tc, kernel["DepthU"], dtype,
+                                                      geo.rowWidthDivisor)))
     return consts
 
   def _emitTdmSplitIterCount(self, mod, kernel, consts, group2, rowsSgpr, sIter):
@@ -26276,14 +26284,17 @@ class KernelWriterAssembly(KernelWriter):
     mod.add(comp.setIterations(group2, sIter))
 
   def _emitTdmIterateInit(self, mod, kernel, tc, dtype, du, mt, perIssueLoadRowDivisor,
-                          descSgprName, strideRefName, remainRowsSgpr):
+                          descSgprName, strideRefName, remainRowsSgpr, rowWidthDivisor=1):
     comp = TensorDataMoverLoad.find(self)
     bpe = dtype.numBytes()
     dss = TensorDataMoverLoad.dataSizeShift(dtype)
     lbspp = kernel["LdsBlockSizePerPad%s" % tc]
     pad_bytes = int(round(kernel["LdsPad%s" % tc] * bpe))
 
-    tile_dim1 = self._tdmIterTileDim1(kernel, tc, du, dtype)
+    # A packed split shortens the row and leaves the row count alone, so the two divisors
+    # are complements: exactly one of them is the factor. `lds_inc` is one pad block either
+    # way, which is why `iter_count` comes out the same as the unsplit walk's.
+    tile_dim1 = self._tdmIterTileDim1(kernel, tc, du, dtype, rowWidthDivisor)
     rows_per_il = mt // perIssueLoadRowDivisor
 
     if tile_dim1 == 0 or rows_per_il % tile_dim1 != 0:
@@ -26874,7 +26885,8 @@ class KernelWriterAssembly(KernelWriter):
     # Moving the wave divisor to the free axis would change the LDS image
     # without a corresponding read-side region adjustment.
     geo = self.tdmSplitGeometry(kernel, tP)
-    dim1Divisor = geo.factor            # kept for the emitted comments and the seg-interleave math
+    dim1Divisor = geo.factor            # a region is 1/factor of the tile in BYTES on either axis
+    rowDivisor = geo.rowCountDivisor    # ...but it divides the ROW COUNT only on the dim1 axis
     if geo.splitDim == 0:
       tile0Emit, tile1Emit = sizeTile0 // geo.factor, sizeTile1 // numComp
     else:
@@ -27016,7 +27028,8 @@ class KernelWriterAssembly(KernelWriter):
         mod.add(comp.setTensorTile0(descSgprName(1), tile0Emit, self, sizeShifter))
       if isTdmIter:
         mod.add(comp.setTensorTile1(descSgprName(1),
-                                    self._tdmIterTileDim1(kernel, tc, du, dtype), self))
+                                    self._tdmIterTileDim1(kernel, tc, du, dtype,
+                                                          geo.rowWidthDivisor), self))
       else:
         mod.add(comp.setTensorTile1(descSgprName(1), tile1Emit, self))
 
@@ -27063,10 +27076,11 @@ class KernelWriterAssembly(KernelWriter):
         mod.add(SSubI32(sgpr(remainRowsSgpr), sgpr(sizeRefName(ti)), sgpr(remainRowsSgpr)))
         mod.add(comp.setTensorDim1(descSgprName(1), remainRowsSgpr, self, 0, False))
         self._emitTdmIterateInit(mod, kernel, tc, dtype, du, mt,
-                                 perIssueLoadRowDivisor=numWaves * dim1Divisor,
+                                 perIssueLoadRowDivisor=numWaves * rowDivisor,
                                  descSgprName=descSgprName,
                                  strideRefName=strideRefName,
-                                 remainRowsSgpr=remainRowsSgpr)
+                                 remainRowsSgpr=remainRowsSgpr,
+                                 rowWidthDivisor=geo.rowWidthDivisor)
 
     if waveSepMetadata:
       # Only even waves carry metadata (see the numComp / partition assert above), so
@@ -27204,7 +27218,8 @@ class KernelWriterAssembly(KernelWriter):
     # `initTDMDescriptor` for why the two must not travel together.  Here the cooperating unit
     # is `numComp` (two waves per component) rather than `numWaves`; the axis rule is the same.
     geo = self.tdmSplitGeometry(kernel, tP)
-    dim1Divisor = geo.factor
+    dim1Divisor = geo.factor            # a region is 1/factor of the tile in BYTES on either axis
+    rowDivisor = geo.rowCountDivisor    # ...but it divides the ROW COUNT only on the dim1 axis
     if geo.splitDim == 0:
       tile0Emit, tile1Emit = sizeTile0 // geo.factor, sizeTile1 // numComp
     else:
@@ -27431,7 +27446,9 @@ class KernelWriterAssembly(KernelWriter):
               mod.add(SLShiftRightB32(sgpr(tmpSgprWaveOffset), ceil(log2(wavelen)) + 1, sgpr(tmpSgprWaveOffset), "wId=fTid // wavelen // 2"))
             else:
               self._emitTdmCompId(mod, kernel, tc, tmpSgprWaveOffset, waveIdxSgpr)
-            mod.add(SMulI32(sgpr(tmpSgprWaveOffset), sgpr(tmpSgprWaveOffset), round(mt // numComp // dim1Divisor), "woffset = wId * (mt // numComp // dim1Divisor)"))
+            # Rows, so `rowDivisor` -- and it must match the component's GLOBAL base, which
+            # `TensorDataMover` steps by `mt // numComp // waveSplitDiv` (the same rule).
+            mod.add(SMulI32(sgpr(tmpSgprWaveOffset), sgpr(tmpSgprWaveOffset), round(mt // numComp // rowDivisor), "woffset = wId * (mt // numComp // rowDivisor)"))
             mod.add(SSubU32(sgpr(dim1), sgpr(dim1), sgpr(tmpSgprWaveOffset), "consider multiple waves"))
             mod.add(SCMovB32(sgpr(dim1), 0, "set to 0 for waves that no enough data to load"))
             remainRowsSgpr = dim1
@@ -27455,7 +27472,8 @@ class KernelWriterAssembly(KernelWriter):
         # Inside this scope so remainRowsSgpr is still allocated and cannot be handed
         # out as an iterate-init temporary.
         self._emitTdmIterateInit(mod, kernel, tc, dtype, du, mt,
-                                 perIssueLoadRowDivisor=numComp * dim1Divisor,
+                                 perIssueLoadRowDivisor=numComp * rowDivisor,
+                                 rowWidthDivisor=geo.rowWidthDivisor,
                                  descSgprName=descSgprName,
                                  strideRefName=strideRefName,
                                  remainRowsSgpr=remainRowsSgpr)
@@ -27493,7 +27511,8 @@ class KernelWriterAssembly(KernelWriter):
         mod.add(comp.setTensorTile0(descSgprName(1), tile0Emit, self, sizeShifter))
       if isTdmIter:
         mod.add(comp.setTensorTile1(descSgprName(1),
-                                    self._tdmIterTileDim1(kernel, tc, du, dtype), self))
+                                    self._tdmIterTileDim1(kernel, tc, du, dtype,
+                                                          geo.rowWidthDivisor), self))
       else:
         mod.add(comp.setTensorTile1(descSgprName(1), tile1Emit, self))
       if is6bit:

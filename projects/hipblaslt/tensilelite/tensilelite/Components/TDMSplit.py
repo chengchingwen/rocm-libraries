@@ -162,6 +162,18 @@ class TdmSplitGeometry:
     def isSplit(self) -> bool:
         return self.factor > 1
 
+    @property
+    def rowCountDivisor(self) -> int:
+        """What a dim1 ROW-COUNT quantity owes the split — the factor only when the cut lands
+        on dim1.  A `splitDim == 0` cut shortens every row instead and leaves the count alone."""
+        return self.factor if self.splitDim == 1 else 1
+
+    @property
+    def rowWidthDivisor(self) -> int:
+        """What a dim0 ROW-WIDTH quantity owes the split — the complement of `rowCountDivisor`.
+        This is the packed image's row: `splitDim == 0` is exactly `packed`."""
+        return self.factor if self.splitDim == 0 else 1
+
 
 def derive(factor: int, axis, *, tlu: bool, mt: int, du: int, bpe: float,
            ldsBlockSizePerPad: int = 0, ldsPadBytes: int = 0) -> TdmSplitGeometry:
