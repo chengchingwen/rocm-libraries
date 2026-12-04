@@ -5685,11 +5685,13 @@ class Solution(collections.abc.Mapping):
               state["VectorWidthMXS%s" % tc] = vw
 
       # Select the gfx1250 mapping after the ordinary iterate/VW policy resolves widths.
+      # The split term is kernel-wide and `any_split`: this layout needs PAIRED LDS buffers, and
+      # pairing is skipped for a split on either operand.  A split A takes `portSplitA` instead.
       state["_WaveTileContiguousA"] = (tuple(state["ISA"]) == (12, 5, 0)
                                     and state["LDSSegmentInterleave"] != 0
                                     and state["EnableMatrixInstruction"]
                                     and state["MIWaveGroup"] == [2, 2]
-                                    and not state["TDMSplit"]
+                                    and not TDMSplit.any_split(state)
                                     and state["MIWaveTile"][0] > state["VectorWidthA"])
       if state["TDMInst"] and state["_WaveTileContiguousA"] and autoTdmIterateMode:
         # Recompute auto A from its actual padding block below; keep VW fixed.
