@@ -14,8 +14,6 @@ from .edge_state import Advance, Assign
 from .emit_plan import plan_program
 from .nodes import (
     AbsolutePhase,
-    BlockRoleKind,
-    blocks_for_role,
     frame_contract_basis,
     Move,
     RelativePhase,
@@ -187,11 +185,6 @@ def _storage_id(operand, region, storage_ids):
     return storage_ids.setdefault((operand, region), len(storage_ids))
 
 
-def _contract_basis(prog, block):
-    """ST's stable frame basis, derived from structural drain roles."""
-    return frame_contract_basis(prog, block)
-
-
 def _accesses_of(
     action,
     storage,
@@ -289,9 +282,9 @@ def _edges_of(prog, plans, live):
         )
         if not sources or not destinations:
             continue
-        source_basis = _contract_basis(
+        source_basis = frame_contract_basis(
             prog, prog.blocks[source_label])
-        destination_basis = _contract_basis(
+        destination_basis = frame_contract_basis(
             prog, prog.blocks[destination_label])
         for gen, transfer in attrs.transfers.items():
             if int(gen.id) not in live.get(destination_label, ()):
@@ -331,8 +324,9 @@ def _guards_of(prog, plans, domains, first_free_gen):
 
     A branch whose arms all reach every consumer carries no information, so it gets no generation;
     allocating one per correlated branch is what lets the passes that build them stay ignorant of
-    each other -- they agree on a generation id, never on a predicate. Counted-loop edge domains
-    let an earlier branch choice constrain later back and exit edges by the same general rule.
+    each other -- they agree on a generation id, never on a predicate. An edge refuses an arm when
+    that arm's trips cannot take it AND still finish the program, so a branch choice constrains
+    every later edge, loop entry, back edge and exit alike, by the one rule.
     """
     def arms_of(label):
         out = []
@@ -341,61 +335,11 @@ def _guards_of(prog, plans, domains, first_free_gen):
                 out.append((target, domains.admits(label, target)))
         return out
 
-    def split_prefetch_shape(arms):
-        indexed = tuple(enumerate(arms, start=1))
-        peel = next(
-            (
-                (index, prog.blocks[target])
-                for index, (target, _domain) in indexed
-                if prog.blocks[target].block_role.kind
-                is BlockRoleKind.PREFETCH_PEEL
-            ),
-            None,
-        )
-        skip = next(
-            (
-                prog.blocks[target]
-                for _index, (target, _domain) in indexed
-                if prog.blocks[target].block_role.kind
-                is BlockRoleKind.PREFETCH_SKIP
-            ),
-            None,
-        )
-        if (
-            peel is None
-            or skip is None
-            or peel[1].block_role.index != skip.block_role.index
-        ):
-            return None
-        join = next(
-            (
-                block
-                for block in blocks_for_role(prog, BlockRoleKind.JOIN)
-                if block.block_role.index == peel[1].block_role.index
-            ),
-            None,
-        )
-        steady = blocks_for_role(prog, BlockRoleKind.STEADY_COPY)
-        if join is None or len(steady) <= 1:
-            return None
-        steady_labels = {block.label for block in steady}
-        join_edges = tuple(
-            (join.label, target)
-            for target in successor_labels(join)
-            if target in steady_labels
-        )
-        steady_edges = tuple(
-            (block.label, target)
-            for block in steady
-            for target in successor_labels(block)
-            if target in steady_labels
-        )
-        return peel[0], join_edges, steady_edges
-
     everywhere = [(lab, arms_of(lab)) for lab in prog.blocks]
-    consuming = [(src, dst, domains.admits(src, dst))
-                 for src, dst, in ((s, d) for s in prog.blocks for d in dict.fromkeys(
-                     successor_labels(prog.blocks[s])) if d in prog.blocks)]
+    consuming = [(src, dst, domains.live(src, dst))
+                 for src, block in prog.blocks.items()
+                 for dst in dict.fromkeys(successor_labels(block))
+                 if dst in prog.blocks]
 
     generations, incomings, requires = {}, [], []
     for label, arms in everywhere:
@@ -410,8 +354,7 @@ def _guards_of(prog, plans, domains, first_free_gen):
                     if src in after
                     and any(not (d & edge) for _t, d in arms) and any(d & edge for _t, d in arms)
                     and (src, dst) not in {(label, t) for t, _d in arms}]
-        split_prefetch = split_prefetch_shape(arms)
-        if not refusers and split_prefetch is None:
+        if not refusers:
             continue
         gen_id = first_free_gen + len(generations)
         generations[label] = (gen_id, arms)
@@ -425,26 +368,6 @@ def _guards_of(prog, plans, domains, first_free_gen):
                     requires.append(Requires(
                         int(destination), int(source), gen_id,
                         (GUARD_UNDECIDED, index)))
-        if split_prefetch is not None:
-            full_arm, join_edges, steady_edges = split_prefetch
-            for src, dst in join_edges:
-                for source in _anchor_actions(prog, plans, src, False):
-                    for destination in _anchor_actions(prog, plans, dst, True):
-                        requires.append(Requires(
-                            int(destination),
-                            int(source),
-                            gen_id,
-                            (int(full_arm),),
-                        ))
-            for src, dst in steady_edges:
-                for source in _anchor_actions(prog, plans, src, False):
-                    for destination in _anchor_actions(prog, plans, dst, True):
-                        requires.append(Requires(
-                            int(destination),
-                            int(source),
-                            gen_id,
-                            (GUARD_UNDECIDED, int(full_arm)),
-                        ))
         for src, dst, edge in refusers:
             allowed = tuple(sorted(
                 [GUARD_UNDECIDED] + [i for i, (_t, d) in enumerate(arms, start=1) if d & edge]))
@@ -465,7 +388,6 @@ def build_contract(prog) -> Contract:
                            % (storage.unresolved[:4],))
     plans = plan_program(prog)
 
-    actions = [action for block_actions in plans.values() for action in block_actions]
     anchors = {action.action_id: block_actions[0].action_id
                for block_actions in plans.values() if block_actions
                for action in block_actions}
@@ -485,7 +407,7 @@ def build_contract(prog) -> Contract:
                     distributed,
                     by_region,
                     storage_ids,
-                    _contract_basis(prog, prog.blocks[label]),
+                    frame_contract_basis(prog, prog.blocks[label]),
                 ))
     live = _live_generations(prog, plans, contract.accesses)
     contract.edges = _edges_of(prog, plans, live)

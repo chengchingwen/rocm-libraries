@@ -11,16 +11,16 @@ from importlib import import_module
 __all__ = [
     "Axis", "Global", "Shared", "Fragment", "RegionLayout", "Trajectory", "Movement",
     "Operand", "AgentAxisAssignment", "AgentAssignment", "Theta",
-    "build_S", "derive_S", "group_live_peak", "group_width",
+    "build_S", "derive_S", "group_live_peak", "group_register_buffers",
     "MmaShape", "plan_transfers", "mma_shape",
     "frag_regs", "free_tiles", "k_tiles",
     "operand_buffer_regs", "load_regs", "operand_tile_bytes",
     "operand_footprint_regs",
-    "render_geometry", "render_schedule", "render_operand_facts",
+    "render_geometry", "render_operand_facts",
     "validate_loopir", "agent_assignment_consistency",
     "DecodedSchedule", "ThetaTargetProfile", "profile_for_program", "decode_theta",
     "LoopSkeleton",
-    "traversal", "QuantityTable",
+    "QuantityTable",
 ]
 
 
@@ -29,22 +29,20 @@ _MODULE_EXPORTS = {
         "Axis", "Global", "Shared", "Fragment", "RegionLayout", "Trajectory",
         "Movement", "Operand", "AgentAxisAssignment", "AgentAssignment", "Theta",
     ),
-    "traversal": (
+    "geometry": (
         "MmaShape", "plan_transfers", "mma_shape", "frag_regs", "free_tiles",
-        "k_tiles", "group_ring_size", "operand_buffer_regs",
+        "k_tiles", "operand_buffer_regs",
         "load_regs", "operand_tile_bytes", "operand_footprint_regs",
     ),
     "checks": ("validate_loopir", "agent_assignment_consistency"),
-    "render": (
-        "render_geometry", "render_schedule", "render_operand_facts",
-    ),
+    "render": ("render_geometry", "render_operand_facts"),
     "decoder": (
         "DecodedSchedule", "ThetaTargetProfile",
         "profile_for_program", "decode_theta",
     ),
     "skeleton": ("LoopSkeleton",),
     "quantities": (
-        "QuantityTable", "build_S", "derive_S", "group_live_peak", "group_width",
+        "QuantityTable", "build_S", "derive_S", "group_live_peak", "group_register_buffers",
     ),
 }
 _LAZY = {
@@ -55,9 +53,7 @@ _LAZY = {
 
 
 def __getattr__(name):
-    if name == "traversal":
-        value = import_module(f"{__name__}.{name}")
-    elif name in _LAZY:
+    if name in _LAZY:
         value = getattr(import_module(f"{__name__}.{_LAZY[name]}"), name)
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -13,7 +13,6 @@ from .loopir import (
     SHARED,
     STORE,
     TENSOR_LOAD,
-    Axis,
 )
 
 
@@ -48,13 +47,10 @@ class Fragment:
                 raise RuntimeError(f"Fragment.parts={self.parts} must be >=1")
             self.parts = (1,) * self.parts
 
-    def group_labels(self) -> tuple:
+    def groups(self) -> tuple:
         if self.labels is not None:
             return tuple(self.labels)
         return tuple(f"g{i}" for i in range(len(self.parts)))
-
-    def groups(self) -> tuple:
-        return self.group_labels()
 
     def policy_of(self, group):
         gp = self.group_policy or {}
@@ -655,9 +651,6 @@ class Theta:
             None,
         )
         return int(movement.offsets.get(level_name, 0)) if movement is not None else 0
-
-    def off_of(self, operand, hop, level_name) -> int:
-        return self.off_at(operand, hop.op, level_name)
 
     def movement_offsets(self) -> dict:
         return {

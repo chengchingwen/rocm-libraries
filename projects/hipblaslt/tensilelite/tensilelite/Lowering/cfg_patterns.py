@@ -21,10 +21,7 @@ from ..LoopModel.loopir import (
     Cond,
     Let,
     Loop,
-    Movement,
     Region,
-    TENSOR_LOAD,
-    occurrences,
 )
 from .loopir_to_gir import (
     BlockBinding as _BlockBinding,
@@ -40,7 +37,6 @@ from .gir.nodes import (
     Goto,
     Mark,
     Pred,
-    Program,
     Return,
     Trips,
     counted_back_edge,
@@ -214,7 +210,8 @@ def _convert_body(
     destination_delta=0,
     absolute=None,
     profile=None,
-    role_kind=BlockRoleKind.OTHER,
+    carried=False,
+    before_loop=False,
     issue_axes=None,
     source_issue_axes=None,
 ):
@@ -229,7 +226,8 @@ def _convert_body(
         destination_delta=destination_delta,
         absolute=absolute,
         profile=profile,
-        role_kind=role_kind,
+        carried=carried,
+        before_loop=before_loop,
         issue_axes=issue_axes,
         source_issue_axes=source_issue_axes,
     )
@@ -334,7 +332,7 @@ class PipelinePhases(CfgPattern):
             agent_environment,
             absolute=True,
             profile=profile,
-            role_kind=BlockRoleKind.PROLOGUE,
+            before_loop=True,
             issue_axes=issue_axes,
             source_issue_axes=source_issue_axes,
         )
@@ -380,7 +378,7 @@ class PipelinePhases(CfgPattern):
                     source_delta=0,
                     destination_delta=0,
                     profile=profile,
-                    role_kind=BlockRoleKind.STEADY_COPY,
+                    carried=True,
                     issue_axes=issue_axes,
                     source_issue_axes=source_issue_axes,
                 )
@@ -408,7 +406,7 @@ class PipelinePhases(CfgPattern):
                 source_delta=0,
                 destination_delta=0,
                 profile=profile,
-                role_kind=BlockRoleKind.STEADY_COPY,
+                carried=True,
                 issue_axes=issue_axes,
                 source_issue_axes=source_issue_axes,
             )
@@ -420,7 +418,7 @@ class PipelinePhases(CfgPattern):
                 source_delta=1,
                 destination_delta=1,
                 profile=profile,
-                role_kind=BlockRoleKind.STEADY_COPY,
+                carried=True,
                 issue_axes=issue_axes,
                 source_issue_axes=source_issue_axes,
             )
@@ -432,7 +430,7 @@ class PipelinePhases(CfgPattern):
                 source_delta=0,
                 destination_delta=0,
                 profile=profile,
-                role_kind=BlockRoleKind.STEADY_COPY,
+                carried=True,
                 issue_axes=issue_axes,
                 source_issue_axes=source_issue_axes,
             )
@@ -457,7 +455,7 @@ class PipelinePhases(CfgPattern):
                 },
                 absolute=True,
                 profile=profile,
-                role_kind=BlockRoleKind.PROLOGUE,
+                before_loop=True,
                 issue_axes=issue_axes,
                 source_issue_axes=source_issue_axes,
             )
@@ -473,7 +471,6 @@ class PipelinePhases(CfgPattern):
         )
         drain_bodies = []
         for index, step in enumerate(drain_steps):
-            relative = -len(drain_steps) + index
             register_phase = index + 1 if copy_count > 1 else 0
             if nested is None:
                 converted, _ = _convert_body(
@@ -484,7 +481,7 @@ class PipelinePhases(CfgPattern):
                     source_delta=0,
                     destination_delta=0,
                     profile=profile,
-                    role_kind=BlockRoleKind.DRAIN,
+                    carried=True,
                     issue_axes=issue_axes,
                     source_issue_axes=source_issue_axes,
                 )
@@ -509,7 +506,7 @@ class PipelinePhases(CfgPattern):
                     {**agent_environment, step.axis: register_phase},
                     source_delta=0,
                     profile=profile,
-                    role_kind=BlockRoleKind.DRAIN,
+                    carried=True,
                     issue_axes=issue_axes,
                     source_issue_axes=source_issue_axes,
                 )
@@ -522,7 +519,7 @@ class PipelinePhases(CfgPattern):
                         {**agent_environment, step.axis: register_phase},
                         source_delta=1,
                         profile=profile,
-                        role_kind=BlockRoleKind.DRAIN,
+                        carried=True,
                         issue_axes=issue_axes,
                         source_issue_axes=source_issue_axes,
                     )
@@ -537,7 +534,7 @@ class PipelinePhases(CfgPattern):
                     {**agent_environment, step.axis: register_phase},
                     source_delta=0,
                     profile=profile,
-                    role_kind=BlockRoleKind.DRAIN,
+                    carried=True,
                     issue_axes=issue_axes,
                     source_issue_axes=source_issue_axes,
                 )
@@ -563,7 +560,6 @@ class PipelinePhases(CfgPattern):
                     },
                     absolute=True,
                     profile=profile,
-                    role_kind=BlockRoleKind.SHORT,
                     issue_axes=issue_axes,
                     source_issue_axes=source_issue_axes,
                 )
@@ -747,7 +743,8 @@ class LinearPhase(CfgPattern):
                 deps,
                 environment,
                 profile=profile,
-                role_kind=_role(tag).kind,
+                carried=tag in (STEADY, DRAIN),
+                before_loop=tag is PROLOGUE,
                 issue_axes=issue_axes,
                 source_issue_axes=source_issue_axes,
             )

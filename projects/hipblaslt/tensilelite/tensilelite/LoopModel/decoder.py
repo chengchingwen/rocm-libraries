@@ -41,12 +41,7 @@ from .loopir import (
 )
 from .quantities import (
     QuantityTable,
-    _read_placement,
-    _readahead_shift,
-    group_ring_depth,
-    loads_in_place,
     prefetch_distance_for,
-    preloaded_tiles,
     reload_anchor,
     ring_positions,
 )
@@ -61,8 +56,7 @@ class ThetaTargetProfile:
     """Target/lowering context deliberately kept outside LoopIR."""
 
     theta: object
-    depths: object
-    schedule: object
+    quantities: QuantityTable
     read_prefetch: object
     read_advances: object
     read_issue_bindings: object
@@ -74,7 +68,7 @@ class ThetaTargetProfile:
     def shared_ring(self, operand: str) -> int:
         if self.theta.op(operand).trajectory.shared is None:
             return 0
-        return max(1, int(self.depths.shared(operand, 1) or 1))
+        return max(1, int(self.quantities.depths.shared(operand, 1) or 1))
 
     def register_refill_in_place(self, operand: str) -> bool:
         """Whether the finalized read schedule reuses its physical register slot."""
@@ -170,13 +164,10 @@ class ThetaTargetProfile:
         )
         template = self._register_placement_templates.get(template_key)
         if template is None:
-            slots, _source = _read_placement(
-                self.theta,
+            slots, _source = self.quantities.read_placement(
                 descriptor,
-                self.depths,
-                prefetch_steps=int(prefetch_steps),
+                int(prefetch_steps),
                 groups=(label,),
-                plans=self.schedule,
                 split_axes=tuple(issue_axes),
             )
             expression = slots[0][1]
@@ -192,13 +183,7 @@ class ThetaTargetProfile:
                 issue_axes,
             )
             positions = (
-                ring_positions(
-                    self.theta,
-                    descriptor,
-                    label,
-                    width,
-                    issue_axes,
-                )
+                ring_positions(self.theta, descriptor, issue_axes)
                 if carries else 0
             )
             template = expression, width, carries, positions
@@ -362,7 +347,7 @@ class ThetaTargetProfile:
             name: factors for name, factors in read_fold.items() if factors
         }
         metadata = {
-            "buffer_depths": self.depths,
+            "buffer_depths": self.quantities.depths,
             "vgpr_subdivided": any(
                 operand.fragment is not None
                 and geometry.vgpr_group_axis(self.theta, operand) is not None
@@ -380,7 +365,7 @@ class ThetaTargetProfile:
             },
             "register_layout": geometry.register_layout(
                 self.theta,
-                self.depths,
+                self.quantities.depths,
             ),
             "region_axes": {
                 operand.name: tuple(operand.region_axes)
@@ -442,11 +427,8 @@ class ThetaTargetProfile:
             "ring_rotation": {
                 operand.name: {
                     index: (
-                        group_ring_depth(self.theta, operand, group, self.depths),
-                        ring_positions(
-                            self.theta, operand, group,
-                            group_ring_depth(
-                                self.theta, operand, group, self.depths)),
+                        self.quantities.register_buffers(operand, group),
+                        ring_positions(self.theta, operand),
                     )
                     for index, group in enumerate(operand.fragment.groups())
                 }
@@ -499,14 +481,6 @@ class ThetaOperationBundle:
     register_inplace: frozenset
     shared_inplace: frozenset
 
-    @property
-    def depths(self):
-        return self.quantities.depths
-
-    @property
-    def schedule(self):
-        return self.quantities.schedule
-
     def seed_program(self) -> Program:
         """Create a phase-free Program containing the emitted iteration nest."""
 
@@ -536,10 +510,9 @@ class ThetaProfileFactory:
         )
         read_prefetch = {
             operation._identity: int(
-                bundle.schedule.want(
+                bundle.quantities.selected_lead(
                     bundle.operation_descriptors[operation._identity]
                 )
-                or 0
             )
             for operation in final_reads
         }
@@ -560,8 +533,7 @@ class ThetaProfileFactory:
             )
         return ThetaTargetProfile(
             bundle.theta,
-            bundle.depths,
-            bundle.schedule,
+            bundle.quantities,
             read_prefetch,
             read_advances,
             read_issue_bindings,
@@ -588,8 +560,6 @@ def profile_for_program(theta, program: Program, quantities=None):
     if not isinstance(program, Program):
         raise TypeError("profile_for_program expects a LoopIR Program")
     quantities = quantities or QuantityTable(theta)
-    depths = quantities.depths
-    schedule = quantities.schedule
     final_reads = tuple(
         operation
         for operation in operations(program)
@@ -612,12 +582,8 @@ def profile_for_program(theta, program: Program, quantities=None):
     read_signatures = {}
     for operation in final_reads:
         descriptor = descriptors[operation._identity]
-        selected = schedule.want(descriptor)
-        groups = tuple(descriptor.fragment.groups()) or ("g0",)
-        realized = min(
-            schedule.steps(descriptor, group, selected)
-            for group in groups
-        )
+        selected = quantities.selected_lead(descriptor)
+        realized = quantities.realized_lead(descriptor, selected)
         read_prefetch[operation._identity] = int(selected)
         read_advances[operation._identity] = int(
             prefetch_distance_for(theta, descriptor, realized)
@@ -628,15 +594,14 @@ def profile_for_program(theta, program: Program, quantities=None):
 
     return ThetaTargetProfile(
         theta,
-        depths,
-        schedule,
+        quantities,
         read_prefetch,
         read_advances,
         {operation._identity: () for operation in final_reads},
         read_signatures,
         register_inplace_operands(theta, quantities),
         shared_inplace_operands(theta),
-        copy_first_operands(theta, quantities),
+        quantities.copy_first_operands(),
     )
 
 
@@ -644,20 +609,14 @@ def register_inplace_operands(theta, quantities) -> frozenset:
     """Read operands whose register refill reuses its slot in some group."""
 
     depths = quantities.depths
-    schedule = quantities.schedule
     return frozenset(
         operand.name
         for operand in theta.operands
         if operand.trajectory.fragment_fill is not None
         and any(
             depth < 2
-            or loads_in_place(
-                theta,
-                operand,
-                schedule.read_ahead_steps,
-                depths,
-                groups=(group,),
-                plans=schedule,
+            or quantities.loads_in_place(
+                operand, quantities.read_ahead_prefetch_units, group
             )
             for group, depth in depths.groups_of(operand.name).items()
         )
@@ -683,17 +642,6 @@ def shared_inplace_operands(theta) -> frozenset:
     )
 
 
-def copy_first_operands(theta, quantities) -> frozenset:
-    """Copy operands whose tensor load leads the steady body."""
-
-    return frozenset(
-        operand.name
-        for operand in theta.operands
-        if operand.trajectory.shared is not None
-        and quantities.copy_must_lead(operand)
-    )
-
-
 def _coverage_anchor(guard_axes, anchor, advance):
     """Where in its own coverage group a read fires: the leader, or the LAST member."""
     if not advance:
@@ -714,9 +662,8 @@ class ThetaEmitter:
         self.theta = theta
         self.quantities = quantities or QuantityTable(theta)
         self.depths = self.quantities.depths
-        self.schedule = self.quantities.schedule
         self._needs_refill_schedule = any(
-            self.schedule.want(operand) > 0
+            self.quantities.selected_lead(operand) > 0
             for operand in theta.operands
             if operand.trajectory.fragment_fill is not None
             and not operand.is_output
@@ -724,7 +671,7 @@ class ThetaEmitter:
         self._register_inplace = register_inplace_operands(
             theta, self.quantities)
         self._shared_inplace = shared_inplace_operands(theta)
-        self.copy_first = copy_first_operands(theta, self.quantities)
+        self.copy_first = self.quantities.copy_first_operands()
 
         self.params = []
         self.axes = []
@@ -1065,7 +1012,7 @@ class ThetaEmitter:
             ))
         return transfers
 
-    def _copy_nodes(self):
+    def emit_copy_nest(self):
         """One tensor_load per copy step of each unit, then the unfused copies."""
 
         output = []
@@ -1141,7 +1088,7 @@ class ThetaEmitter:
         """The narrowest register ring among the operand's fragment groups."""
 
         return min(
-            max(1, int(self.depths.get(descriptor.name, group)))
+            self.depths.register_buffers(descriptor.name, group)
             for group in self._groups(descriptor)
         )
 
@@ -1173,18 +1120,11 @@ class ThetaEmitter:
     def _read_issue_priority(self, descriptor):
         """Order key of the operand's first retimed read."""
 
-        wanted = self.schedule.want(descriptor)
-        depth = min(
-            self.schedule.steps(descriptor, group, wanted)
-            for group in self._groups(descriptor)
-        )
-        advance, strides, span, extents = _readahead_shift(
-            self.theta,
-            descriptor,
-            depth,
-            self.depths,
-            plans=self.schedule,
-        )
+        quantities = self.quantities
+        depth = quantities.realized_lead(
+            descriptor, quantities.selected_lead(descriptor))
+        advance, strides, span, extents = quantities.readahead_shift(
+            descriptor, depth)
         coverage = geometry.read_coverage(self.theta, descriptor)
         varying = set(geometry.varying_axes(self.theta, descriptor))
         environment = {
@@ -1244,12 +1184,9 @@ class ThetaEmitter:
     def _reload_cycle(self, descriptor, groups):
         selected = tuple(groups or descriptor.fragment.groups())
         width = min(
-            group_ring_depth(
-                self.theta, descriptor, group, self.depths
-            )
-            for group in selected
+            self.depths.register_buffers(descriptor.name, group) for group in selected
         )
-        # The cycle is compared against `advance`, which `_readahead_shift` states in the frame
+        # The cycle is compared against `advance`, which `readahead_shift` states in the frame
         # the ring rotates in: CARRIERS once reads are merged, tile positions otherwise.
         unit = (geometry.carrier_capacity(self.theta, descriptor)
                 if geometry.carrier_ring(self.theta, descriptor)
@@ -1265,7 +1202,7 @@ class ThetaEmitter:
                 self.theta,
                 descriptor,
                 group,
-                max(1, self.depths.get(descriptor.name, group)),
+                self.depths.register_buffers(descriptor.name, group),
                 depth,
             )
             if positions is None:
@@ -1301,9 +1238,7 @@ class ThetaEmitter:
                     self.theta,
                     descriptor,
                     group,
-                    group_ring_depth(
-                        self.theta, descriptor, group, self.depths
-                    ),
+                    self.depths.register_buffers(descriptor.name, group),
                 )
                 for group in selected
             )
@@ -1355,7 +1290,7 @@ class ThetaEmitter:
             isinstance(operation, Movement)
             and operation.op is DS_LOAD
             and descriptor is not None
-            and int(self.schedule.want(descriptor) or 0) > 0
+            and self.quantities.selected_lead(descriptor) > 0
         )
 
     def _retime_read(self, operation):
@@ -1375,19 +1310,11 @@ class ThetaEmitter:
             return 0, 1, 0, {}
         descriptor = self.operation_operand[operation._identity]
         groups = self.operation_groups.get(operation._identity)
-        wanted = self.schedule.want(descriptor)
-        depth = min(
-            self.schedule.steps(descriptor, group, wanted)
-            for group in (groups or descriptor.fragment.groups())
-        )
-        advance, strides, span, extents = _readahead_shift(
-            self.theta,
-            descriptor,
-            depth,
-            self.depths,
-            groups=groups,
-            plans=self.schedule,
-        )
+        quantities = self.quantities
+        depth = quantities.realized_lead(
+            descriptor, quantities.selected_lead(descriptor))
+        advance, strides, span, extents = quantities.readahead_shift(
+            descriptor, depth, groups)
         coverage = geometry.read_coverage(self.theta, descriptor)
         position = Expr.constant(0)
         for name, coefficient in strides.items():
@@ -1481,13 +1408,8 @@ class ThetaEmitter:
         for descriptor in self.read_operands:
             reads = self._reads_for_operand(descriptor)
             seen = set()
-            coordinates = preloaded_tiles(
-                self.theta,
-                descriptor,
-                self.schedule.want(descriptor),
-                self.depths,
-                self.schedule,
-            )
+            coordinates = self.quantities.preloaded_tiles(
+                descriptor, self.quantities.selected_lead(descriptor))
             for ordinal, coordinate in enumerate(coordinates):
                 carrier = self._fill_carrier(descriptor, coordinate)
                 if carrier in seen:
@@ -1574,18 +1496,13 @@ class ThetaEmitter:
         return tuple(head) + (build(0),)
 
     def _emit_iteration_tree(self):
-        body = self._copy_nodes() + self._inner_nest() + self._store_nodes()
+        body = self.emit_copy_nest() + self._inner_nest() + self._store_nodes()
         for descriptor in reversed(self.theta.outer_axes()):
             axis = self.axis_by_name[descriptor.name]
             body = (Loop(axis, 0, axis.extent, body),)
         return body
 
     # --- emission ------------------------------------------------------------
-
-    def emit_copy_nest(self):
-        """Emit only the global-to-shared movement nest."""
-
-        return self._copy_nodes()
 
     def emit(self) -> ThetaOperationBundle:
         """Emit the phase-free iteration nest and immutable assembly facts."""

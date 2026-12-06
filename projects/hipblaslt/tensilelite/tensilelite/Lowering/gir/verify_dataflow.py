@@ -21,13 +21,6 @@ def _wmma_inputs(prog):
     return (mi[0] if len(mi) > 0 else None, mi[1] if len(mi) > 1 else None)
 
 
-def _reg_name(at):
-    """The vgpr group a read WRITES / a wmma READS, keyed as `leaves` names it.
- `tile_flat`, not `tile`: the register file is not region-displaced, so the flat index
- is the register and the within-region index is only the address."""
-    return (at["tc"], at.get("group"), at["reg_buf"], at.get("tile_flat", at["tile"]))
-
-
 def _read_fills(at):
     """Every `(tile_flat, k_flat, residency-pass)` one read act delivers."""
     issue = tuple(at.get("issue") or ())
@@ -35,13 +28,6 @@ def _read_fills(at):
     if not f:
         return ((at.get("tile_flat", at["tile"]), at.get("k_flat", at["k"]), issue),)
     return tuple((e[2], e[4], issue) for e in f)
-
-
-def _expected(prog, at, which):
-    """`(operand, tile_index, reduction_index)` the wmma's `which`-th input demands."""
-    in0, in1 = _wmma_inputs(prog)
-    op = in0 if which == 0 else in1
-    return (op, at["idx0"] if which == 0 else at["idx1"], at["u"])
 
 
 def _event(phase, position, action):
@@ -63,10 +49,6 @@ class _RegFile:
 
     def __init__(self, initial=None):
         self.slots = dict(initial or {})
-
-    def snapshot(self):
-        return {name: (sources, frozenset(sources), event)
-                for name, (sources, _consumed, event) in self.slots.items()}
 
     def clone(self):
         return _RegFile(self.slots)
@@ -337,39 +319,6 @@ def check_source_coverage(prog, phase=None, acts=None) -> list:
         if extra:
             viol.append("%s: operand %s reads source coordinate(s) %s that no wmma consumes"
                         % (phase, op, extra))
-    return viol
-
-
-def check_address_keys(prog, packed, phase=None, acts=None, force_within=False) -> list:
-    """The ADDRESS-level check, which needs one geometry fact the plan does not carry.
-
-    `check_source_coverage` proves the reads name distinct SOURCE coordinates.  That is not the
-    same as distinct ADDRESSES.  The leaf builds an address from TWO coupled choices.
-    
-    """
-    phase, acts = _actions_for_block(prog, phase, acts)
-    if phase is None:
-        return []
-    viol, keys = [], {}
-    for act in acts:
-        if act.kind not in FILL_OPS:
-            continue
-        at = act.at
-        op = at["tc"]
-        p = bool(packed(op))
-        within = p or force_within
-        key = (at.get("region", 0) if p else 0,
-               at["tile"] if within else at.get("tile_flat", at["tile"]),
-               at["k"] if within else at.get("k_flat", at["k"]))
-        src = (at.get("tile_flat", at["tile"]), at.get("k_flat", at["k"]))
-        prev = keys.setdefault((op, key), src)
-        if prev != src:
-            viol.append(
-                "%s: operand %s reads sources %s and %s at the SAME address key %s -- one reads "
-                "the other's bytes.  regions are %s, so the address is built from %s."
-                % (phase, op, prev, src, key,
-                   "PACKED" if p else "CONTIGUOUS",
-                   "region + within-region coords" if p else "flat coords"))
     return viol
 
 

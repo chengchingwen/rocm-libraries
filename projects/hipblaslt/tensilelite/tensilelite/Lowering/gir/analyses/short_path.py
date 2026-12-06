@@ -100,15 +100,10 @@ def _entry_gens(prog):
     return out
 
 
-def _frame_base(prog, blk):
-    """The CHUNK POSITION a block's `gdelta = 0` is stated against, ON THE FOLDED PATH."""
-    return folded_frame_base(prog, blk)
-
-
 def _shared_generation(ref, entry, base=0):
     """The concrete shared generation a Ref names, or None if it names no shared residence.
 
-    `base` is the block's folded-path chunk position (`_frame_base`); `gdelta` is an offset from
+    `base` is the block's folded-path chunk position (`folded_frame_base`); `gdelta` is an offset from
     it, so the chunk named is `base + gdelta` and the generation is that chunk mod the ring."""
     if isinstance(ref.phase, AbsolutePhase):
         return int(ref.phase.value)
@@ -186,7 +181,7 @@ def _trace(prog, labels, entry, step_of, free_axes):
     for lab in labels:
         blk = prog.blocks[lab]
         step = step_of(lab)
-        base = _frame_base(prog, blk)
+        base = folded_frame_base(prog, blk)
         for inst in blk.body:
             if isinstance(inst, Mark):
                 continue

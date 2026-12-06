@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: MIT
 """The LoopModel: theta construction, the LoopIR it decodes to, and the registers it derives.
 
-Covers `tensilelite.LoopModel` (theta, decoder, loopir, traversal, adapter, checks) and
+Covers `tensilelite.LoopModel` (theta, decoder, loopir, geometry, adapter, checks) and
 `tensilelite.Components.LoopModel` (Order, Registers).  A test may lower to GIR to read a derived
 fact back, but what it asserts belongs to the model; `test_gir.py` owns the lowering itself.
 """
 
 import pytest
-from tensilelite.LoopModel import build_S, derive_S, render
-from tensilelite.LoopModel import checks
+from tensilelite.LoopModel import build_S, derive_S
 from tensilelite.LoopModel import adapter
 from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.decoder import decode_theta
@@ -17,14 +16,12 @@ from tensilelite.LoopModel.loopir import GLOBAL, REGISTER, SHARED, Axis
 from tensilelite.LoopModel.theta import Global, Shared, Trajectory
 from tensilelite.Lowering import lower_to_gir
 from tensilelite.Lowering.gir.passes import pipeline, run_pipeline
-from tensilelite.LoopModel import theta as theta_mod# COPY/READ -- the operand roles `off` keys on
-from tensilelite.LoopModel.traversal import presence, presence_axes, summation_names
+from tensilelite.LoopModel.geometry import presence_axes
 from dataclasses import fields
 import inspect
 import subprocess
 import sys
 import tensilelite.LoopModel.loopir as loopir
-from tensilelite.LoopModel import adapter as _adapter
 import ast
 from pathlib import Path
 from types import SimpleNamespace
@@ -247,80 +244,6 @@ def _theta(params):
     return th
 
 
-def _region_loops_over(nodes, out, loops=()):
-    """Find the enclosing region loop for each shared copy."""
-    for nd in nodes:
-        if isinstance(nd, Loop):
-            for b in (nd.bodies or []):
-                _region_loops_over(b, out, loops + (nd,))
-        elif isinstance(nd, Peel) or isinstance(nd, Bind):
-            _region_loops_over(nd.body, out, loops)
-        elif isinstance(nd, Cond):
-            _region_loops_over(nd.then, out, loops)
-            _region_loops_over(nd.els, out, loops)
-        elif isinstance(nd, Inst) and isinstance(nd.op, Load) and nd.op.dst == Space.SHARED:
-            axes = {axis for axis, _value in nd.op.coord}
-            owner = next((loop for loop in reversed(loops) if loop.axis in axes), None)
-            if owner is not None:
-                out.append((owner, nd))
-
-
-def _walk(nodes, env, out):
-    """Flatten the rolled IR to a concrete Inst stream (mirrors render_unrolled + the
-    TensileLite walker): unroll int-extent Loops, bind pinned Branch residues, descend
-    Peels.  `out` receives (kind, inst, env) with kind in {read, copy, wmma}."""
-    for nd in nodes:
-        if isinstance(nd, Loop):
-            # each sub-body over its own half-open range; a single-body loop
-            # reports one range covering the whole trip.
-            for lo, hi, b in nd.ranged_bodies():
-                end = hi if hi is not None else lo + 1
-                for v in range(lo, end):
-                    _walk(b, {**env, nd.axis: v}, out)
-        elif isinstance(nd, Branch):
-            if nd.axis in env:
-                _walk(nd.arms.get(env[nd.axis] % nd.modulus, []), env, out)
-            else:                                  # pinned-residue branch: arm key IS the value
-                for r, arm in nd.arms.items():
-                    _walk(arm, {**env, nd.axis: r}, out)
-        elif isinstance(nd, Peel):
-            _walk(nd.body, env, out)
-        elif isinstance(nd, Bind):
-            # a peel-step iter binding: push the bound value (concrete for prologue/short; a
-            # symbolic drain `T-M+t` stays unbound, body walked symbolically).
-            _walk(nd.body, nd.bound_env(env), out)
-        elif isinstance(nd, Cond):
-            # honor a RESOLVED guard (a pinned drain substep NLL `Pred(k < n_s-dr)`: the reduction
-            # Loop has bound k, so the OOB read-ahead is suppressed for real) -- this is what makes
-            # the drain STAGGER.
-            v = nd.pred.eval(env)
-            if v is None or v:
-                _walk(nd.then, env, out)
-            else:
-                _walk(nd.els, env, out)
-        elif isinstance(nd, Inst):
-            op = nd.op
-            if isinstance(op, Mma):
-                out.append(("wmma", nd, env))
-            elif isinstance(op, Load) and op.dst == Space.REGISTER:
-                out.append(("read", nd, env))
-            elif isinstance(op, Load) and op.dst == Space.SHARED:
-                out.append(("copy", nd, env))
-
-
-def _find_peel(nodes, kind):
-    """Find the prologue/drain Peel, descending the peel-validity Cond that now wraps the whole
-    pipeline (prologue/steady/drain live in its `then`)."""
-    for n in nodes:
-        if isinstance(n, Peel) and n.kind == kind:
-            return n
-        if isinstance(n, Cond):
-            p = _find_peel(n.then, kind)
-            if p is not None:
-                return p
-    return None
-
-
 @pytest.mark.parametrize("pgr", [1, 2, 3])
 def test_counted_loop_exit_translates_the_drain_frame_once(pgr):
     """The exit converts each T-relative drain frame without losing its final steady copy."""
@@ -393,9 +316,9 @@ def test_counted_loop_exit_translates_the_drain_frame_once(pgr):
 
 def test_readahead_prologue_empty_without_dr():
     """dr=0 (no PLR) -> no read-ahead prologue for any operand."""
-    from tensilelite.LoopModel.schedule import preloaded_tiles
+    from tensilelite.LoopModel.quantities import QuantityTable
     th = _theta(BF16_NT_KMN_PLR0)
-    assert preloaded_tiles(th, th.op("A"), 0) == []
+    assert QuantityTable(th).preloaded_tiles(th.op("A"), 0) == []
 
 
 def test_plr0_reuses_one_rotation_unit():
@@ -407,61 +330,15 @@ def test_plr0_reuses_one_rotation_unit():
     assert S.get("B", "g0") == 1
 
 
-def _walk_bodies(node):
-    """Every MUTABLE instruction list in the tree, for fixtures that reorder instructions.
-    Yields the lists themselves, not their owners: a `Loop` may be MULTI-BODY, and its
-    `.body` property deliberately raises rather than silently returning `bodies[0]`.
-    """
-    if isinstance(node, list):
-        yield node
-        for n in node:
-            yield from _walk_bodies(n)
-        return
-    for sub in getattr(node, "bodies", None) or ():
-        yield from _walk_bodies(sub)
-    for attr in ("then", "els"):
-        sub = getattr(node, attr, None)
-        if sub is not None:
-            yield from _walk_bodies(sub)
-
-
-def _loops_with_ranges(nodes, out):
-    for nd in nodes:
-        if isinstance(nd, Loop):
-            if len(nd.bodies) > 1:
-                out.append(nd)
-            for b in nd.bodies:
-                _loops_with_ranges(b, out)
-        elif isinstance(nd, (Peel, Bind)):
-            _loops_with_ranges(nd.body, out)
-        elif isinstance(nd, Cond):
-            _loops_with_ranges(nd.then, out)
-            _loops_with_ranges(nd.els, out)
-
-
-def _count_first_touch(nodes, out):
-    for nd in nodes:
-        if isinstance(nd, Cond):
-            if nd.kind == "first_touch":
-                out.append(nd)
-            _count_first_touch(nd.then, out)
-            _count_first_touch(nd.els, out)
-        elif isinstance(nd, Loop):
-            for b in nd.bodies:
-                _count_first_touch(b, out)
-        elif isinstance(nd, (Peel, Bind)):
-            _count_first_touch(nd.body, out)
-
-
 def test_dr_g_anchors_from_the_floor():
     """Anchor the derivation itself, so a future rewrite cannot silently change WHICH operand
     keeps its look-ahead.
     """
-    from tensilelite.LoopModel.schedule import prefetch_steps_for
+    from tensilelite.LoopModel.quantities import QuantityTable
     def dr_of(order, dr=1, wt=(2, 2)):
         th = _theta({"MIWaveTile": list(wt), "LoopOrder": order, "PrefetchLocalRead": dr})
-        S, _f = build_S(th)
-        return {op.name: prefetch_steps_for(th, op, op.fragment.groups()[0], dr, S)
+        table = QuantityTable(th)
+        return {op.name: table.realized_lead(op, dr)
                 for op in th.operands if op.movements and op.movements[-1].dst == Space.REGISTER}
     for order in ("KMN", "KNM", "MNK", "MKN", "NMK", "NKM"):
         assert dr_of(order) == {"A": 1, "B": 1}, f"{order}: PLR must be honoured for both operands"
@@ -469,19 +346,6 @@ def test_dr_g_anchors_from_the_floor():
     assert dr_of("KMN", dr=2) == {"A": 2, "B": 2}
     # PLR=0 means no read-ahead was requested at all
     assert dr_of("KMN", dr=0) == {"A": 0, "B": 0}
-
-
-def _find_steady(nodes):
-    for n in nodes:
-        if isinstance(n, Loop) and n.outer:
-            return n
-        kids = (list(n.then) + list(n.els) if isinstance(n, Cond) else
-                list(n.body) if isinstance(n, (Peel, Bind)) else
-                [x for b in n.bodies for x in b] if isinstance(n, Loop) else [])
-        r = _find_steady(kids)
-        if r is not None:
-            return r
-    return None
 
 
 def test_broadcast_fan_ignores_a_degenerate_mode():
@@ -493,7 +357,7 @@ def test_broadcast_fan_ignores_a_degenerate_mode():
  A hand-built theta can carry one, so the clause is a real guard, not decoration: without it a
  broadcast mode that re-traverses NOTHING would zero `dr_g` and cost the operand its
  look-ahead."""
-    from tensilelite.LoopModel.traversal import broadcast_width
+    from tensilelite.LoopModel.geometry import broadcast_width
     import dataclasses
     th = _theta({"MIWaveTile": [2, 2], "LoopOrder": "KMN"})
     A = th.op("A")
@@ -511,19 +375,6 @@ def test_broadcast_fan_ignores_a_degenerate_mode():
     th2 = dataclasses.replace(th, ord=(dataclasses.replace(deg, extent=2),) + tuple(th.ord))
     assert broadcast_width(th2, A) == 2, \
         "an extent-2 broadcast mode outer to all of pres(A) MUST fire term (ii)"
-
-
-def _prologue_peels(nodes):
-    """Every `Peel(kind='prologue')` in the tree (both Cond arms)."""
-    out = []
-    for n in nodes:
-        if isinstance(n, Peel) and n.kind == "prologue":
-            out.append(n)
-        kids = (list(n.then) + list(n.els) if isinstance(n, Cond) else
-                list(n.body) if isinstance(n, (Peel, Bind)) else
-                [x for b in n.bodies for x in b] if isinstance(n, Loop) else [])
-        out += _prologue_peels(kids)
-    return out
 
 
 # ===========================================================================
@@ -565,7 +416,7 @@ def test_lds_buffers_above_the_allocation_is_rejected():
 
 def test_dtv_operand_has_no_shared_ring_depth():
     """A direct global-to-register trajectory has no shared depth."""
-    from tensilelite.LoopModel.schedule import build_S
+    from tensilelite.LoopModel.quantities import build_S
     th = _theta({"MIWaveTile": [2, 2], "DepthU": 64, "LoopOrder": "KMN", "DirectToVgprA": True})
     A = th.op("A")
     assert A.trajectory.shared is None
@@ -582,21 +433,21 @@ def test_chunk_reach_is_the_distance_over_the_span():
     `distance = internal_PLR * group_prefetch_unit * carrier_walk_step`; capacity/staging cap the
     selected PLR rather than silently saturating this physical conversion.
     """
-    from tensilelite.LoopModel import schedule, traversal
+    from tensilelite.LoopModel import geometry
     th = adapter.params_to_theta(dict(
         MatrixInstruction=[16, 16, 32, 1], MIWaveTile=[2, 2], DepthU=64, ElemBytes=2,
         LoopOrder="KMN", PrefetchGlobalRead=2, PrefetchLocalRead=1))
     A = next(o for o in th.operands if o.name == "A")
-    level = traversal.readahead_level(th)
+    level = geometry.readahead_level(th)
     assert level[0] == "Ki", level         # KMN: the outermost non-region inner axis
     n_s = level[1]                              # the level's own extent, 2 here
     assert quantities.chunks_crossed(th, A, 0) == 0, "no read-ahead -> no crossing"
     for dr in range(1, n_s + 1):
         assert quantities.chunks_crossed(th, A, dr) == 1, f"dr={dr} must reach exactly one chunk"
     assert quantities.prefetch_distance_for(th, A, n_s + 1) \
-        == (n_s + 1) * traversal.group_prefetch_unit_tiles(th, A)
+        == (n_s + 1) * geometry.group_prefetch_unit_tiles(th, A)
     assert quantities.chunks_crossed(th, A, n_s + 1) == 2, \
-        "the raw physical distance crosses two chunks; Schedule caps it before emission"
+        "the raw physical distance crosses two chunks; the table caps the lead before emission"
 
 
 def _p212_theta(name="baseline"):
@@ -663,7 +514,7 @@ def test_an_operand_BROADCAST_over_the_reduction_does_not_pay_for_it():
     """`free_tiles x k_tiles` multiplies in the THETA-level reduction extent unconditionally, so
  the accumulator -- absent from the reduction by definition -- was counted
  `k_tiles` times over. Presence-derived, with no role test, it is not."""
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel import geometry
     th = _p212_theta()
     k = geometry.k_tiles(th)
     assert k > 1, "this fixture must have >1 reduction substep or the bug is invisible"
@@ -853,7 +704,7 @@ def _mxf8_kernel(order, split):
 
 def _two_tile_fold():
     """The scale read's supplied coverage: `carrier(t) = t // 2`, `slot(t) = t % 2`."""
-    from tensilelite.LoopModel.traversal import TransferCoverage
+    from tensilelite.LoopModel.geometry import TransferCoverage
     tile = Axis("tile", 0)
     return TransferCoverage(
         carrier=tile // 2,
@@ -914,8 +765,8 @@ def test_the_quantum_check_is_clean_on_every_cell():
 
 
 def test_absorbing_the_spanned_axis_removes_the_straddle_on_the_shipping_path():
-    """the actual repair: the axis one instruction SPANS leaves the read hop's traversal."""
-    from tensilelite.LoopModel import traversal as geometry
+    """the actual repair: the axis one instruction SPANS leaves the read hop's geometry."""
+    from tensilelite.LoopModel import geometry
     from tensilelite.LoopModel import adapter
     from tensilelite.Lowering.gir.emit_plan import plan_block
     target = {"ReadVectorElems": {"MXSA": 8, "MXSB": 8},
@@ -1161,10 +1012,8 @@ def test_the_live_peak_is_measured_per_name_not_per_collapsed_ring(order, plr, e
     """requires the peak "per **name**, not per rotation ring" -- "a direct live-range walk on
  the joint `(free-tile, rotation-slot)` name space". Projecting the free tile modes away makes
  two values that live in DIFFERENT names look like they compete for one."""
-    from tensilelite.LoopModel import traversal as geometry
     th = adapter.params_to_theta({"MIWaveTile": [4, 4], "PrefetchLocalRead": plr,
                                     "PrefetchGlobalRead": 2, "LoopOrder": order})
-    steps = geometry._inner_steps(th)
     for name, (l_pf, l_war) in expect.items():
         op = th.op(name)
         g = op.fragment.groups()[0]
@@ -1174,10 +1023,8 @@ def test_the_live_peak_is_measured_per_name_not_per_collapsed_ring(order, plr, e
 
 def test_the_prefetch_lead_in_is_applied_in_the_names_own_sequence():
     """The trap that made the first attempt at the joint-space walk wrong, pinned."""
-    from tensilelite.LoopModel import traversal as geometry
     th = adapter.params_to_theta({"MIWaveTile": [4, 4], "PrefetchLocalRead": 1,
                                     "PrefetchGlobalRead": 2, "LoopOrder": "KMN"})
-    steps = geometry._inner_steps(th)
     op = th.op("A")
     g = op.fragment.groups()[0]
     l_pf = quantities.group_live_peak(th, op, g, post_war=False)
@@ -1191,7 +1038,6 @@ def test_the_per_name_floor_is_never_above_the_collapsed_one():
     been running below its true floor -- a the register-width floor race, not a footprint win.  Swept 630 groups
     when the change landed; this pins a representative slice so a future edit to the walk cannot
     quietly cross that line."""
-    from tensilelite.LoopModel import traversal as geometry
     import itertools
     for order, plr, mt in itertools.product(("KMN", "KNM", "MNK", "NMK", "MKN", "NKM"),
                                             (0, 1, 2), ([2, 2], [4, 4], [4, 2])):
@@ -1202,7 +1048,6 @@ def test_the_per_name_floor_is_never_above_the_collapsed_one():
             if "gives S" not in str(e):
                 raise
             continue                      # no schedulable S here; there is no floor to compare
-        steps = geometry._inner_steps(th)
         for name in ("A", "B"):
             op = th.op(name)
             for g in op.fragment.groups():
@@ -1214,7 +1059,7 @@ def test_the_per_name_floor_is_never_above_the_collapsed_one():
 @pytest.mark.parametrize("mi_k,kext", [(32, 2), (16, 4)])
 def test_whole_set_residency_grows_the_unit_not_the_width_floor(mi_k, kext):
     """A full inner K sweep is represented in unit size while L_floor remains one unit."""
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel import geometry
     th = adapter.params_to_theta({"MIWaveTile": [4, 4], "DepthU": 64,
                                     "MatrixInstruction": [16, 16, mi_k, 1, 1, 4, 4, 2, 2],
                                     "PrefetchLocalRead": 0, "PrefetchGlobalRead": 2,
@@ -1224,29 +1069,26 @@ def test_whole_set_residency_grows_the_unit_not_the_width_floor(mi_k, kext):
         for m in th.inner_axes()
         if m.name == "Ki"
     ) == kext
-    steps = geometry._inner_steps(th)
     a, b = th.op("A"), th.op("B")
     assert quantities.group_live_peak(th, a, a.fragment.groups()[0]) == 1
     assert quantities.group_live_peak(th, b, b.fragment.groups()[0]) == 1
-    assert geometry.group_unit_tiles(th, a, a.fragment.groups()[0]) == kext
-    assert geometry.group_unit_tiles(th, b, b.fragment.groups()[0]) == 4 * kext
+    assert geometry.group_rotation_unit_tiles(th, a) == kext
+    assert geometry.group_rotation_unit_tiles(th, b) == 4 * kext
 
 
 def test_mkn_whole_set_operand_uses_a_larger_unit_not_a_larger_floor():
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel import geometry
     th = adapter.params_to_theta({"MIWaveTile": [4, 4], "PrefetchLocalRead": 0,
                                     "PrefetchGlobalRead": 2, "LoopOrder": "MKN"})
-    steps = geometry._inner_steps(th)
     la = quantities.group_live_peak(th, th.op("A"), th.op("A").fragment.groups()[0])
     lb = quantities.group_live_peak(th, th.op("B"), th.op("B").fragment.groups()[0])
     assert (la, lb) == (1, 1)
-    assert geometry.group_unit_tiles(th, th.op("B"), th.op("B").fragment.groups()[0]) \
-        > geometry.group_unit_tiles(th, th.op("A"), th.op("A").fragment.groups()[0])
+    assert geometry.group_rotation_unit_tiles(th, th.op("B")) \
+        > geometry.group_rotation_unit_tiles(th, th.op("A"))
 
 
 def test_the_walk_satisfies_every_closed_fact_the_paper_commits_to():
     """Unit widths are monotonic in read-ahead and have a one-unit no-prefetch floor."""
-    from tensilelite.LoopModel import traversal as geometry
     import itertools
     checked = dr0 = 0
     for order, plr, mt, du, mik in itertools.product(
@@ -1260,7 +1102,6 @@ def test_the_walk_satisfies_every_closed_fact_the_paper_commits_to():
             if "gives S" not in str(e):
                 raise
             continue                      # no schedulable S here; there is no walk to check
-        steps = geometry._inner_steps(th)
         for nm in ("A", "B"):
             op = th.op(nm)
             dr = quantities.requested_read_ahead(th, op)
@@ -1305,12 +1146,11 @@ def test_plr_is_honoured_on_every_loop_order(order, broadcast_outer_op):
     """`PrefetchLocalRead` is a PARAMETER and the register width is DERIVED, so the two must be
     made to agree by deriving the schedule -- never by quietly lowering PLR.
     """
-    from tensilelite.LoopModel.traversal import reloads_whole_set
-    from tensilelite.LoopModel.schedule import prefetch_refusals
-    from tensilelite.LoopModel.schedule import derive_S
+    from tensilelite.LoopModel.geometry import reloads_whole_set
+    from tensilelite.LoopModel.quantities import QuantityTable, derive_S
 
     th = _theta({**BF16_NT_KMN, "LoopOrder": order})
-    assert prefetch_refusals(th, derive_S(th)) == (), \
+    assert QuantityTable(th, derive_S(th)).refusals() == (), \
         f"{order}: PLR must be honoured on every order now"
 
     got = {op.name for op in th.operands
@@ -1371,7 +1211,7 @@ forbidden = (
     'tensilelite.LoopModel.decoder',
     'tensilelite.LoopModel.emit',
     'tensilelite.LoopModel.ir',
-    'tensilelite.LoopModel.schedule',
+    'tensilelite.LoopModel.quantities',
 )
 loaded = tuple(name for name in forbidden if name in sys.modules)
 raise SystemExit(repr(loaded) if loaded else 0)
@@ -2194,7 +2034,7 @@ def test_removed_first_attempt_values_are_not_public():
 
 def test_lowering_directly_converts_order_without_schedule_policy():
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-    from tensilelite.Lowering.gir.nodes import Move, RelativePhase
+    from tensilelite.Lowering.gir.nodes import Move
 
     program, _wave, load0, load1, reads = _g3_program()
     gir = lower_to_gir(program)
@@ -2216,15 +2056,15 @@ def test_lowering_directly_converts_order_without_schedule_policy():
         "tensilelite.Lowering.loopir_to_gir",
         fromlist=("lower_to_gir",),
     ))
-    assert "LoopModel.traversal" not in source
-    assert "LoopModel.schedule" not in source
+    assert "LoopModel.geometry" not in source
+    assert "LoopModel.quantities" not in source
     assert "TDMSplit" not in source
     assert "TDMFuse" not in source
 
 
 def test_stored_effect_change_removes_derived_edge_and_lowered_dependency():
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-    from tensilelite.Lowering.gir.nodes import Move, RelativePhase
+    from tensilelite.Lowering.gir.nodes import Move
 
     tile = loopir.Axis("tile", 2)
     a = loopir.Operand("A", (tile,))
@@ -2697,7 +2537,7 @@ def test_cached_loopir_text_keeps_target_prefetch_and_vgpr_header():
     from tensilelite.Components.LoopModel.Program import loopModelIrTextCached
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.decoder import decode_theta
-    from tensilelite.LoopModel.schedule import build_S
+    from tensilelite.LoopModel.quantities import build_S
 
     theta = adapter.params_to_theta({
         "MIWaveTile": [2, 2],
@@ -2781,9 +2621,9 @@ def test_prefetch_split_and_loop_order_gir_matrix(
 def test_physical_register_ring_projection_is_materialized_in_loopir(
     ring_overrides, expected_copies
 ):
-    from tensilelite.LoopModel import adapter, traversal
+    from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.decoder import decode_theta
-    from tensilelite.LoopModel.schedule import build_S
+    from tensilelite.LoopModel.quantities import build_S
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 
     params = {
@@ -3121,9 +2961,9 @@ def test_backward_same_iteration_relation_is_kept_conservatively():
 
 
 def test_no_load_loop_is_an_explicit_program_transform():
-    from tensilelite.LoopModel import adapter, traversal
+    from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.decoder import decode_theta
-    from tensilelite.LoopModel.schedule import build_S
+    from tensilelite.LoopModel.quantities import build_S
 
     params = {
         "MIWaveTile": [2, 2],
@@ -3139,7 +2979,6 @@ def test_no_load_loop_is_an_explicit_program_transform():
     }
     point = adapter.params_to_theta(params)
     depths, _minimum = build_S(point)
-    copies = quantities.ring_trip_copies(point, depths)
     decoded = decode_theta(point)
     assert loopir.DRAIN not in {
         region.tag for region in loopir.regions(decoded.program)
@@ -3228,79 +3067,11 @@ def test_quantities_does_not_import_schedule_or_traversal():
     assert forbidden == []
 
 
-def test_schedule_is_an_identity_facade_over_quantities():
-    from tensilelite.LoopModel import quantities, schedule
+def test_legacy_schedule_and_traversal_facades_are_gone():
+    import importlib.util
 
-    names = (
-        "BufferDepths",
-        "OperandPlan",
-        "PrefetchRefusal",
-        "Schedule",
-        "_read_placement",
-        "_readahead_shift",
-        "build_S",
-        "chunks_crossed",
-        "copy_first_operands",
-        "copy_must_be_first",
-        "derive_S",
-        "group_live_peak",
-        "group_reuse_floor",
-        "group_width",
-        "lds_buffers",
-        "loads_in_place",
-        "prefetch_distance_for",
-        "prefetch_refusal",
-        "prefetch_refusals",
-        "prefetch_steps_for",
-        "preloaded_tiles",
-        "quantity_table",
-        "register_reuse_verdict",
-        "reload_positions",
-        "requested_read_ahead",
-    )
-    assert all(
-        getattr(schedule, name) is getattr(quantities, name)
-        for name in names
-    )
-
-
-def test_quantity_table_does_not_call_legacy_schedule_helpers(monkeypatch):
-    from tensilelite.LoopModel import schedule
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("QuantityTable called a legacy schedule facade")
-
-    for name in (
-        "build_S",
-        "group_width",
-        "copy_must_be_first",
-        "loads_in_place",
-    ):
-        monkeypatch.setattr(schedule, name, forbidden)
-
-    point = theta(dict(BF16_NT_KMN))
-    operand = point.op("A")
-    values = quantities.QuantityTable(point).as_mapping(operand)
-    assert values["L_realized"]
-
-
-def test_schedule_facade_uses_injected_quantity_implementation(monkeypatch):
-    import importlib
-    from tensilelite.LoopModel import schedule
-
-    marker = object()
-    with monkeypatch.context() as patch:
-        patch.setattr(quantities, "build_S", lambda *_args, **_kwargs: marker)
-        patch.setattr(
-            quantities,
-            "group_width",
-            lambda *_args, **_kwargs: marker,
-        )
-        importlib.reload(schedule)
-        assert schedule.build_S(None) is marker
-        assert schedule.group_width(None, None, None) is marker
-
-    importlib.reload(schedule)
+    for name in ("schedule", "traversal"):
+        assert importlib.util.find_spec(f"tensilelite.LoopModel.{name}") is None
 
 
 def test_geometry_contains_no_quantity_or_timeline_policy():
@@ -3319,7 +3090,6 @@ def test_geometry_contains_no_quantity_or_timeline_policy():
         "derived_group_reuse_floor",
         "group_live_peak",
         "group_reuse_floor",
-        "group_ring_depth",
         "lds_buffers",
         "prefetch_capacity",
         "prefetch_distance_for",
@@ -3489,8 +3259,8 @@ def _valu_alloc(kernel, tc, bpe):
         adapter.kernel_to_params(kernel),
         validate_register_depths=False,
     )
-    from tensilelite.LoopModel.schedule import BufferDepths
-    depths = BufferDepths(theta, include_shared=False)
+    from tensilelite.LoopModel.quantities import BufferDepths
+    depths = BufferDepths(theta)
     writer = SimpleNamespace(states=SimpleNamespace(
         bpr=4, packDTVA=False, convDTVA=False, packDTVB=False, convDTVB=False))
     writer._loopModelThetaCache = (id(kernel), (theta, depths))
@@ -3798,27 +3568,24 @@ def _f8_split_nkm_register_kernel():
 def test_calculated_f8_split_ring_matches_allocation():
     from tensilelite.Components.LoopModel import Order, Registers
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths
+    from tensilelite.LoopModel.quantities import BufferDepths
 
     kernel = _f8_split_register_kernel()
     Order.calculate(kernel)
     Registers.calculate(kernel)
     theta = adapter.params_to_theta(kernel)
-    depths = BufferDepths(theta, include_shared=False)
+    depths = BufferDepths(theta)
 
-    assert kernel["VgprAllocA"] == quantities.group_ring_depth(
-        theta, theta.op("A"), "g0", depths) == 4
-    assert kernel["VgprAllocB"] == quantities.group_ring_depth(
-        theta, theta.op("B"), "g0", depths) == 3
+    assert kernel["VgprAllocA"] == depths.register_buffers("A", "g0") == 4
+    assert kernel["VgprAllocB"] == depths.register_buffers("B", "g0") == 3
 
 
 def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     from tensilelite.Components.LoopModel import Order, Registers
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel import geometry
     from tensilelite.LoopModel.decoder import decode_theta
-    from tensilelite.LoopModel.schedule import BufferDepths, Schedule, prefetch_refusals
+    from tensilelite.LoopModel.quantities import BufferDepths, QuantityTable
     from tensilelite.Lowering import lower_to_gir
     from tensilelite.Lowering.gir.emit_plan import plan_block
     from tensilelite.Lowering.gir.passes import pipeline, run_pipeline
@@ -3828,8 +3595,8 @@ def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     Order.calculate(kernel)
     Registers.calculate(kernel)
     theta = adapter.params_to_theta(kernel)
-    depths = BufferDepths(theta, include_shared=False)
-    schedule = Schedule(theta, depths)
+    depths = BufferDepths(theta)
+    table = QuantityTable(theta, depths)
 
     expected = {
         "A": (2, 4),
@@ -3837,19 +3604,17 @@ def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     }
     for name, (plr, period) in expected.items():
         operand = theta.op(name)
-        group = operand.fragment.groups()[0]
-        width = quantities.group_ring_depth(theta, operand, group, depths)
         assert not hasattr(operand.fragment, "va_includes_regions")
         assert not hasattr(operand.fragment, "va_time_shares_regions")
         assert quantities.requested_read_ahead(theta, operand, depths) == plr
-        assert schedule.want(operand) == plr
-        assert schedule.steps(operand, group, plr) == plr
-        assert quantities.ring_positions(theta, operand, group, width) == period
+        assert table.selected_lead(operand) == plr
+        assert table.realized_lead(operand, plr) == plr
+        assert quantities.ring_positions(theta, operand) == period
 
     a_slot = geometry.ring_slot(theta, theta.op("A"), "g0", 3)
     assert a_slot.evaluate({"Mo": 1, "Ki": 0, "Mi": 0}) == 2
     assert a_slot.evaluate({"Mo": 1, "Ki": 1, "Mi": 0}) == 0
-    assert prefetch_refusals(theta, depths) == ()
+    assert table.refusals() == ()
 
     decoded = decode_theta(theta)
     split_axes = {

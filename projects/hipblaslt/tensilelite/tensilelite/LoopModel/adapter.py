@@ -856,13 +856,13 @@ def _set_register_depths(theta, kernel):
         clamped = (clr and not bool(kernel.get("VgprAllocExplicit" + side, False))) \
             or int(getattr(operand.fragment, "agent_group_size", 0) or 0) > 0
         # VA counts BUFFERS and VG cuts the buffer, so the period it is clamped against has to be
-        # in buffers too -- `_ring_period` reads this off the fragment, so it must be set first.
+        # in buffers too -- `ring_period` reads this off the fragment, so it must be set first.
         operand.fragment.vgpr_group = vg
 
         def _depth(capacity):
             """The ring this operand ends up with if a slot holds `capacity` carriers."""
             operand.fragment.carrier_slot = int(capacity)
-            return min(alloc, geometry._ring_period(theta, operand)) if clamped else alloc
+            return min(alloc, geometry.ring_period(theta, operand)) if clamped else alloc
 
         if geometry.carrier_ring(theta, operand):
             # The slot a merged read lands in is a layout choice; once it needs more buffers than
@@ -875,7 +875,7 @@ def _set_register_depths(theta, kernel):
             operand.fragment.carrier_slot = int(capacity)
         else:
             operand.fragment.carrier_slot = 0
-            depth = min(alloc, geometry._ring_period(theta, operand)) if clamped else alloc
+            depth = min(alloc, geometry.ring_period(theta, operand)) if clamped else alloc
         unit = geometry.prefetch_unit_tiles(theta, operand)
         if vg > 1 and unit % vg:
             raise RuntimeError(
@@ -911,7 +911,7 @@ def _validate_register_depths(theta, kernel):
         # capped by the ring, which is every unit the operand has to prefetch. The exact
         # region/multi-copy correctness floor is owned by GIR's register-dataflow verifier.
         required = min(value("PrefetchLocalRead", side),
-                       geometry._ring_period(theta, operand))
+                       geometry.ring_period(theta, operand))
         if allocated < required:
             raise RuntimeError(
                 "VgprAlloc%s=%d cannot hold the %d prefetch unit(s) PrefetchLocalRead%s asks "

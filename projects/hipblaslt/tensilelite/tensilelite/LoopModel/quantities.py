@@ -1,6 +1,6 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""Authoritative LoopModel quantities, schedule decisions, and timeline policy."""
+"""Named LoopModel quantities: the formulas and the one table that selects among them."""
 
 from __future__ import annotations
 
@@ -50,12 +50,7 @@ def group_live_peak(theta, operand, group, post_war=True, off=None) -> int:
     if off is None:
         if post_war:
             return concurrent_regions(theta, operand)
-        off = prefetch_distance_for(
-            theta,
-            operand,
-            requested_read_ahead(theta, operand),
-            (group,),
-        )
+        off = selected_distance(theta, operand)
     if off <= 0:
         return 1
     stride = geometry.group_register_positions(theta, operand)
@@ -90,7 +85,7 @@ def derived_group_reuse_floor(theta, operand, group) -> int:
         first, _last = intervals.get(source, (time, time))
         intervals[source] = (first, time)
 
-    maximum = geometry._ring_period(theta, operand)
+    maximum = geometry.ring_period(theta, operand)
     for width in range(1, maximum + 1):
         slot = geometry.ring_slot(theta, operand, group, width)
         by_register = {}
@@ -151,16 +146,11 @@ def group_reuse_floor(
         first, _last = intervals.get(source, (time, time))
         intervals[source] = (first, time)
 
-    maximum = geometry._ring_period(theta, operand)
+    maximum = geometry.ring_period(theta, operand)
     read_order = sorted(intervals, key=lambda source: intervals[source][0])
     at = {source: index for index, source in enumerate(read_order)}
     if lead is None:
-        lead = prefetch_distance_for(
-            theta,
-            operand,
-            requested_read_ahead(theta, operand),
-            (group,),
-        )
+        lead = selected_distance(theta, operand)
     in_flight = max(1, int(lead) + 1)
     for width in range(1, maximum + 1):
         slot = geometry.ring_slot(theta, operand, group, width)
@@ -231,14 +221,14 @@ def requested_read_ahead(theta, operand, depths=None) -> int:
 
     if depths is None:
         return want
-    want = min(want, prefetch_capacity(theta, operand, depths))
+    want = min(want, prefetch_capacity(operand, depths))
     return _staged_prefetch_cap(theta, operand, want)
 
 
-def prefetch_capacity(theta, operand, depths) -> int:
+def prefetch_capacity(operand, depths) -> int:
     """Register capacity in grouped-prefetch units."""
     return sum(
-        max(1, int(depths.get(operand.name, group)))
+        depths.register_buffers(operand.name, group)
         for group in operand.fragment.groups()
     )
 
@@ -332,14 +322,9 @@ def lds_buffers(theta, operand) -> int:
     return max(1, max(0, offset))
 
 
-def group_ring_depth(theta, operand, group, depths) -> int:
-    """VA — physical PU-sized slots in one register group."""
-    return max(1, int(depths.get(operand.name, group)))
-
-
-def ring_positions(theta, operand, group, buffers, extra_axes=()) -> int:
+def ring_positions(theta, operand, extra_axes=()) -> int:
     """P — ring positions traversed by one trip."""
-    return geometry._ring_period(theta, operand, extra_axes)
+    return geometry.ring_period(theta, operand, extra_axes)
 
 
 def ring_trip_copies(theta, depths) -> int:
@@ -350,23 +335,10 @@ def ring_trip_copies(theta, depths) -> int:
             operand.movements and operand.fragment
         ):
             continue
+        period = max(1, ring_positions(theta, operand))
         for group in operand.fragment.groups():
-            buffers = group_ring_depth(
-                theta,
-                operand,
-                group,
-                depths,
-            )
-            period = ring_positions(
-                theta,
-                operand,
-                group,
-                buffers,
-            )
-            turns = max(
-                1,
-                buffers // gcd(buffers, max(1, period)),
-            )
+            buffers = depths.register_buffers(operand.name, group)
+            turns = max(1, buffers // gcd(buffers, period))
             copies = copies * turns // gcd(copies, turns)
     return max(1, copies)
 
@@ -391,12 +363,7 @@ def chunks_crossed(theta, operand, prefetch_steps):
     return (span - 1 + distance) // span
 
 
-def prefetch_distance_for(
-    theta,
-    operand,
-    prefetch_steps,
-    groups=None,
-) -> int:
+def prefetch_distance_for(theta, operand, prefetch_steps) -> int:
     """D = L * U * W in walk positions."""
     if not prefetch_steps:
         return 0
@@ -405,6 +372,11 @@ def prefetch_distance_for(
         * geometry.group_prefetch_unit_positions(theta, operand)
         * geometry.carrier_walk_step(theta, operand)
     )
+
+
+def selected_distance(theta, operand) -> int:
+    """D of the selected lead, before any register or staging cap."""
+    return prefetch_distance_for(theta, operand, requested_read_ahead(theta, operand))
 
 
 # --- register timeline policy ---------------------------------------------------------------
@@ -753,16 +725,10 @@ def reload_anchor(theta, operand, group, buffers, distance):
     return {None: at}
 
 
-def ring_turns(theta, operand, group, buffers) -> int:
+def ring_turns(theta, operand, buffers) -> int:
     """Trips before this register ring returns to its entry phase."""
-    period = max(
-        1,
-        ring_positions(theta, operand, group, buffers),
-    )
-    return max(
-        1,
-        int(buffers) // gcd(int(buffers), period),
-    )
+    period = max(1, ring_positions(theta, operand))
+    return max(1, int(buffers) // gcd(int(buffers), period))
 
 
 def reload_positions(theta, operand, group, buffers, distance):
@@ -781,7 +747,7 @@ def reload_positions(theta, operand, group, buffers, distance):
     horizon = (
         min(
             TRIPS_WALKED,
-            ring_turns(theta, operand, group, buffers) + 1,
+            ring_turns(theta, operand, buffers) + 1,
         )
         * steps_per_trip
     )
@@ -824,56 +790,10 @@ def reload_positions(theta, operand, group, buffers, distance):
     return after
 
 
-# --- schedule decisions --------------------------------------------------------------------
+# --- ring depths and refusals ---------------------------------------------------------------
 
 
-def _placeable_read_ahead(theta, operand, _depths) -> int:
-    """Operand-level selected lead before register/staging realization."""
-    return requested_read_ahead(theta, operand)
-
-
-def copy_must_be_first(theta, operand, depths, plans=None):
-    plans = Schedule(theta, depths) if plans is None else plans
-    outer = theta.summation_chunk_name()
-    if outer is None:
-        return False
-    selected = plans.want(operand)
-    crossed = max(
-        (
-            chunks_crossed(
-                theta,
-                operand,
-                plans.steps(operand, group, selected),
-            )
-            for group in operand.fragment.groups()
-        ),
-        default=0,
-    )
-    copy_offset = theta.off_at(
-        operand.name,
-        TENSOR_LOAD,
-        outer,
-    )
-    distinct_slot = lds_buffers(theta, operand) > copy_offset
-    return (
-        crossed >= 1
-        and copy_offset == crossed
-        and distinct_slot
-    )
-
-
-def copy_first_operands(theta, depths, plans=None):
-    """Operands whose shared copy must precede this trip's reads."""
-    plans = Schedule(theta, depths) if plans is None else plans
-    return frozenset(
-        operand.name
-        for operand in theta.operands
-        if operand.trajectory.shared is not None
-        and copy_must_be_first(theta, operand, depths, plans)
-    )
-
-
-def _all_varying_coords(theta, operand, varying):
+def _all_varying_coords(theta, varying):
     axes = [
         axis for axis in theta.inner_axes() if axis.name in varying
     ]
@@ -887,103 +807,6 @@ def _all_varying_coords(theta, operand, varying):
             ]
         )
     ]
-
-
-def preloaded_tiles(
-    theta,
-    operand,
-    prefetch_steps,
-    depths=None,
-    plans=None,
-):
-    """Leading physical tiles covered by the selected operand prefetch."""
-    if not prefetch_steps:
-        return []
-    varying = set(geometry.presence(theta, operand))
-    if not varying:
-        return []
-    if depths is not None and plans is None:
-        plans = Schedule(theta, depths)
-    steps = (
-        plans.want(operand)
-        if plans is not None
-        else requested_read_ahead(theta, operand)
-    )
-    if steps < 1:
-        return []
-    coords = _all_varying_coords(theta, operand, varying)
-    read = operand.trajectory.fragment_fill
-    coverage = (
-        getattr(read, "coverage", None)
-        if read is not None
-        else None
-    )
-    factors = geometry.coverage_factors(
-        theta,
-        operand,
-        coverage,
-    )
-    merged = {
-        name
-        for name, _extent in geometry.coverage_candidate_axes(
-            theta,
-            operand,
-        )
-    }
-    leaders, seen = [], set()
-    for coord in coords:
-        if not all(
-            int(coord.get(axis, 0))
-            % max(1, int(factor))
-            == 0
-            for axis, factor in factors.items()
-        ):
-            continue
-        carrier = geometry.coverage_carrier_of(
-            theta,
-            operand,
-            coverage,
-            coord,
-        )
-        if carrier is not None:
-            key = (carrier,) + tuple(
-                sorted(
-                    (name, int(value))
-                    for name, value in coord.items()
-                    if name not in merged
-                )
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-        leaders.append(coord)
-    count = (
-        steps
-        * geometry.group_prefetch_unit_positions(theta, operand)
-    )
-    return leaders[: min(len(leaders), count)]
-
-
-def _prefetching_groups(operand):
-    return tuple(
-        group
-        for group in operand.fragment.groups()
-        if operand.fragment.policy_of(group) != "inplace"
-    )
-
-
-def prefetch_steps_for(
-    theta,
-    operand,
-    group,
-    requested,
-    depths,
-) -> int:
-    """Realized lead for one group after capacity and staging caps."""
-    return min(
-        max(0, int(requested)),
-        requested_read_ahead(theta, operand, depths),
-    )
 
 
 BAND_EMPTY = "band-empty"
@@ -1014,395 +837,8 @@ class PrefetchRefusal:
         )[index]
 
 
-def prefetch_refusal(
-    theta,
-    operand,
-    group,
-    prefetch_steps,
-    depths,
-):
-    """Describe the first selected depth this group did not realize."""
-    if not prefetch_steps:
-        return None
-    derived = prefetch_steps_for(
-        theta,
-        operand,
-        group,
-        prefetch_steps,
-        depths,
-    )
-    if derived >= prefetch_steps:
-        return None
-    buffers = max(1, depths.get(operand.name, group))
-    refused = derived + 1
-
-    def refusal(reason, **values):
-        return PrefetchRefusal(
-            operand.name,
-            group,
-            prefetch_steps,
-            derived,
-            reason,
-            values,
-        )
-
-    if refused > min(
-        prefetch_steps,
-        max(1, buffers - 1),
-    ):
-        return refusal(
-            BAND_EMPTY,
-            depth=refused,
-            buffers=buffers,
-            rate=geometry.group_ring_size(theta, operand, group),
-            fan=geometry.broadcast_width(theta, operand),
-        )
-    peak = group_live_peak(
-        theta,
-        operand,
-        group,
-        off=refused,
-    )
-    if peak > buffers:
-        return refusal(
-            CAPACITY,
-            depth=refused,
-            buffers=buffers,
-            peak=peak,
-        )
-    distance = prefetch_distance_for(
-        theta,
-        operand,
-        refused,
-    )
-    clobbered = [
-        other
-        for other in operand.fragment.groups()
-        if register_reuse_verdict(
-            theta,
-            operand,
-            other,
-            max(1, depths.get(operand.name, other)),
-            distance,
-        )
-        == CLOBBER
-    ]
-    if clobbered:
-        return refusal(
-            ASSIGNMENT,
-            depth=refused,
-            buffers=buffers,
-            distance=distance,
-            groups=clobbered,
-            fan=geometry.broadcast_width(theta, operand),
-        )
-    return refusal(
-        UNKNOWN,
-        depth=refused,
-        buffers=buffers,
-    )
-
-
-def prefetch_refusals(theta, depths, prefetch_steps=None):
-    """All groups that did not realize the requested diagnostic depth."""
-    output = []
-    for operand in theta.operands:
-        if getattr(operand, "is_output", False):
-            continue
-        requested = requested_read_ahead(theta, operand, depths)
-        operand_steps = (
-            requested
-            if prefetch_steps is None
-            else min(max(0, int(prefetch_steps)), requested)
-        )
-        for group in operand.fragment.groups():
-            refusal = prefetch_refusal(
-                theta,
-                operand,
-                group,
-                operand_steps,
-                depths,
-            )
-            if refusal is not None:
-                output.append(refusal)
-    return tuple(output)
-
-
-def _readahead_depth(
-    theta,
-    operand,
-    prefetch_steps,
-    depths,
-    groups=None,
-    plans=None,
-) -> int:
-    selected = (
-        operand.fragment.groups()
-        if groups is None
-        else tuple(groups)
-    )
-    if not selected:
-        return 0
-    plans = Schedule(theta, depths) if plans is None else plans
-    return min(
-        plans.steps(operand, group, prefetch_steps)
-        for group in selected
-    )
-
-
-def _readahead_shift(
-    theta,
-    operand,
-    prefetch_steps,
-    depths,
-    groups=None,
-    plans=None,
-    split_axes=(),
-):
-    extents = geometry.transfer_extents(theta, operand)
-    modes = set(geometry.reload_modes(theta, operand)) | set(
-        split_axes or ()
-    )
-    strides, reload_span = geometry.axis_strides(
-        theta,
-        modes,
-        extents,
-    )
-    steps = _readahead_depth(
-        theta,
-        operand,
-        prefetch_steps,
-        depths,
-        groups,
-        plans,
-    )
-    serves = (
-        tuple(groups)
-        if groups
-        else tuple(operand.fragment.groups())
-    )
-    distance = (
-        prefetch_distance_for(theta, operand, steps, serves)
-        if steps
-        else 0
-    )
-    return distance, strides, reload_span, extents
-
-
-def loads_in_place(
-    theta,
-    operand,
-    prefetch_steps,
-    depths,
-    groups=None,
-    plans=None,
-) -> bool:
-    """Whether the realized refill returns to its source register slot."""
-    shift, _strides, _reload_span, _extents = _readahead_shift(
-        theta,
-        operand,
-        prefetch_steps,
-        depths,
-        groups,
-        plans,
-    )
-    selected = tuple(groups or operand.fragment.groups())
-    unit = geometry.group_register_positions(theta, operand)
-    return bool(shift) and all(
-        shift
-        % max(
-            1,
-            unit
-            * group_ring_depth(
-                theta,
-                operand,
-                group,
-                depths,
-            ),
-        )
-        == 0
-        for group in selected
-    )
-
-
-def _read_placement(
-    theta,
-    operand,
-    depths,
-    prefetch_steps=0,
-    groups=None,
-    plans=None,
-    split_axes=(),
-):
-    shift, strides, reload_span, extents = _readahead_shift(
-        theta,
-        operand,
-        prefetch_steps,
-        depths,
-        groups,
-        plans,
-        split_axes,
-    )
-    slots = []
-    all_groups = operand.fragment.groups()
-    selected = (
-        all_groups
-        if groups is None
-        else tuple(group for group in all_groups if group in groups)
-    )
-    for group in selected:
-        buffers = group_ring_depth(
-            theta,
-            operand,
-            group,
-            depths,
-        )
-        label = group if len(all_groups) > 1 else ""
-        slot = geometry.ring_slot(
-            theta,
-            operand,
-            group,
-            buffers,
-            advance=shift,
-            strides=strides,
-        )
-        slots.append((label, slot))
-    src_slot = None
-    if operand.trajectory.shared_read is not None:
-        lds_depth = depths.shared(operand.name)
-        outer = theta.summation_chunk_name()
-        carried = geometry.position_terms(
-            strides,
-            geometry.read_coverage(theta, operand),
-        )
-        outer_axis = next(
-            axis for axis in theta.ord if axis.name == outer
-        )
-        src_slot = (
-            outer_axis
-            + geometry._position(theta, carried, shift)
-            // reload_span
-        ) % max(1, lds_depth)
-    return tuple(slots), src_slot
-
-
-@dataclass(frozen=True)
-class OperandPlan:
-    """Selected schedule for one operand group."""
-
-    register_buffers: int
-    prefetch_axis: str
-    prefetch_steps: int
-    prefetch_distance: int
-    reload_after: dict
-    lds_buffers: int
-    prefetch_refused: object
-
-
-class Schedule:
-    """Cached schedule decisions for one theta and depth map."""
-
-    def __init__(self, theta, depths):
-        self.theta = theta
-        self.depths = depths
-        self._plans = {}
-        self._steps = {}
-        self._want = {
-            operand.name: _placeable_read_ahead(
-                theta,
-                operand,
-                depths,
-            )
-            for operand in theta.operands
-        }
-
-    def want(self, operand) -> int:
-        """Selected operand-level lead before per-group realization."""
-        return self._want[operand.name]
-
-    @property
-    def read_ahead_steps(self) -> int:
-        return max(
-            (
-                self.want(operand)
-                for operand in self.theta.operands
-                if operand.trajectory.shared_read is not None
-            ),
-            default=0,
-        )
-
-    def steps(self, operand, group, want) -> int:
-        """Per-group realized lead at the selected depth."""
-        key = (operand.name, group, want)
-        if key not in self._steps:
-            self._steps[key] = prefetch_steps_for(
-                self.theta,
-                operand,
-                group,
-                want,
-                self.depths,
-            )
-        return self._steps[key]
-
-    def plan(self, operand, group) -> OperandPlan:
-        key = (operand.name, group)
-        if key not in self._plans:
-            self._plans[key] = self._derive(
-                operand,
-                group,
-                self.want(operand),
-            )
-        return self._plans[key]
-
-    def _derive(self, operand, group, want) -> OperandPlan:
-        theta, depths = self.theta, self.depths
-        width = max(1, depths.get(operand.name, group))
-        steps = self.steps(operand, group, want)
-        distance = prefetch_distance_for(
-            theta,
-            operand,
-            steps,
-        )
-        anchors = reload_positions(
-            theta,
-            operand,
-            group,
-            width,
-            distance,
-        ) or {}
-        reload_after = {}
-        for coord in anchors.values():
-            reload_after.update(coord)
-        level = geometry.readahead_level(theta)
-        return OperandPlan(
-            register_buffers=width,
-            prefetch_axis=level[0] if level else None,
-            prefetch_steps=steps,
-            prefetch_distance=distance,
-            reload_after=reload_after,
-            lds_buffers=lds_buffers(theta, operand),
-            prefetch_refused=prefetch_refusal(
-                theta,
-                operand,
-                group,
-                want,
-                depths,
-            ),
-        )
-
-    def operands(self):
-        for operand in self.theta.operands:
-            if (
-                getattr(operand, "is_output", False)
-                or not getattr(operand, "fragment", None)
-            ):
-                continue
-            for group in operand.fragment.groups():
-                yield operand, group
-
-
-def group_width(theta, operand, group) -> int:
-    """VA selected for one fragment group."""
+def group_register_buffers(theta, operand, group) -> int:
+    """Register buffers (VA) selected for one fragment group."""
     read = operand.trajectory.fragment_fill
     if read is not None and not geometry.presence_axes(
         theta,
@@ -1410,14 +846,8 @@ def group_width(theta, operand, group) -> int:
         hop=read,
     ):
         return 1
-    rate = geometry.group_ring_size(theta, operand, group)
-    serves = _prefetching_groups(operand)
-    distance = prefetch_distance_for(
-        theta,
-        operand,
-        requested_read_ahead(theta, operand),
-        serves if group in serves else (group,),
-    )
+    rate = geometry.group_fan_reloads(theta, operand, group)
+    distance = selected_distance(theta, operand)
     covered = read is not None and read.coverage is not None
     floor = max(
         group_live_peak(theta, operand, group),
@@ -1446,9 +876,9 @@ def group_width(theta, operand, group) -> int:
             return need
         return next(
             (
-                width
-                for width in range(need, rate + 1)
-                if rate % width == 0
+                buffers
+                for buffers in range(need, rate + 1)
+                if rate % buffers == 0
             ),
             rate,
         )
@@ -1460,7 +890,6 @@ class BufferDepths:
     """Read-only view of placement-owned ring depths."""
 
     theta: object
-    include_shared: bool = True
 
     def get(self, operand, group, default=1):
         try:
@@ -1470,6 +899,10 @@ class BufferDepths:
         return int(
             (fragment.ring_depths or {}).get(group, default)
         )
+
+    def register_buffers(self, operand, group) -> int:
+        """Register buffers (VA) of one group, at least one."""
+        return max(1, self.get(operand, group))
 
     def groups_of(self, operand):
         try:
@@ -1511,10 +944,10 @@ def derive_S(theta) -> BufferDepths:
         if operand.is_output:
             continue
         operand.fragment.ring_depths = {
-            group: group_width(theta, operand, group)
+            group: group_register_buffers(theta, operand, group)
             for group in operand.fragment.groups()
         }
-    return BufferDepths(theta, include_shared=False)
+    return BufferDepths(theta)
 
 
 def build_S(theta):
@@ -1527,7 +960,7 @@ def build_S(theta):
     floor = (
         derive_S(theta)
         if needs_depths
-        else BufferDepths(theta, include_shared=False)
+        else BufferDepths(theta)
     )
     for operand in theta.operands:
         shared = operand.trajectory.shared
@@ -1571,42 +1004,65 @@ class OperandLead:
     selected_chunks_crossed: int
     groups: Mapping[str, GroupLead]
 
-    def realized_for(self, group) -> int:
-        return self.groups[group].realized
-
-    def distance_for(self, group) -> int:
-        return self.groups[group].distance
-
-    def chunks_crossed_for(self, group) -> int:
-        return self.groups[group].chunks_crossed
-
 
 @dataclass(frozen=True)
 class OperandRing:
     """Ring / buffer facts for one (operand, group)."""
 
-    va: int  # VA — register ring slots (buffers)
-    shared: Optional[int]  # S — LDS ring depth
+    register_buffers: int  # VA — placed register buffers
+    lds_buffers: Optional[int]  # S — LDS buffers
     period: int  # P — walk-positions per trip
     live_peak: int  # f(C, D) under today's group_live_peak defaults
     prefetch_live_peak: int
     reuse_floor: int
-    width: int
+    selected_buffers: int  # VA the policy selected for this group
     trip_copies: int  # VA / gcd(VA, P) for this group
 
 
 class QuantityTable:
-    """Named quantity API over one fixed ``(theta, depths)`` pair."""
+    """The named quantities of one ``(theta, depths)`` pair.
 
-    def __init__(self, theta, depths=None, plans=None):
+    ``selected_lead`` is L before any cap; ``realized_lead`` applies register capacity and LDS
+    staging.  The operand-level cap is group independent, so a group's realized lead differs
+    from its siblings only by the refusal it reports.
+    """
+
+    def __init__(self, theta, depths=None):
         self.theta = theta
-        if depths is None:
-            depths, _floor = build_S(theta)
-        self.depths = depths
-        self.schedule = (
-            plans if plans is not None else Schedule(theta, depths)
+        self.depths = build_S(theta)[0] if depths is None else depths
+        self._selected = {}
+        self._capped = {}
+
+    def selected_lead(self, op) -> int:
+        """L — requested lead after the whole-set staging rule, before register/staging caps."""
+        if op.name not in self._selected:
+            self._selected[op.name] = requested_read_ahead(self.theta, op)
+        return self._selected[op.name]
+
+    def realized_lead(self, op, prefetch_units) -> int:
+        """L realized — `prefetch_units` capped by register capacity and LDS staging."""
+        return min(max(0, int(prefetch_units)), self._cap(op))
+
+    def _cap(self, op) -> int:
+        if op.name not in self._capped:
+            self._capped[op.name] = requested_read_ahead(self.theta, op, self.depths)
+        return self._capped[op.name]
+
+    @property
+    def read_ahead_prefetch_units(self) -> int:
+        """The deepest selected lead among operands that read from shared memory."""
+        return max(
+            (
+                self.selected_lead(op)
+                for op in self.theta.operands
+                if op.trajectory.shared_read is not None
+            ),
+            default=0,
         )
-        self.plans = self.schedule
+
+    def register_buffers(self, op, group) -> int:
+        """Register buffers (VA) of one group."""
+        return self.depths.register_buffers(op.name, group)
 
     def geometry(self, op) -> OperandGeometry:
         coverage = None
@@ -1625,70 +1081,45 @@ class QuantityTable:
         )
 
     def lead(self, op) -> OperandLead:
-        requested = _raw_read_ahead(self.theta, op)
-        selected = self.schedule.want(op)
-        groups = (
-            tuple(op.fragment.groups())
-            if op.fragment is not None
-            else ()
-        )
-        realized = {}
-        for group in groups:
-            steps = self.schedule.steps(op, group, selected)
-            distance = prefetch_distance_for(self.theta, op, steps)
-            realized[group] = GroupLead(
-                realized=int(steps),
-                distance=int(distance),
-                chunks_crossed=int(
-                    chunks_crossed(self.theta, op, steps)
-                ),
-                refused=prefetch_refusal(
-                    self.theta,
-                    op,
-                    group,
-                    selected,
-                    self.depths,
-                ),
-            )
+        selected = self.selected_lead(op)
+        prefetch_units = self.realized_lead(op, selected)
+        distance = prefetch_distance_for(self.theta, op, prefetch_units)
+        crossed = chunks_crossed(self.theta, op, prefetch_units)
+        groups = op.fragment.groups() if op.fragment is not None else ()
         return OperandLead(
-            requested=int(requested),
+            requested=int(_raw_read_ahead(self.theta, op)),
             selected=int(selected),
-            selected_distance=int(
-                prefetch_distance_for(self.theta, op, selected)
-            ),
-            selected_chunks_crossed=int(
-                chunks_crossed(self.theta, op, selected)
-            ),
-            groups=realized,
+            selected_distance=int(prefetch_distance_for(self.theta, op, selected)),
+            selected_chunks_crossed=int(chunks_crossed(self.theta, op, selected)),
+            groups={
+                group: GroupLead(
+                    realized=int(prefetch_units),
+                    distance=int(distance),
+                    chunks_crossed=int(crossed),
+                    refused=self.refusal(op, group, selected),
+                )
+                for group in groups
+            },
         )
 
     def ring(self, op, group) -> OperandRing:
-        va = group_ring_depth(
-            self.theta,
-            op,
-            group,
-            self.depths,
-        )
-        shared = None
-        if op.trajectory.shared is not None:
-            shared = lds_buffers(self.theta, op)
-        period = ring_positions(self.theta, op, group, va)
-        lead = self.lead(op).groups[group]
+        buffers = self.register_buffers(op, group)
+        prefetch_units = self.realized_lead(op, self.selected_lead(op))
         return OperandRing(
-            va=va,
-            shared=shared,
-            period=int(period),
+            register_buffers=buffers,
+            lds_buffers=lds_buffers(self.theta, op) if op.trajectory.shared is not None else None,
+            period=int(ring_positions(self.theta, op)),
             live_peak=group_live_peak(self.theta, op, group),
             prefetch_live_peak=group_live_peak(
                 self.theta,
                 op,
                 group,
                 post_war=False,
-                off=lead.distance,
+                off=prefetch_distance_for(self.theta, op, prefetch_units),
             ),
             reuse_floor=group_reuse_floor(self.theta, op, group),
-            width=group_width(self.theta, op, group),
-            trip_copies=ring_turns(self.theta, op, group, va),
+            selected_buffers=group_register_buffers(self.theta, op, group),
+            trip_copies=ring_turns(self.theta, op, buffers),
         )
 
     def steady_copy_count(self) -> int:
@@ -1696,27 +1127,176 @@ class QuantityTable:
         return int(ring_trip_copies(self.theta, self.depths))
 
     def copy_must_lead(self, op) -> bool:
-        return bool(
-            copy_must_be_first(
-                self.theta,
-                op,
-                self.depths,
-                self.schedule,
-            )
+        """Whether the shared copy precedes this trip's reads: X ≥ 1, copy at X, a free buffer."""
+        outer = self.theta.summation_chunk_name()
+        if outer is None:
+            return False
+        crossed = chunks_crossed(
+            self.theta, op, self.realized_lead(op, self.selected_lead(op))
+        ) if op.fragment.groups() else 0
+        copy_offset = self.theta.off_at(op.name, TENSOR_LOAD, outer)
+        distinct_slot = lds_buffers(self.theta, op) > copy_offset
+        return crossed >= 1 and copy_offset == crossed and distinct_slot
+
+    def copy_first_operands(self) -> frozenset:
+        """Operands whose shared copy must precede this trip's reads."""
+        return frozenset(
+            op.name
+            for op in self.theta.operands
+            if op.trajectory.shared is not None and self.copy_must_lead(op)
         )
 
-    def loads_in_place(self, op, group=None) -> bool:
-        selected = self.schedule.want(op)
-        return bool(
-            loads_in_place(
-                self.theta,
-                op,
-                selected,
-                self.depths,
-                groups=(group,) if group is not None else None,
-                plans=self.schedule,
-            )
+    def readahead_shift(self, op, prefetch_units, groups=None, split_axes=()):
+        """`(D, strides, span, extents)` of the realized lead `prefetch_units` over `groups`."""
+        theta = self.theta
+        extents = geometry.transfer_extents(theta, op)
+        modes = set(geometry.reload_modes(theta, op)) | set(split_axes or ())
+        strides, reload_span = geometry.axis_strides(theta, modes, extents)
+        selected = op.fragment.groups() if groups is None else tuple(groups)
+        realized = self.realized_lead(op, prefetch_units) if selected else 0
+        return prefetch_distance_for(theta, op, realized), strides, reload_span, extents
+
+    def loads_in_place(self, op, prefetch_units=None, group=None) -> bool:
+        """Whether the realized refill returns to its source register slot."""
+        groups = (group,) if group is not None else None
+        shift, *_ = self.readahead_shift(
+            op, self.selected_lead(op) if prefetch_units is None else prefetch_units, groups
         )
+        unit = geometry.group_register_positions(self.theta, op)
+        return bool(shift) and all(
+            shift % max(1, unit * self.register_buffers(op, g)) == 0
+            for g in groups or op.fragment.groups()
+        )
+
+    def read_placement(self, op, prefetch_units=0, groups=None, split_axes=()):
+        """`(buffers, source_buffer)` of the register ring and its LDS source at this lead."""
+        theta = self.theta
+        shift, strides, reload_span, _extents = self.readahead_shift(
+            op, prefetch_units, groups, split_axes
+        )
+        all_groups = op.fragment.groups()
+        selected = (
+            all_groups
+            if groups is None
+            else tuple(group for group in all_groups if group in groups)
+        )
+        slots = tuple(
+            (
+                group if len(all_groups) > 1 else "",
+                geometry.ring_slot(
+                    theta,
+                    op,
+                    group,
+                    self.register_buffers(op, group),
+                    advance=shift,
+                    strides=strides,
+                ),
+            )
+            for group in selected
+        )
+        src_slot = None
+        if op.trajectory.shared_read is not None:
+            outer = theta.summation_chunk_name()
+            carried = geometry.position_terms(strides, geometry.read_coverage(theta, op))
+            outer_axis = next(axis for axis in theta.ord if axis.name == outer)
+            src_slot = (
+                outer_axis + geometry._position(theta, carried, shift) // reload_span
+            ) % max(1, self.depths.shared(op.name))
+        return slots, src_slot
+
+    def preloaded_tiles(self, op, prefetch_units):
+        """Leading physical tiles covered by the selected operand prefetch."""
+        if not prefetch_units:
+            return []
+        theta = self.theta
+        varying = set(geometry.presence(theta, op))
+        if not varying or self.selected_lead(op) < 1:
+            return []
+        read = op.trajectory.fragment_fill
+        coverage = getattr(read, "coverage", None) if read is not None else None
+        factors = geometry.coverage_factors(theta, op, coverage)
+        merged = {name for name, _extent in geometry.coverage_candidate_axes(theta, op)}
+        leaders, seen = [], set()
+        for coord in _all_varying_coords(theta, varying):
+            if not all(
+                int(coord.get(axis, 0)) % max(1, int(factor)) == 0
+                for axis, factor in factors.items()
+            ):
+                continue
+            carrier = geometry.coverage_carrier_of(theta, op, coverage, coord)
+            if carrier is not None:
+                key = (carrier,) + tuple(
+                    sorted(
+                        (name, int(value))
+                        for name, value in coord.items()
+                        if name not in merged
+                    )
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+            leaders.append(coord)
+        count = self.selected_lead(op) * geometry.group_prefetch_unit_positions(theta, op)
+        return leaders[: min(len(leaders), count)]
+
+    def refusal(self, op, group, prefetch_units):
+        """Describe the first depth of `prefetch_units` that `group` did not realize, or None."""
+        if not prefetch_units:
+            return None
+        theta = self.theta
+        derived = self.realized_lead(op, prefetch_units)
+        if derived >= prefetch_units:
+            return None
+        buffers = self.register_buffers(op, group)
+        refused = derived + 1
+
+        def refusal(reason, **values):
+            return PrefetchRefusal(op.name, group, prefetch_units, derived, reason, values)
+
+        if refused > min(prefetch_units, max(1, buffers - 1)):
+            return refusal(
+                BAND_EMPTY,
+                depth=refused,
+                buffers=buffers,
+                rate=geometry.group_fan_reloads(theta, op, group),
+                fan=geometry.broadcast_width(theta, op),
+            )
+        peak = group_live_peak(theta, op, group, off=refused)
+        if peak > buffers:
+            return refusal(CAPACITY, depth=refused, buffers=buffers, peak=peak)
+        distance = prefetch_distance_for(theta, op, refused)
+        clobbered = [
+            other
+            for other in op.fragment.groups()
+            if register_reuse_verdict(
+                theta, op, other, self.register_buffers(op, other), distance
+            )
+            == CLOBBER
+        ]
+        if clobbered:
+            return refusal(
+                ASSIGNMENT,
+                depth=refused,
+                buffers=buffers,
+                distance=distance,
+                groups=clobbered,
+                fan=geometry.broadcast_width(theta, op),
+            )
+        return refusal(UNKNOWN, depth=refused, buffers=buffers)
+
+    def refusals(self, prefetch_units=None):
+        """Groups that did not realize `prefetch_units` (default: the operand's capped lead)."""
+        output = []
+        for op in self.theta.operands:
+            if op.is_output:
+                continue
+            capped = self._cap(op)
+            lead = capped if prefetch_units is None else min(max(0, int(prefetch_units)), capped)
+            for group in op.fragment.groups():
+                refusal = self.refusal(op, group, lead)
+                if refusal is not None:
+                    output.append(refusal)
+        return tuple(output)
 
     def as_mapping(self, op) -> Mapping[str, Any]:
         """Flat diagnostic mapping with selected and realized leads kept distinct."""
@@ -1749,8 +1329,8 @@ class QuantityTable:
                 for group, value in lead.groups.items()
             },
             "C": g.concurrent_regions,
-            "S": next((r.shared for r in rings.values()), None),
-            "VA": {group: r.va for group, r in rings.items()},
+            "S": next((r.lds_buffers for r in rings.values()), None),
+            "VA": {group: r.register_buffers for group, r in rings.items()},
             "P": {group: r.period for group, r in rings.items()},
             "live_peak": {group: r.live_peak for group, r in rings.items()},
             "live_peak_prefetch": {
@@ -1758,7 +1338,9 @@ class QuantityTable:
                 for group, r in rings.items()
             },
             "reuse_floor": {group: r.reuse_floor for group, r in rings.items()},
-            "width": {group: r.width for group, r in rings.items()},
+            "selected_buffers": {
+                group: r.selected_buffers for group, r in rings.items()
+            },
             "refusal": {
                 group: value.refused
                 for group, value in lead.groups.items()
@@ -1767,12 +1349,7 @@ class QuantityTable:
             "copy_first": self.copy_must_lead(op),
             "inplace": self.loads_in_place(op),
             "inplace_by_group": {
-                group: self.loads_in_place(op, group)
+                group: self.loads_in_place(op, group=group)
                 for group in groups
             },
         }
-
-
-def quantity_table(theta, depths=None, plans=None):
-    """Construct the authoritative named quantity view."""
-    return QuantityTable(theta, depths=depths, plans=plans)

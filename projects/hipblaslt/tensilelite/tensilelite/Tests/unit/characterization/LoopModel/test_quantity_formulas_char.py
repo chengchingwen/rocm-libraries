@@ -9,14 +9,8 @@ import pytest
 from tensilelite.LoopModel import adapter
 from tensilelite.LoopModel import build_S
 from tensilelite.LoopModel import quantities as Q
-from tensilelite.LoopModel import traversal as T
-from tensilelite.LoopModel.schedule import (
-    Schedule,
-    copy_must_be_first,
-    group_width,
-    loads_in_place,
-    prefetch_refusal,
-)
+from tensilelite.LoopModel import geometry as T
+from tensilelite.LoopModel.quantities import QuantityTable, group_register_buffers
 from tensilelite.Tests.unit.test_loopmodel import (
     _theta as _make_theta,
     calculate_registers,
@@ -136,12 +130,12 @@ def _refusal_value(value):
 def _snap(theta, operand_name):
     th = theta
     depths, _ = build_S(th)
-    plans = Schedule(th, depths)
+    table = QuantityTable(th, depths)
     op = th.op(operand_name)
     groups = tuple(op.fragment.groups())
-    selected = plans.want(op)
+    selected = table.selected_lead(op)
     realized = {
-        group: plans.steps(op, group, selected)
+        group: table.realized_lead(op, selected)
         for group in groups
     }
     selected_distance = Q.prefetch_distance_for(th, op, selected)
@@ -168,7 +162,7 @@ def _snap(theta, operand_name):
         "S": Q.lds_buffers(th, op) if op.trajectory.shared is not None else None,
         "VA": va,
         "P": {
-            group: Q.ring_positions(th, op, group, va[group])
+            group: Q.ring_positions(th, op)
             for group in groups
         },
         "live_peak": {
@@ -189,29 +183,20 @@ def _snap(theta, operand_name):
             group: Q.group_reuse_floor(th, op, group)
             for group in groups
         },
-        "width": {
-            group: group_width(th, op, group)
+        "selected_buffers": {
+            group: group_register_buffers(th, op, group)
             for group in groups
         },
         "refusal": {
             group: _refusal_value(
-                prefetch_refusal(th, op, group, selected, depths)
+                table.refusal(op, group, selected)
             )
             for group in groups
         },
-        "copy_first": copy_must_be_first(th, op, depths, plans),
-        "inplace": loads_in_place(
-            th, op, selected, depths, plans=plans
-        ),
+        "copy_first": table.copy_must_lead(op),
+        "inplace": table.loads_in_place(op, selected),
         "inplace_by_group": {
-            group: loads_in_place(
-                th,
-                op,
-                selected,
-                depths,
-                groups=(group,),
-                plans=plans,
-            )
+            group: table.loads_in_place(op, selected, group)
             for group in groups
         },
         "N_copy": Q.ring_trip_copies(th, depths),
@@ -239,7 +224,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 2},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {"g0": None},
             "copy_first": False,
             "inplace": False,
@@ -267,7 +252,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 1},
+            "selected_buffers": {"g0": 1},
             "refusal": {"g0": None},
             "copy_first": False,
             "inplace": False,
@@ -295,7 +280,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 3},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {"g0": None},
             "copy_first": True,
             "inplace": True,
@@ -323,7 +308,7 @@ _CASES = (
             "live_peak": {"g0": 2},
             "live_peak_prefetch": {"g0": 6},
             "reuse_floor": {"g0": 2},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {"g0": None},
             "copy_first": True,
             "inplace": False,
@@ -351,7 +336,7 @@ _CASES = (
             "live_peak": {"g0": 2},
             "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 4},
-            "width": {"g0": 4},
+            "selected_buffers": {"g0": 4},
             "refusal": {"g0": None},
             "copy_first": False,
             "inplace": False,
@@ -379,7 +364,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 2},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {
                 "g0": (
                     2,
@@ -414,7 +399,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {
                 "g0": (
                     1,
@@ -449,7 +434,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {
                 "g0": (
                     1,
@@ -490,7 +475,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {
                 "g0": (
                     1,
@@ -525,7 +510,7 @@ _CASES = (
             "live_peak": {"g0": 1, "g1": 1},
             "live_peak_prefetch": {"g0": 3, "g1": 3},
             "reuse_floor": {"g0": 1, "g1": 1},
-            "width": {"g0": 3, "g1": 1},
+            "selected_buffers": {"g0": 3, "g1": 1},
             "refusal": {"g0": None, "g1": None},
             "copy_first": False,
             "inplace": False,
@@ -553,7 +538,7 @@ _CASES = (
             "live_peak": {"g0": 1},
             "live_peak_prefetch": {"g0": 3},
             "reuse_floor": {"g0": 1},
-            "width": {"g0": 2},
+            "selected_buffers": {"g0": 2},
             "refusal": {"g0": None},
             "copy_first": False,
             "inplace": False,

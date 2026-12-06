@@ -200,7 +200,6 @@ class FrameMap(Analysis):
         work = [prog.entry]
         while work:
             lab = work.pop(0)
-            src = prog.blocks[lab]
             for s in succ.get(lab, ()):
                 is_back = back.is_back_edge(lab, s)
                 table = values.get((lab, s), {})

@@ -17,9 +17,8 @@ from ..nodes import (
     peel_unit_skew,
     reference_origin,
     RelativePhase,
-    successor_labels,
 )
-from ..nodes import (copy_unit, Region, PendingMark, BLOCK_ENTRY, BLOCK_EXIT, EARLIEST)
+from ..nodes import copy_unit, Region, PendingMark, EARLIEST
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors

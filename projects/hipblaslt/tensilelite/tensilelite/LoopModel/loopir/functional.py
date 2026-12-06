@@ -696,51 +696,6 @@ def pipeline(
     return replace(program, loop, (replacement,))
 
 
-def _drop_drain(program: Program) -> Program:
-    """Remove pipeline drain/short arms while retaining prologue and steady.
-
-    The result contains the same ordinary Region markers and Loop nodes; this
-    transform adds no special no-load-loop node to LoopIR.
-    """
-
-    def rule(node):
-        if not isinstance(node, Cond):
-            return node
-        tags = {
-            candidate.tag
-            for candidate in node.then_body
-            if isinstance(candidate, Region)
-        }
-        if not {PROLOGUE, STEADY, DRAIN} <= tags:
-            return node
-        original_loop = next(
-            (
-                candidate for candidate in node.else_body
-                if isinstance(candidate, Loop)
-            ),
-            None,
-        )
-        kept = []
-        for candidate in node.then_body:
-            if isinstance(candidate, Region) and candidate.tag is DRAIN:
-                break
-            if (
-                original_loop is not None
-                and isinstance(candidate, Loop)
-                and candidate.axis is original_loop.axis
-            ):
-                candidate = Loop(
-                    candidate.axis,
-                    candidate.lo,
-                    original_loop.hi,
-                    candidate.body,
-                )
-            kept.append(candidate)
-        return tuple(kept)
-
-    return rewrite(program, rule)
-
-
 def _defer_loops(
     program: Program,
     *,
