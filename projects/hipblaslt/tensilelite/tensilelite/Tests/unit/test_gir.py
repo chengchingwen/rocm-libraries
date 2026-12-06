@@ -1868,10 +1868,12 @@ def test_edge_semantics_project_authored_cond_loop_and_drain_lets():
     outer = decoded.program.body[0]
     assert isinstance(outer, loopir.Cond)
     program = lower_to_gir(decoded.program, decoded.profile)
-    assert (
-        program.edge_semantics[("prologue", "steady")].pred
-        is outer.pred
-    )
+    # The prologue branch is the counted-loop entrance built from the authored
+    # Cond (T == peel depth enters drain directly); each arm's pred is read off
+    # that terminator, never restated by the pattern.
+    term = program.blocks["prologue"].term
+    assert program.edge_semantics[("prologue", term.t_target)].pred is term.pred
+    assert program.edge_semantics[("prologue", term.f_target)].pred == term.pred.negated()
     latch = next(
         edge
         for edge, semantics in program.edge_semantics.items()
@@ -2269,7 +2271,7 @@ def test_derive_edge_attrs_on_pgr2_program():
 
 def test_allocate_gens_from_decoded_profile():
     """allocate_gens produces one Gen per (operand, region) with the correct ring."""
-    from tensilelite.Lowering.gir.edge_state import allocate_gens
+    from tensilelite.Lowering.loopir_to_gir import allocate_gens
 
     th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
     decoded = decode_theta(th)
@@ -2360,17 +2362,54 @@ def test_scaffold_rederive_after_fold():
     assert set(prog.edge_attrs) == edges
 
 
-def test_rederive_rejects_stale_or_missing_edge_semantics():
-    from tensilelite.Lowering.gir.edge_state import rederive_edge_state
+def _edge_state_view(prog):
+    return {
+        edge: (
+            meaning.pred, meaning.latch, meaning.exit, meaning.carried_axes,
+            dict(meaning.phase_bind), prog.edge_attrs[edge],
+        )
+        for edge, meaning in prog.edge_semantics.items()
+    }
+
+
+def test_rederive_rebuilds_derived_state_and_rejects_stale_or_missing_edges():
+    """pred/latch/exit, EdgeAttr and phis are derived from CFG + stored binds; the
+    stored edge set must match the CFG exactly."""
+    from tensilelite.Lowering.gir.edge_state import (
+        EdgeSemantics, rederive_edge_state,
+    )
 
     decoded = decode_theta(theta(dict(BF16_NT_KMN)))
     prog = lower_to_gir(decoded.program, decoded.profile)
+    canonical = _edge_state_view(prog)
+    for meaning in prog.edge_semantics.values():
+        meaning.pred, meaning.latch, meaning.exit = "junk", not meaning.latch, True
+    prog.edge_attrs.clear()
+    for block in prog.blocks.values():
+        block.phis = ["junk"]
+    rederive_edge_state(prog)
+    assert _edge_state_view(prog) == canonical
+
     removed = next(iter(prog.edge_semantics))
-    canonical = dict(prog.edge_semantics)
     prog.edge_semantics.pop(removed)
-    prog.meta["edge_semantics"] = canonical
     with pytest.raises(RuntimeError, match="missing="):
         rederive_edge_state(prog)
+    prog.edge_semantics[removed] = EdgeSemantics()
+    prog.edge_semantics[("prologue", "nowhere")] = EdgeSemantics()
+    with pytest.raises(RuntimeError, match="stale="):
+        rederive_edge_state(prog)
+
+
+def test_derive_edge_attrs_rejects_binds_for_unowned_gens():
+    from tensilelite.Lowering.gir.edge_state import (
+        Absolute, EdgeSemantics, derive_edge_attrs,
+    )
+    from tensilelite.Lowering.gir.nodes import Gen
+
+    owned, stray = Gen(id=0, ring=2), Gen(id=7, ring=2)
+    semantics = {("a", "b"): EdgeSemantics(phase_bind={stray: Absolute(0)})}
+    with pytest.raises(RuntimeError, match="does not own"):
+        derive_edge_attrs(semantics, {("A", 0): owned})
 
 
 def test_render_gir_includes_block_role_when_set():
@@ -2437,3 +2476,268 @@ def test_phase_types_on_ref():
     assert rp.delta == 1
     ap = AbsolutePhase(value=3)
     assert ap.value == 3
+
+
+# ---------------------------------------------------------------------------
+# Edge meaning is derived from LoopIR bindings and predicates, never assigned
+# ---------------------------------------------------------------------------
+
+def _pgr3_decoded():
+    return decode_theta(theta(dict(
+        BF16_NT_KMN,
+        PrefetchGlobalRead=3,
+        PrefetchLocalRead=1,
+        NumLdsBlk=3,
+    )))
+
+
+def _drain_advances(program):
+    from tensilelite.Lowering.gir.edge_state import Advance
+
+    deltas = {}
+    for (source, target), attr in program.edge_attrs.items():
+        if source.startswith("drain") and target.startswith("drain"):
+            values = {
+                transfer.delta
+                for transfer in attr.transfers.values()
+                if isinstance(transfer, Advance)
+            }
+            deltas[(source, target)] = values
+    return deltas
+
+
+def test_drain_edge_advance_follows_the_authored_let_values():
+    """Respacing the drain peels in LoopIR changes the edge transfer -- no pattern edit."""
+    from tensilelite.LoopModel import loopir
+
+    decoded = _pgr3_decoded()
+    baseline = lower_to_gir(decoded.program, decoded.profile)
+    assert _drain_advances(baseline) == {
+        ("drain0", "drain1"): {1},
+        ("drain1", "drain2"): {1},
+    }
+
+    outer = decoded.program.body[0]
+    seen = 0
+
+    def respace(node):
+        nonlocal seen
+        if isinstance(node, loopir.Let) and node.axis.name == "iter":
+            node = loopir.Let(node.axis, node.value + seen, node.body)
+            seen += 1
+        return node
+
+    in_drain = False
+    then_body = []
+    for node in outer.then_body:
+        if isinstance(node, loopir.Region):
+            in_drain = node.tag is loopir.DRAIN
+        then_body.append(respace(node) if in_drain else node)
+    assert seen == 3
+    transformed = decoded.program.with_body(
+        (loopir.Cond(outer.pred, tuple(then_body), outer.else_body),),
+        check=False,
+    )
+
+    lowered = lower_to_gir(transformed, decoded.profile, verify=False)
+    assert _drain_advances(lowered) == {
+        ("drain0", "drain1"): {2},
+        ("drain1", "drain2"): {2},
+    }
+
+
+def test_edge_semantics_flags_come_from_the_cfg_not_the_pattern():
+    """latch = dominance back-edge; exit = leaves a natural loop; pred = the terminator arm's."""
+    from tensilelite.Lowering.gir.nodes import CondGoto
+
+    decoded = _pgr3_decoded()
+    program = lower_to_gir(decoded.program, decoded.profile)
+
+    latches = {e for e, s in program.edge_semantics.items() if s.latch}
+    assert latches == {("steady", "steady")}
+    steady_term = program.blocks["steady"].term
+    exits = {e for e, s in program.edge_semantics.items() if s.exit}
+    assert exits == {("steady", steady_term.f_target)}
+    assert program.edge_semantics[("steady", "steady")].pred is steady_term.pred
+    assert (program.edge_semantics[("steady", steady_term.f_target)].pred
+            == steady_term.pred.negated())
+
+    prologue_term = program.blocks["prologue"].term
+    assert isinstance(prologue_term, CondGoto)
+    assert prologue_term.t_target == "steady"
+    taken = program.edge_semantics[("prologue", "steady")]
+    other = program.edge_semantics[("prologue", prologue_term.f_target)]
+    assert taken.pred is prologue_term.pred
+    assert other.pred == prologue_term.pred.negated()
+    for label, block in program.blocks.items():
+        if not isinstance(block.term, CondGoto):
+            for (source, _target), meaning in program.edge_semantics.items():
+                if source == label:
+                    assert meaning.pred is None
+
+
+def test_inter_copy_and_latch_edges_are_projected_from_block_bindings():
+    from tensilelite.Lowering.loopir_to_gir import (
+        BlockBinding, project_edge as project_edge_semantics,
+    )
+    from tensilelite.Lowering.gir.edge_state import Absolute, Relative
+    from tensilelite.Lowering.gir.nodes import Gen
+
+    gens = {("A", 0): Gen(id=0, ring=2), ("B", 0): Gen(id=1, ring=3)}
+    copy = object()
+    loop = object()
+
+    peeled = BlockBinding(absolute=True, handoff=4)
+    semantics = project_edge_semantics(peeled, BlockBinding(), gens)
+    assert set(semantics.phase_bind.values()) == {Absolute(4)}
+    assert set(semantics.phase_bind) == set(gens.values())
+    assert semantics.carried_axes == ()
+
+    first = BlockBinding(axis=copy, value=0)
+    second = BlockBinding(axis=copy, value=3)
+    forward = project_edge_semantics(first, second, gens)
+    assert set(forward.phase_bind.values()) == {Relative(copy, 3)}
+    assert forward.carried_axes == (copy,)
+
+    closing = BlockBinding(axis=copy, value=3, loop_axis=loop, span=4)
+    for target in (first, BlockBinding(axis=loop, value=0), None):
+        semantics = project_edge_semantics(closing, target, gens)
+        assert set(semantics.phase_bind.values()) == {Relative(loop, 4)}
+        assert semantics.carried_axes == (loop,)
+
+    assert project_edge_semantics(first, None, gens).phase_bind == {}
+    assert project_edge_semantics(None, first, gens).phase_bind == {}
+
+
+def test_patterns_and_passes_never_write_edge_state():
+    """Patterns state bindings and terminators, passes edit through CfgEdit; only
+    ``rederive_edge_state`` builds EdgeSemantics / EdgeAttr."""
+    import pathlib
+    import re
+    from tensilelite.Lowering import cfg_patterns
+    from tensilelite.Lowering.gir import cfg_edit, passes
+
+    def stripped(path):
+        code = re.sub(r'""".*?"""', "", path.read_text(), flags=re.S)
+        return re.sub(r"#.*", "", code)
+
+    sources = [pathlib.Path(cfg_patterns.__file__)]
+    sources += sorted(pathlib.Path(passes.__file__).parent.glob("*.py"))
+    assert len(sources) > 4
+    for path in sources:
+        code = stripped(path)
+        for forbidden in (
+            r"\bEdgeSemantics\b", r"\bEdgeAttr\b", r"\bAbsolute\(", r"\bRelative\(",
+            r"\bAssign\(", r"\bAdvance\(", r"\bproject_edge\b",
+            r"\bderive_edge_attrs\b", r"\bedge_semantics\b", r"\bedge_attrs\b",
+            r"phase_bind\b", r"\.latch\s*=", r"\.exit\s*=",
+        ):
+            assert not re.search(forbidden, code), (path.name, forbidden)
+    # the edit API moves binds between edges but never makes one up, and the
+    # whole GIR package is LoopIR-free: bindings live on the lowering side only
+    edit_code = stripped(pathlib.Path(cfg_edit.__file__))
+    for forbidden in (r"\bAbsolute\(", r"\bRelative\(", r"phase_bind\s*=",
+                      r"\.latch\s*=", r"\.exit\s*=", r"\.pred\s*="):
+        assert not re.search(forbidden, edit_code), forbidden
+    for path in pathlib.Path(cfg_edit.__file__).parent.rglob("*.py"):
+        assert not re.search(r"BlockBinding|LoopModel|loopir", stripped(path)), path.name
+
+
+def _diamond_fixture():
+    """head (peeled, hands off gen 1) -> body (counted loop) -> tail; hand-built."""
+    from tensilelite.Lowering.gir.nodes import (
+        Block, Bound, CondGoto, Gen, Goto, Pred, Program, Return,
+    )
+    from tensilelite.Lowering.gir.edge_state import (
+        Absolute, EdgeSemantics, Relative, rederive_edge_state,
+    )
+
+    prog = Program()
+    gen = Gen(id=0, ring=2)
+    prog.gens = {("A", 0): gen}
+    prog.entry = "head"
+    loop_axis = object()
+    prog.add_block(Block(phase="head", body=[], term=Goto("body")))
+    prog.add_block(Block(
+        phase="body", body=[],
+        term=CondGoto(Pred("T", ">", Bound(const=1)), "body", "tail"),
+    ))
+    prog.add_block(Block(phase="tail", body=[], term=Return()))
+    prog.edge_semantics = {
+        ("head", "body"): EdgeSemantics(phase_bind={gen: Absolute(1)}),
+        ("body", "body"): EdgeSemantics(carried_axes=(loop_axis,),
+                                        phase_bind={gen: Relative(loop_axis, 1)}),
+        ("body", "tail"): EdgeSemantics(carried_axes=(loop_axis,),
+                                        phase_bind={gen: Relative(loop_axis, 1)}),
+    }
+    rederive_edge_state(prog)
+    return prog, loop_axis
+
+
+def test_cfg_edit_split_and_diamond_carry_binds_structurally():
+    from tensilelite.Lowering.gir.cfg_edit import CfgEdit
+    from tensilelite.Lowering.gir.edge_state import Advance, Assign, Identity
+    from tensilelite.Lowering.gir.nodes import Bound, CondGoto, Goto, Pred
+
+    prog, _axis = _diamond_fixture()
+    gen = prog.gens[("A", 0)]
+    guard = Pred("T", "==", Bound(const=1))
+    with CfgEdit(prog) as cfg:
+        join = cfg.split("head", keep=[], stem="join", tail_body=[], block_role=None)
+        taken, fall = cfg.diamond("head", guard,
+                                  taken=dict(stem="skip"), fall_through=dict(stem="peel"),
+                                  join=join.label)
+    assert list(prog.blocks) == ["head", "body", "tail", "peel", "skip", "join"]
+    assert prog.blocks["head"].term == CondGoto(guard, "skip", "peel")
+    assert prog.blocks[join.label].term == Goto("body")
+    semantics, attrs = prog.edge_semantics, prog.edge_attrs
+    assert semantics[("head", "skip")].pred is guard
+    assert semantics[("head", "peel")].pred == guard.negated()
+    # split: the tail takes the outgoing edge and its bind, head falls through
+    # with nothing; diamond: the arms refine head's (empty) edge, and their way
+    # into the join carries nothing
+    for edge in (("head", "skip"), ("head", "peel"), ("skip", "join"), ("peel", "join")):
+        assert attrs[edge].transfers[gen] == Identity(), edge
+    assert attrs[("join", "body")].transfers[gen] == Assign(1)
+    assert attrs[("body", "body")].transfers[gen] == Advance(1)
+    assert {e for e, s in semantics.items() if s.latch} == {("body", "body")}
+    assert {e for e, s in semantics.items() if s.exit} == {("body", "tail")}
+
+
+def test_cfg_edit_retarget_remove_and_chain_preds():
+    from tensilelite.Lowering.gir.cfg_edit import CfgEdit
+    from tensilelite.Lowering.gir.nodes import Bound, CondChain, Goto, Pred, Return
+
+    from tensilelite.Lowering.gir.edge_state import Advance, Assign
+
+    prog, _axis = _diamond_fixture()
+    gen = prog.gens[("A", 0)]
+    with CfgEdit(prog) as cfg:
+        extra = cfg.add_block("tail", term=Return())
+        assert extra.label == "tail_1"
+        cfg.retarget("body", "tail", extra.label)
+        with pytest.raises(RuntimeError, match="still branches"):
+            cfg.remove(["body"])
+        cfg.remove(["tail"])
+        cases = ((Pred("T", "==", Bound(const=0)), extra.label),)
+        cfg.refine_arm("head", "body", cases)
+    assert "tail" not in prog.blocks
+    assert prog.blocks["head"].term == CondChain(cases, "body")
+    assert set(prog.edge_semantics) == {
+        ("head", "tail_1"), ("head", "body"), ("body", "body"), ("body", "tail_1"),
+    }
+    # a moved edge keeps its bind; the arms of a refined edge each inherit it
+    assert prog.edge_attrs[("body", "tail_1")].transfers[gen] == Advance(1)
+    assert prog.edge_attrs[("head", "tail_1")].transfers[gen] == Assign(1)
+    assert prog.edge_attrs[("head", "body")].transfers[gen] == Assign(1)
+    assert prog.edge_semantics[("head", "tail_1")].pred is cases[0][0]
+    # the default arm is taken when no arm predicate holds
+    assert prog.edge_semantics[("head", "body")].pred == (cases[0][0].negated(),)
+
+    # relabelling keeps targets; anything else must say where the binds go
+    with pytest.raises(RuntimeError, match="changes targets"):
+        with CfgEdit(prog) as cfg:
+            cfg.set_terminator("body", Goto("body"))
+    with pytest.raises(RuntimeError, match="unknown block"):
+        with CfgEdit(prog) as cfg:
+            cfg.retarget("body", "tail_1", "missing")
