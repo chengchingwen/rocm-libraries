@@ -71,9 +71,8 @@ from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, 
 from .Components.DecouplePGR import tdmWaveIssueOrder, decoupledThickGateRelaxation, dcpThickGateFromTokenPasses, dcpThickGateUncoveredSites, dcpIsFillLabel, DCP_TENSORCNT_RE, DCP_THICK_GATE_TEXT, DCP_THICK_GATE_TOKENS
 from .Components.TDMFuse import tdmWavePartition, tdmPairedSwapMask, tdmPairedSwapOwners
 from .Components import TDMSplit as _tdm_split
-from .Components.LoopModel.Emit import (loopModelDrainIter, loopModelPrologue,
-                                        loopModelPrologueCopies, loopModelSteadyBlocks,
-                                        loopModelSteadyIter)
+from .Components.LoopModel.Emit import (
+    loopModelDrainIter, loopModelPrologue, loopModelSteadyBlocks, loopModelSteadyIter)
 from .Components.LoopModel.Program import attachFrameContract
 from .Components.LoopModel.Registers import loopModelRegBuffers, \
     loopModelRegisterLayout, loopModelValuRegs, operandNumVgprBuffer, \
@@ -6246,9 +6245,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   ##############################################################################
   def _persistentComputeSection(self, kernel, tensorParametersA, tensorParametersB, module, expand, tPM):
     module.add(self.setupNewTile(kernel, tensorParametersA, tensorParametersB, isOptNLL=False))
-    # GIR's global prefetch belongs HERE, where legacy's `setupNewTile` issues its own -- not
-    # ~230 lines later with the register fill.
-    loopModelPrologueCopies(self, kernel, tensorParametersA, tensorParametersB, module)
 
     if self.do["executeToPrefetchEnd"]:
       module.add(self.functionEnd(kernel, addLabel=False))

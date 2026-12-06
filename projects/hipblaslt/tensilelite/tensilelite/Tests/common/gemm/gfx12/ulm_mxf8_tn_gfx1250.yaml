@@ -7,6 +7,11 @@
 # PrefetchLocalRead{A,B}, VgprGroup{A,B}, VgprAlloc{A,B}, WmmaInnerOrder, WmmaOuterOrder and
 # WmmaFactor{M,N,K}, TDMSplit{A,B} and TDMFuse is enumerated together, not one family at a
 # time.
+# This is 11,664,000,000 raw candidates. Each two-value PLRA shard still contains
+# 2,332,800,000; those five files partition coverage but are not locally viable build shards.
+# Runtime gates additionally fix SIA, PLRB, VgprAllocA/B, and WmmaInner/OuterOrder, producing
+# 300,000 exact/disjoint 38,880-candidate units. test_ulm_ir_gate_char.py certifies the partition.
+# scripts/ulm_mxf8_gate.py materializes any one of those units by stable numeric index.
 #
 # The register dials are STATED, not left at -1: an explicit VgprAlloc turns off the adapter's
 # ring clamp and displaces the ClusterLocalRead derivation, so a shape that is clean when derived
@@ -77,7 +82,7 @@ BenchmarkProblems:
         - StaggerU: [0]
         - PrefetchGlobalRead: [2]
         - PrefetchLocalRead: [1]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - VectorWidthA: [-1]
         - VectorWidthB: [-1]
         - TDMSplitA: [0, 1, 2]

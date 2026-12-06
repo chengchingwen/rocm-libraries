@@ -7,9 +7,9 @@ Emit plan -- the PURE half of GIR -> rocisa (L3).
 from __future__ import annotations
 from dataclasses import dataclass, replace
 
-from .nodes import Move, Mma, Mark
+from .nodes import AbsolutePhase, Mark, Mma, Move, RelativePhase
 from .analyses.region_increment import region_of, walk_ref, _flat, _n_regions
-from .nodes import copy_unit, covered_coords, first_shared_ref
+from .nodes import copy_unit, covered_coords, first_shared_ref, frame_contract_basis
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ def _register_dst(refs):
     return None
 
 
-def _plan_read(prog, inst, dst_reg, red, free, order, ext, actions):
+def _plan_read(prog, inst, dst_reg, red, free, order, ext, actions, relative_basis=0):
     """A shared(or global DTV)->register read: its tile index, summation index and region."""
     if dst_reg is not None:
         # a READ: shared(or global DTV) -> register.  free-tile index = project the read's coord
@@ -93,38 +93,36 @@ def _plan_read(prog, inst, dst_reg, red, free, order, ext, actions):
             "unit_index": dst_reg.unit_index, "unit_indexes": unit_indexes,
             "issue": tuple(getattr(inst, "issue", ())),
             # The LDS generation this read SOURCES; a DTV read has none and carries None.
-            "gen": _ref_generation(prog, first_shared_ref(inst.srcs)),
+            "gen": _ref_generation(
+                prog, first_shared_ref(inst.srcs), relative_basis),
             "advance": int(getattr(inst, "advance", 0) or 0)}))
         return
 
 
-def _ref_generation(prog, ref):
-    """The buffer a shared Ref names, for read and copy alike: a peel ref pins one, a loop-carried
-    ref advances its phi by its own step.  `abs_gen` is None for every steady access."""
+def _ref_generation(prog, ref, relative_basis=0):
+    """The statically named buffer offset of a shared reference."""
     if ref is None:
         return None
-    gen = getattr(ref, "gen", None)
-    if gen is None:
-        return int(ref.abs_gen or 0)
-    entry = 0
-    for block in prog.blocks.values():
-        for phi in block.phis:
-            if phi.gen.id == gen.id and phi.entry_val is not None:
-                entry = int(phi.entry_val)
-                break
-    return (entry + int(ref.gdelta)) % max(1, int(gen.ring))
+    if isinstance(ref.phase, AbsolutePhase):
+        return int(ref.phase.value)
+    if isinstance(ref.phase, RelativePhase):
+        return (
+            int(ref.phase.delta) + int(relative_basis)
+        ) % max(1, int(ref.phase.gen.ring))
+    return 0
 
 
-def _plan_move(prog, inst, actions):
+def _plan_move(prog, inst, actions, relative_basis=0):
     red = prog.meta.get("summation_axes", [])
     free = prog.meta.get("free_axes", {})
     order = prog.meta.get("inner_axis_order", [])
     ext = prog.meta.get("axis_extents", {})
     dst_reg = _register_dst(inst.dsts)
-    _plan_read(prog, inst, dst_reg, red, free, order, ext, actions)
+    _plan_read(
+        prog, inst, dst_reg, red, free, order, ext, actions, relative_basis)
     members, dst_refs = copy_unit(inst)
     if members is not None:
-        gen = _ref_generation(prog, dst_refs[0])
+        gen = _ref_generation(prog, dst_refs[0], relative_basis)
         n_reg = _n_regions(prog, members)
         wref = walk_ref(prog, dst_refs)
         reg = region_of(prog, wref) if n_reg > 1 else ()
@@ -264,13 +262,14 @@ def _plan_mark(inst, actions):
 
 def _plan_block_raw(prog, phase):
     blk = prog.block(phase)
+    relative_basis = frame_contract_basis(prog, blk)
     actions = []
     for inst in blk.body:
         begin = len(actions)
         if isinstance(inst, Mma):
             _plan_mma(prog, inst, actions)
         elif isinstance(inst, Move):
-            _plan_move(prog, inst, actions)
+            _plan_move(prog, inst, actions, relative_basis)
         elif isinstance(inst, Mark):
             _plan_mark(inst, actions)
         for i in range(begin, len(actions)):

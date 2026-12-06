@@ -10,6 +10,76 @@ analyses use to propose a Mark before a pass places it.
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+from enum import Enum, auto
+
+
+# ===========================================================================
+# BlockRole / Phase — structural authority independent of opaque block ids
+class BlockRoleKind(Enum):
+    PROLOGUE = auto()
+    PREFETCH_PEEL = auto()
+    PREFETCH_SKIP = auto()
+    STEADY_COPY = auto()
+    DRAIN = auto()
+    SHORT = auto()
+    JOIN = auto()
+    OTHER = auto()
+
+
+@dataclass(frozen=True)
+class BlockRole:
+    """LoopIR-projected role for a Block (opaque id ≠ taxonomy)."""
+
+    kind: BlockRoleKind = BlockRoleKind.OTHER
+    index: int = 0
+    count: int = 1
+
+    @classmethod
+    def prologue(cls, peel_depth=0):
+        return cls(BlockRoleKind.PROLOGUE, count=max(0, int(peel_depth)))
+
+    @classmethod
+    def steady_copy(cls, i: int, n: int):
+        return cls(BlockRoleKind.STEADY_COPY, index=i, count=n)
+
+    @classmethod
+    def drain(cls, j: int = 0):
+        return cls(BlockRoleKind.DRAIN, index=j)
+
+    @classmethod
+    def short(cls, j: int = 0):
+        return cls(BlockRoleKind.SHORT, index=j)
+
+    @classmethod
+    def prefetch_peel(cls, generation: int, copies: int = 1):
+        return cls(
+            BlockRoleKind.PREFETCH_PEEL,
+            index=int(generation),
+            count=max(1, int(copies)),
+        )
+
+    @classmethod
+    def prefetch_skip(cls, generation: int):
+        return cls(BlockRoleKind.PREFETCH_SKIP, index=int(generation))
+
+    @classmethod
+    def join(cls, generation: int = 0):
+        return cls(BlockRoleKind.JOIN, index=int(generation))
+
+
+@dataclass(frozen=True)
+class RelativePhase:
+    """Ref phase: loop-carried Relative(gen, delta) — replaces gen+gdelta triad."""
+
+    gen: object
+    delta: int = 0
+
+
+@dataclass(frozen=True)
+class AbsolutePhase:
+    """Ref phase: Absolute(n) — replaces abs_gen."""
+
+    value: int
 
 
 # ===========================================================================
@@ -43,16 +113,11 @@ class Gen:
 class Ref:
     """A USE of a Tile inside an instruction.
 
-    A `Ref` names EITHER a shared-staged residence (a `gen`(+`gdelta`), loop-carried) OR a
-    register residence (a concrete (group, slot, unit index)), plus its size.
+    A shared Ref carries one explicit ``RelativePhase`` or
+    ``AbsolutePhase``. Register refs carry a concrete group/slot/unit.
     """
     tile:     Tile
-    # -- shared-staged residence (loop-carried) --
-    gen:      object = None      # a Gen, or None
-    gdelta:   int = 0            # concrete read-ahead offset from `gen` (0, 1, ...)
-    # -- absolute (non-loop-carried) generation --
-    # prologue fills and drain reads have CONCRETE generations pinned by the LoopIR peel
-    abs_gen:  object = None      # concrete generation int for a straight-line (peel) shared ref
+    phase:    object = None      # RelativePhase | AbsolutePhase | None
     # -- register residence (concrete after enumeration;)
     group:    object = None      # register group INDEX (0..VgprPartition-1); None if not a reg use
     slot:     object = None      # concrete rotation slot within that group
@@ -212,29 +277,19 @@ class Trips:
         return base if self.div == 1 else f"({base}) // {self.div}"
 
 
-@dataclass(frozen=True)
-class LoopBack:
-    """Loop terminator: run `body` for `trips` iterations, then go to `exit_target`."""
-    trips:       Trips
-    body:        str             # the block the back edge targets (the loop header)
-    exit_target: str
-    label:       str = ""
+def trips_to_pred(trips: "Trips", label: str = "") -> Pred:
+    """Encode a counted-loop trip test as a Pred for CondGoto (Pillar 4).
 
-
-@dataclass(frozen=True)
-class LoopCopy:
-    """One copy in a statically unrolled counted loop.
-
-    The emitted scaffold decrements/tests after every copy. `index` is zero-based, `copies` is
-    the unroll width, `next_target` is the next copy (or the header on the last copy), and
-    `exit_target` is the common drain/exit. `trips` counts chunks, not groups of `copies`.
+    ``Trips(var, sub, div)`` continues while ``(var - sub) // div > 0``. For the
+    common ``div==1`` case that is ``var > sub`` (with empty var → constant).
     """
-    trips:       Trips
-    index:       int
-    copies:      int
-    next_target: str
-    exit_target: str
-    label:       str = ""
+    lhs = trips.var or "T"
+    return Pred(lhs, ">", Bound(const=int(trips.sub)), label=label)
+
+
+def counted_back_edge(trips: "Trips", continue_target: str, exit_target: str, label: str = "") -> CondGoto:
+    """General counted latch encoded as an ordinary conditional branch."""
+    return CondGoto(trips_to_pred(trips, label=label), continue_target, exit_target)
 
 
 @dataclass(frozen=True)
@@ -274,10 +329,6 @@ def terminator_targets(term):
         return [term.target]
     if isinstance(term, CondGoto):
         return [term.t_target, term.f_target]
-    if isinstance(term, LoopBack):
-        return [term.body, term.exit_target]
-    if isinstance(term, LoopCopy):
-        return [term.next_target, term.exit_target]
     if isinstance(term, Return):
         return []                       # a sink: no successors, no dominance/back-edge role
     if isinstance(term, CondChain):
@@ -285,38 +336,29 @@ def terminator_targets(term):
     return []
 
 
+def is_loop_latch(term, edge_target=None):
+    """Whether a ``CondGoto`` taken arm closes on ``edge_target``.
+
+    The authoritative latch bit lives on ``Program.edge_semantics``; this
+    syntax-only helper is intentionally conservative without a target.
+    """
+    return (
+        isinstance(term, CondGoto)
+        and edge_target is not None
+        and term.t_target == edge_target
+    )
+
+
 @dataclass
 class Block:
-    """One software-pipeline Phase as a basic block in the GIR CFG.
-
- phase -- 'prologue' | 'steady{n}' | 'drain{n}' | 'short{n}' | 'tail' (also the block LABEL).
- 'short{n}' is the `T < M` degenerate arm: present only until
- FoldShortPathPass has ruled, then either folded away or kept as a real second path.
-    """
+    """One GIR basic block; ``term`` is the sole CFG authority."""
     phase: str
-    loop:  bool = False
-    preds: tuple = ()
-    succs: tuple = ()
     phis:  list = field(default_factory=list)
-    xfers: list = field(default_factory=list)
-    edge_xfers: dict = field(default_factory=dict)  # {successor: [GenXfer]} for non-back exits
     body:  list = field(default_factory=list)
     term:  object = None
     role:  str = "all"
-    gen_rel:    object = None    # frame of this block's gdeltas; None = absolute generations
-    chunk_base: int = 0          # position on the global summation-chunk timeline
+    block_role: object = field(default_factory=BlockRole)
     model_only: bool = False     # GIR reasons about this block; NO backend emits it (see below)
-    path_chunk_base: dict = field(default_factory=dict)   # {pred: chunk_base ON THAT PATH}
-    #: {pred: {unit: delta}} -- how far THAT unit sits from `path_chunk_base` on that path.  A
-    #: block base is one number, which only reframes every unit at once while they move in
-    #: lockstep; per-operand prefetch depths break that.  Empty, and every delta zero, whenever
-    #: they do move together, so this adds nothing to a symmetric program.
-    path_unit_skew: dict = field(default_factory=dict)
-
-    def path_base(self, pred, unit=None) -> int:
-        """`pred`'s chunk base for `unit` -- the block base plus that unit's skew on that path."""
-        base = self.path_chunk_base.get(pred, self.chunk_base)
-        return base + (self.path_unit_skew.get(pred, {}).get(unit, 0) if unit is not None else 0)
 
     @property
     def label(self) -> str:
@@ -327,25 +369,10 @@ class Block:
 class GenPhi:
     """A general frame phi: `gen = phi(pred0:value0, pred1:value1, ...)`.
 
- gen -- the Gen this phi defines.
- entry_val -- legacy loop-entry value before EntranceFramePhisPass makes inputs explicit.
- incomings -- `(predecessor, value)`; `None` forwards that predecessor's transferred value.
- """
+    ``None`` forwards the value produced by that predecessor edge.
+    """
     gen:       Gen
-    entry_val: object = None
     incomings: tuple = ()
-
-
-@dataclass(frozen=True)
-class GenXfer:
-    """A back-edge transfer: `v_next = (v + adv) % ring` for a Gen.
-
- Attached to the block whose terminator carries the back-edge; `gen` names which Gen it
- advances so frame_map keys the transfer per back-edge (not a single xfers[0]).
- """
-    gen: Gen
-    adv: int
-    ring: int
 
 
 @dataclass
@@ -363,6 +390,10 @@ class Program:
     meta:    dict = field(default_factory=dict)
     version: int = 0
     pending: list = field(default_factory=list)   # PendingMarks from CollectPendingMarksPass
+    # Canonical per-edge state and generation registry.
+    edge_semantics: dict = field(default_factory=dict)  # {(src,dst): EdgeSemantics}
+    edge_attrs:     dict = field(default_factory=dict)  # {(src,dst): EdgeAttr}
+    gens:           dict = field(default_factory=dict)  # {(operand,region): Gen}
 
     def add_block(self, blk: Block):
         self.blocks[blk.label] = blk
@@ -426,8 +457,11 @@ def first_shared_ref(refs):
 
 def _rotation_state(ref):
     """The rotation state a shared Ref names -- what a pointer register must hold to serve it."""
-    gen = getattr(ref, "gen", None)
-    return (None if gen is None else gen.ring, ref.gdelta, ref.abs_gen)
+    if isinstance(ref.phase, RelativePhase):
+        return (ref.phase.gen.ring, ref.phase.delta, None)
+    if isinstance(ref.phase, AbsolutePhase):
+        return (None, 0, ref.phase.value)
+    return (None, 0, None)
 
 
 def copy_unit(inst):
@@ -574,3 +608,180 @@ class PendingMark:
     anchor: object = None     # resolved by PlacementPass; None until then
     edges:  tuple = ()        # what this Mark is CHARGED with, for the layer that names it
     options: tuple = ()       # every legal Region, ACROSS BLOCKS; the naming layer picks one
+
+
+def is_prologue_role(kind) -> bool:
+    return kind in {
+        BlockRoleKind.PROLOGUE,
+        BlockRoleKind.PREFETCH_PEEL,
+        BlockRoleKind.PREFETCH_SKIP,
+        BlockRoleKind.JOIN,
+    }
+
+
+def blocks_for_role(prog, kind):
+    """Blocks with ``kind`` in structural role order, independent of ids."""
+    return tuple(sorted(
+        (
+            block
+            for block in prog.blocks.values()
+            if block.block_role.kind is kind
+        ),
+        key=lambda block: int(block.block_role.index),
+    ))
+
+
+def block_for_role(prog, kind, index=0):
+    """The unique block with one structural role/index."""
+    matches = tuple(
+        block
+        for block in blocks_for_role(prog, kind)
+        if int(block.block_role.index) == int(index)
+    )
+    if len(matches) != 1:
+        raise RuntimeError(
+            "GIR requires exactly one %s(%d) block, found %d"
+            % (kind.name, int(index), len(matches))
+        )
+    return matches[0]
+
+
+def steady_copy_count(prog) -> int:
+    return max(
+        (
+            int(block.block_role.count)
+            for block in prog.blocks.values()
+            if block.block_role is not None
+            and block.block_role.kind is BlockRoleKind.STEADY_COPY
+        ),
+        default=1,
+    )
+
+
+def drain_count(prog) -> int:
+    return sum(
+        1
+        for block in prog.blocks.values()
+        if block.block_role is not None
+        and block.block_role.kind is BlockRoleKind.DRAIN
+    )
+
+
+def frame_contract_basis(prog, block) -> int:
+    """Block-local phase offset projected into StinkyTofu's stable frame."""
+    if block.block_role.kind is not BlockRoleKind.DRAIN:
+        return 0
+    return -drain_count(prog) + int(block.block_role.index)
+
+
+def chunk_index(prog, block) -> int:
+    """Global chunk coordinate represented by a role."""
+    role = block.block_role
+    if role is None:
+        return 0
+    if role.kind is BlockRoleKind.STEADY_COPY:
+        return int(role.index)
+    if role.kind is BlockRoleKind.DRAIN:
+        return steady_copy_count(prog) + int(role.index)
+    if role.kind is BlockRoleKind.SHORT:
+        return int(role.index)
+    return 0
+
+
+def relative_basis(prog, block):
+    """Frame basis in which RelativePhase deltas in this block are stated."""
+    role = block.block_role
+    if role is None:
+        return None
+    if role.kind is BlockRoleKind.STEADY_COPY:
+        return int(role.index)
+    if role.kind is BlockRoleKind.DRAIN:
+        return -drain_count(prog) + int(role.index)
+    return None
+
+
+def folded_frame_base(prog, block) -> int:
+    """Chunk base used when the steady loop takes zero trips."""
+    if block.block_role.kind not in {
+        BlockRoleKind.STEADY_COPY,
+        BlockRoleKind.DRAIN,
+    }:
+        return 0
+    return chunk_index(prog, block) - 1
+
+
+def reference_origin(prog, block) -> int:
+    """Absolute origin added to a RelativePhase delta for timeline analyses."""
+    if block.block_role.kind is BlockRoleKind.STEADY_COPY:
+        return chunk_index(prog, block)
+    basis = relative_basis(prog, block)
+    return (
+        chunk_index(prog, block)
+        if basis is None
+        else chunk_index(prog, block) - int(basis)
+    )
+
+
+def peel_unit_skew(prog):
+    """Per-descriptor chunk lag derived from absolute prologue copies."""
+    reached = {}
+    for block in prog.blocks.values():
+        if not is_prologue_role(block.block_role.kind):
+            continue
+        for inst in block.body:
+            if not isinstance(inst, Move):
+                continue
+            members, dsts = copy_unit(inst)
+            if (
+                members is None
+                or not dsts
+                or not isinstance(dsts[0].phase, AbsolutePhase)
+            ):
+                continue
+            unit = descriptor_unit(prog, members)
+            reached[unit] = max(
+                reached.get(unit, 0),
+                int(dsts[0].phase.value),
+            )
+    deepest = max(reached.values(), default=0)
+    return {
+        unit: generation - deepest
+        for unit, generation in reached.items()
+        if generation != deepest
+    }
+
+
+def prefetch_guard(prog):
+    """Derive the split prefetch ladder from block roles."""
+    peel = next(
+        (
+            block for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.PREFETCH_PEEL
+        ),
+        None,
+    )
+    if peel is None:
+        return None
+    skip = next(
+        (
+            block for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.PREFETCH_SKIP
+            and block.block_role.index == peel.block_role.index
+        ),
+        None,
+    )
+    join = next(
+        (
+            block for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.JOIN
+            and block.block_role.index == peel.block_role.index
+        ),
+        None,
+    )
+    return {
+        "gen": int(peel.block_role.index),
+        "copies": int(peel.block_role.count),
+        "block": peel.label,
+        "skip": None if skip is None else skip.label,
+        "join": None if join is None else join.label,
+    }

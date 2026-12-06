@@ -17,7 +17,7 @@ them: their lead is the parameter itself.
 import pytest
 
 from tensilelite.LoopModel import adapter
-from tensilelite.LoopModel import traversal as geometry
+from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.loopir import Axis
 from tensilelite.LoopModel.traversal import TransferCoverage
 
@@ -67,7 +67,7 @@ def _operand(theta, name):
 
 def _lead(theta, name):
     """The lead as the SCHEDULE sees it -- the offset placed on the operand's read hop."""
-    return geometry._raw_read_ahead(theta, _operand(theta, name))
+    return quantities._raw_read_ahead(theta, _operand(theta, name))
 
 
 @pytest.mark.parametrize("plr,companion_lead", [(1, 1), (2, 1), (3, 2)])

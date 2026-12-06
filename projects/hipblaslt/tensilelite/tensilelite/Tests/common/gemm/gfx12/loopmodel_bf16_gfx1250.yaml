@@ -11,6 +11,7 @@ GlobalParameters:
   Architecture: gfx1250
   KeepBuildTmp: True
   OutputLoopIR: True
+  LoopModelIRVerify: True
   PrintLevel: 2
 
 BenchmarkProblems:
@@ -268,7 +269,7 @@ BenchmarkProblems:
         - PrefetchGlobalRead: [1, 2]
         - PrefetchLocalRead: [0, 1]
         - StaggerU: [32]
-        - ScheduleIterAlg: [0]
+        - ScheduleIterAlg: [0, 4]
         - UseSubtileImpl: [false]
         - UseLoopModel: [true]
         - TDMInst: [3]
@@ -312,7 +313,7 @@ BenchmarkProblems:
         - PrefetchGlobalRead: [1, 2]
         - PrefetchLocalRead: [0, 1]
         - StaggerU: [32]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - UseSubtileImpl: [false]
         - UseLoopModel: [true]
         - TDMInst: [3]

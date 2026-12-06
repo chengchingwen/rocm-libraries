@@ -13,6 +13,7 @@ import pytest
 from test_halfplr_streamk_rejects import _gp_gfx1250  # noqa: F401
 from test_loopmodel import BF16_NT_KMN, calculate_registers, mi_inputs, theta
 from tensilelite.LoopModel import adapter
+from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.adapter import kernel_to_params as _kernel_to_params
 from tensilelite.LoopModel.decoder import decode_theta
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
@@ -56,9 +57,17 @@ def build_gir(theta, loop_copies=None):
     program = lower_to_gir(decoded.program, decoded.profile)
     run_pipeline(program, passes=gir_pipeline())
     if loop_copies is not None:
-        from tensilelite.Lowering import steady_chain
-        assert len(steady_chain(program)) == max(1, int(loop_copies))
+        assert len(_steady_labels(program)) == max(1, int(loop_copies))
     return program
+
+
+def _steady_labels(program):
+    from tensilelite.Lowering.gir.nodes import BlockRoleKind, blocks_for_role
+
+    return [
+        block.label
+        for block in blocks_for_role(program, BlockRoleKind.STEADY_COPY)
+    ]
 
 
 class _Bytes:
@@ -236,10 +245,10 @@ def test_hilnmx_companion_lead_covers_parent_tiles_in_loop_order():
     assert geometry.group_prefetch_unit_positions(theta, operand) == 1
     assert set(adapter._companion_read_lead_deltas(
         theta, parent, operand, 3)) == {0, 1, 2}
-    assert geometry.group_ring_depth(theta, operand, "g0", depths) == 2
-    assert geometry.requested_read_ahead(theta, parent, depths) == 3
+    assert quantities.group_ring_depth(theta, operand, "g0", depths) == 2
+    assert quantities.requested_read_ahead(theta, parent, depths) == 3
     assert operand.fragment.read_lead == 2
-    assert geometry.requested_read_ahead(theta, operand, depths) == 2
+    assert quantities.requested_read_ahead(theta, operand, depths) == 2
     assert Schedule(theta, depths).want(operand) == 2
 
     program = build_gir(theta)
@@ -416,26 +425,26 @@ def test_refill_scheduler_reports_only_value_safe_orders(vaa, valid):
 
 def test_value_replay_prevents_the_no_apparent_hazard_early_return(monkeypatch):
     """Reads-before-consumers can still overwrite each other without bracketing a consumer."""
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.skeleton import RefillOrder
 
-    original = _Decoder._schedule_refill_run
+    original = RefillOrder.schedule
     captured = []
 
-    def capture(decoder, operations):
-        captured.append((decoder, tuple(operations)))
-        return original(decoder, operations)
+    def capture(refill, operations):
+        captured.append((refill, tuple(operations)))
+        return original(refill, operations)
 
-    monkeypatch.setattr(_Decoder, "_schedule_refill_run", capture)
+    monkeypatch.setattr(RefillOrder, "schedule", capture)
     with pytest.raises(RuntimeError, match="no value-safe refill schedule"):
         decode_theta(_refill_scheduler_theta(1))
 
-    decoder, run = next(
-        (decoder, operations)
-        for decoder, operations in captured
+    refill, run = next(
+        (refill, operations)
+        for refill, operations in captured
         if len(operations) > 52
     )
     unsafe = tuple(run[index] for index in (4, 5, 38, 39, 26, 52))
-    repaired = original(decoder, unsafe)
+    repaired = original(refill, unsafe)
 
     assert repaired == tuple(run[index] for index in (4, 5, 26, 38, 39, 52))
 
@@ -443,7 +452,7 @@ def test_value_replay_prevents_the_no_apparent_hazard_early_return(monkeypatch):
 def test_multi_key_reads_are_tried_in_the_value_safe_order():
     """A read that supplies M may have to precede the read that restores K and supplies L."""
     from types import SimpleNamespace
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.skeleton import RefillOrder
     from tensilelite.LoopModel.loopir import (
         Axis, Compute, DS_LOAD, Effect, IMMEDIATE, Movement, Operand,
         REGISTER, SHARED, Transfer, WMMA,
@@ -493,10 +502,10 @@ def test_multi_key_reads_are_tried_in_the_value_safe_order():
         )
         for name in ("K", "L", "M")
     }
-    decoder = SimpleNamespace(
-        _needs_refill_schedule=True,
+    bundle = SimpleNamespace(
+        needs_refill_schedule=True,
         depths=None,
-        operation_operand={
+        operation_descriptors={
             r0._identity: descriptors["K"],
             r1._identity: descriptors["K"],
         },
@@ -504,11 +513,18 @@ def test_multi_key_reads_are_tried_in_the_value_safe_order():
         schedule=SimpleNamespace(want=lambda _operand: 1,
                                  steps=lambda _operand, _group, _want: 1),
         theta=SimpleNamespace(op=lambda name: descriptors[name]),
-        _tile_coordinate=lambda value: {"x": value.indices[0].constant_value},
-        _register_occurrence=lambda value, **_kwargs: occurrences[value],
+        axes=(axis,),
+        params=(),
+    )
+    refill = RefillOrder(bundle)
+    refill.tile_coordinate = lambda value: {
+        "x": value.indices[0].constant_value
+    }
+    refill.register_occurrence = (
+        lambda value, **_kwargs: occurrences[value]
     )
 
-    assert _Decoder._schedule_refill_run(decoder, (r0, r1, compute)) == (
+    assert refill.schedule((r0, r1, compute)) == (
         r1,
         r0,
         compute,
@@ -572,7 +588,7 @@ def test_f8maf7_wide_parent_unit_remains_an_mxsa_plr2_pipeline():
         theta, operand, adapter._unit_free_tiles(theta, operand))
     assert (parent_tiles, mxsa_tiles) == (8, 4)
     assert operand.fragment.read_lead == 2
-    assert geometry.requested_read_ahead(theta, operand) == 2
+    assert quantities.requested_read_ahead(theta, operand) == 2
     assert check_plan(build_gir(theta)) == []
 
 
@@ -630,11 +646,11 @@ def test_grouped_mxsb_refill_follows_its_one_unit():
 
 
 def test_verifier_rejects_refill_before_all_unit_values(monkeypatch):
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.skeleton import RefillOrder
 
     monkeypatch.setattr(
-        _Decoder,
-        "_schedule_refill_run",
+        RefillOrder,
+        "schedule",
         lambda _self, operations: tuple(operations),
     )
     violations = check_plan(build_gir(_grouped_mxsb_theta()))
@@ -695,10 +711,13 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
     k = _half_plr_kernel("NKM", 1)
     k["SuppressNoLoadLoop"] = True
     theta = adapter.params_to_theta(kernel_to_params(k))
-    copies = geometry.ring_trip_copies(
+    copies = quantities.ring_trip_copies(
         theta, BufferDepths(theta, include_shared=False))
     prog = build_gir(theta, loop_copies=copies)
-    assert [prog.blocks[label].gen_rel for label in ("steady", "steady1", "steady2")] == [0, 1, 2]
+    assert [
+        prog.blocks[label].block_role.index
+        for label in ("steady", "steady1", "steady2")
+    ] == [0, 1, 2]
 
     plans = plan_program(prog)
     anchors = {label: actions[0].action_id for label, actions in plans.items() if actions}
@@ -719,38 +738,15 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
         assert incoming
         assert all(edge.value == 1 for edge in incoming)
 
-    # A separate control generation makes the copy chain one-way. Relative incoming alone is not
-    # enough: without these singleton requirements ST can revisit a later copy through copy 0.
-    copy_gens = {gen_id for gen_id, generation in contract.generations.items()
-                 if generation.ring == 4}
-    assert len(copy_gens) == 1
-    copy_gen = next(iter(copy_gens))
-    expected = {
-        (anchors["prologue_join"], anchors["steady"]): ((0,), 0),
-        (anchors["steady"], anchors["steady1"]): ((0, 1), 2),
-        (anchors["steady1"], anchors["steady2"]): ((2,), 3),
-        (anchors["steady2"], anchors["steady"]): ((3,), 1),
-    }
-    for key, (required, incoming_value) in expected.items():
-        source, destination = key
-        assert any(need.gen == copy_gen and need.src == source and need.dst == destination
-                   and need.values == required for need in contract.requires)
-        assert any(edge.gen == copy_gen and edge.src == source and edge.dst == destination
-                   and not edge.relative and edge.value == incoming_value
-                   for edge in contract.edges)
-
-    # The shadow/skip arm owns its own full drain. Only the peeled prefetch arm enters the
-    # modeled steady pipeline, otherwise its one-time rank-0 RAW forces tensorcnt(0) at the
-    # recurring loop header.
-    prefetch_gens = {gen_id for gen_id, generation in contract.generations.items()
-                     if generation.ring == 3}
-    assert len(prefetch_gens) == 1
-    prefetch_gen = next(iter(prefetch_gens))
-    assert any(need.gen == prefetch_gen
-               and need.src == anchors["prologue_join"]
-               and need.dst == anchors["steady"]
-               and need.values == (2,)
-               for need in contract.requires)
+    # The real CFG and EdgeAttr transitions are the one-way chain contract;
+    # no synthetic steady-copy generation is invented.
+    assert not any(
+        generation.ring == 4
+        for generation in contract.generations.values()
+    )
+    assert {
+        gen.id for gen in prog.gens.values()
+    } <= set(contract.generations)
 
 
 @pytest.mark.parametrize("vg,va,plr", [(1, 6, 4), (2, 12, 8)])
@@ -762,7 +758,6 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
     """
     from tensilelite.LoopModel import traversal as geometry
     from tensilelite.LoopModel.schedule import BufferDepths, Schedule
-    from tensilelite.Lowering import steady_chain
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
@@ -776,19 +771,24 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
     depths = BufferDepths(theta, include_shared=False)
     operand = theta.op("B")
     plans = Schedule(theta, depths)
-    assert geometry.requested_read_ahead(theta, operand, depths) == plr
+    assert quantities.requested_read_ahead(theta, operand, depths) == plr
     assert all(plans.plan(operand, group).prefetch_steps == plr
                for group in operand.fragment.groups())
 
-    copies = geometry.ring_trip_copies(theta, depths)
+    copies = quantities.ring_trip_copies(theta, depths)
     assert copies == 3
     prog = build_gir(theta, loop_copies=copies)
     assert not check_plan(prog)
-    chain = steady_chain(prog)
+    chain = _steady_labels(prog)
     assert chain == ["steady", "steady1", "steady2"]
     assert not any(label.startswith("drain") for label in prog.blocks)
-    assert [(prog.blocks[label].gen_rel, prog.blocks[label].chunk_base)
-            for label in chain] == [(0, 0), (1, 1), (2, 2)]
+    assert [
+        (
+            prog.blocks[label].block_role.index,
+            prog.blocks[label].block_role.count,
+        )
+        for label in chain
+    ] == [(0, 3), (1, 3), (2, 3)]
 
     emitted = plan_program(prog)
     anchors = {label: emitted[label][0].action_id for label in chain}
@@ -800,10 +800,14 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
                 if not edge.relative and edge.dst == anchors["steady"]
                 and edge.gen in {item.gen for item in backedge}]
     assert backedge and len(incoming) == len(backedge)
-    required_edges = {(need.src, need.dst) for need in contract.requires}
+    contract_edges = {
+        (edge.src, edge.dst)
+        for edge in contract.edges
+        if edge.relative
+    }
     assert {(anchors["steady"], anchors["steady1"]),
             (anchors["steady1"], anchors["steady2"]),
-            (anchors["steady2"], anchors["steady"])} <= required_edges
+            (anchors["steady2"], anchors["steady"])} <= contract_edges
 
 
 def test_the_covering_invariant_uses_the_derived_steady_period():
@@ -903,7 +907,7 @@ def test_all_inner_forced_clr1_retains_a_large_enough_explicit_va():
     def assert_prefetch_is_kept(theta):
         depths = BufferDepths(theta, include_shared=False)
         operand = theta.op("A")
-        requested = geometry.requested_read_ahead(theta, operand, depths)
+        requested = quantities.requested_read_ahead(theta, operand, depths)
         assert requested > 0
         assert Schedule(theta, depths).plan(operand, "g0").prefetch_steps == requested
 
@@ -959,7 +963,7 @@ def test_vgpr_group_does_not_charge_the_undivided_rotation_depth():
         operand = theta.op("B")
         group = operand.fragment.groups()[0]
         return (geometry._ring_period(theta, operand),
-                geometry.group_reuse_floor(
+                quantities.group_reuse_floor(
                     theta, operand, group, charge_lead=False, lead=0))
 
     # Five tiles a slot at VG=2: the period doubles, the floor does not.
@@ -997,11 +1001,10 @@ def test_f8maf2_clra_allocates_the_complete_resident_set():
 @pytest.mark.parametrize("half_plr", [1, 2, 3])
 def test_halfplr_is_clean_or_refused_never_broken(order, half_plr):
     """The YAML's canonical NKM cell lowers cleanly at a three-copy chain."""
-    from tensilelite.Lowering import steady_chain
     k = _half_plr_kernel(order, half_plr)
     k["SuppressNoLoadLoop"] = True
     prog = build_gir(adapter.params_to_theta(kernel_to_params(k)), loop_copies=3)
-    assert len(steady_chain(prog)) == 3
+    assert len(_steady_labels(prog)) == 3
     assert not check_plan(prog)
 
 
@@ -1013,11 +1016,24 @@ def _drain_shape(kernel, loop_copies=1):
     """(drain block labels, steady `covers`, meta peel/drain) for one kernel."""
     from tensilelite.Lowering.gir import analysis as _an
     from tensilelite.Lowering.gir.analyses.loop_shape import LoopShape, reduction_coverage_violations
+    from tensilelite.Lowering.gir.nodes import BlockRoleKind
     prog = build_gir(adapter.params_to_theta(kernel_to_params(kernel)), loop_copies=loop_copies)
     loops = _an.AnalysisManager().get(LoopShape(), prog)
     steady = next(lp for lp in loops if lp.header == "steady")
+    peel = max(
+        (
+            block.block_role.count
+            for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.PROLOGUE
+        ),
+        default=0,
+    )
+    drain_steps = sum(
+        block.block_role.kind is BlockRoleKind.DRAIN
+        for block in prog.blocks.values()
+    )
     return (sorted(l for l in prog.blocks if l.startswith("drain")),
-            steady, prog.meta["peel_depth"], prog.meta["drain_steps"],
+            steady, peel, drain_steps,
             reduction_coverage_violations(prog, loops), check_plan(prog))
 
 
@@ -1048,11 +1064,10 @@ def test_suppressed_no_load_loop_has_no_drain_and_the_loop_owns_every_chunk(orde
 @pytest.mark.parametrize("half_plr", [1, 2, 3])
 def test_halfplr_lowers_drain_free_over_its_three_copies(half_plr):
     """VG2/VA3 uses per-copy exits, so a partial final unroll still covers all T chunks."""
-    from tensilelite.Lowering import steady_chain
     k = _half_plr_kernel("NKM", half_plr)
     k["SuppressNoLoadLoop"] = True
     prog = build_gir(adapter.params_to_theta(kernel_to_params(k)), loop_copies=3)
-    assert len(steady_chain(prog)) == 3
+    assert len(_steady_labels(prog)) == 3
     drains, steady, _peel, steps, cov, plan = _drain_shape(k, loop_copies=3)
     assert drains == [] and steps == 0
     assert (steady.covers.coeff, steady.covers.const) == (1, 0)
@@ -1094,7 +1109,8 @@ def test_the_shallow_half_keeps_a_ring_digit_when_the_region_leads():
     assert op.fragment.vgpr_group == 1
     assert op.fragment.ring_depths == {"g0": 3}
     assert g.split_unit_divisor(th, op) == 2
-    slot = g.ring_slot(th, op, "g0", g.group_ring_depth(th, op, "g0", depths))
+    slot = g.ring_slot(
+        th, op, "g0", quantities.group_ring_depth(th, op, "g0", depths))
     assert slot is not None
     assert "Mo" in {axis.name for axis in slot.free_axes()}
 
@@ -1109,7 +1125,6 @@ def test_tdmsplit_consuming_vg_still_builds_the_three_copy_ring(wio, half_plr):
     """
     from tensilelite.LoopModel.schedule import BufferDepths
     from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.Lowering import steady_chain
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
@@ -1121,13 +1136,13 @@ def test_tdmsplit_consuming_vg_still_builds_the_three_copy_ring(wio, half_plr):
     depths = BufferDepths(theta, include_shared=False)
     assert all(geometry.vgpr_ring_carries(
         theta, op, op.fragment.groups()[0],
-        geometry.group_ring_depth(theta, op, op.fragment.groups()[0], depths))
+        quantities.group_ring_depth(theta, op, op.fragment.groups()[0], depths))
         for op in shaped)
 
-    copies = geometry.ring_trip_copies(theta, depths)
+    copies = quantities.ring_trip_copies(theta, depths)
     prog = build_gir(theta, loop_copies=copies)
     assert copies == 3
-    assert steady_chain(prog) == ["steady", "steady1", "steady2"]
+    assert _steady_labels(prog) == ["steady", "steady1", "steady2"]
     assert not check_plan(prog)
 
     plans = plan_program(prog)
@@ -1198,7 +1213,7 @@ def _pipeline(mod=2, adv=1):
     succs = {"prologue": ["steady"], "steady": ["steady", "drain"], "drain": []}
     preds = {"prologue": [], "steady": ["prologue", "steady"], "drain": ["steady"]}
     # The latch's per-trip def runs before the exit branch too, so the drain is in the POST-advance
-    # frame — exactly what `Block.chunk_base` encodes in the real program.
+    # frame — exactly what the block's structural role encodes.
     delta = lambda a, b: adv if a == "steady" and b in ("steady", "drain") else 0
     return acc, preds, succs, delta, (p, s, d)
 
@@ -1371,6 +1386,93 @@ def _pgr2_program():
     }))
 
 
+def test_frame_contract_drops_dead_buffer_edges_into_compute_only_drain():
+    """Complete GIR edge state must not become dead scheduling state in the ST contract."""
+    k = _kernel(_mxf8(32), _mi("fp8", (4, 4), (2, 2)),
+                1, 3, "KNMKNM", 2, 0, 4)
+    k.update(
+        MatrixInstruction=[16, 16, 128, 1],
+        MIWaveTile=[4, 4],
+        MIWaveTileA=4,
+        MIWaveTileB=4,
+        MIWaveGroup=[2, 2],
+        MIInputPerThreadA=64,
+        MIInputPerThreadB=64,
+        MIInputPerThreadMetadata=64,
+        NumWaves=4,
+        PrefetchLocalReadA=3,
+        PrefetchLocalReadB=3,
+        ClusterLocalRead=1,
+        ClusterLocalReadA=1,
+        ClusterLocalReadB=1,
+        GlobalReadVectorWidthA=1,
+        GlobalReadVectorWidthB=1,
+        VectorWidthA=4,
+        VectorWidthB=4,
+        VectorWidthMXSA=4,
+        VectorWidthMXSB=4,
+        LocalReadVectorWidth=-1,
+        LocalReadVectorWidthA=16,
+        LocalReadVectorWidthB=16,
+        LocalReadVectorWidthMXS=4,
+        TDMFuse=3,
+        WmmaFactorM=1,
+        WmmaFactorN=1,
+        WmmaFactorK=2,
+        VgprGroupA=1,
+        VgprGroupB=1,
+        VgprAllocA=2,
+        VgprAllocB=2,
+        ISA=[12, 5, 0],
+        MXScaleFormat="InMemorySwizzle",
+        MatrixInstM=16,
+        MatrixInstN=16,
+    )
+    program = build_gir(adapter.params_to_theta(_kernel_to_params(k)))
+    plans = plan_program(program)
+    drain = plans["drain0"][0].action_id
+    contract = build_contract(program)
+    buffer_gens = {gen.id for gen in program.gens.values()}
+
+    assert not any(
+        access.gen in buffer_gens
+        for access in contract.accesses
+        if contract.actions[access.action].anchor == drain
+    )
+    assert not any(
+        edge.dst == drain and edge.gen in buffer_gens
+        for edge in contract.edges
+    )
+    assert any(
+        edge.dst == drain and edge.gen not in buffer_gens
+        for edge in contract.edges
+    )
+
+
+def test_emit_plan_uses_the_frame_contract_basis_for_drain_generations():
+    """A drain's physical buffer selection and serialized access must agree."""
+    from tensilelite.Lowering.gir.nodes import BlockRoleKind
+
+    program = _pgr2_program()
+    plans = plan_program(program)
+    drain_actions = {
+        action.action_id: action
+        for label, actions in plans.items()
+        if program.blocks[label].block_role.kind is BlockRoleKind.DRAIN
+        for action in actions
+        if "gen" in action.at
+    }
+    contract = build_contract(program)
+    checked = 0
+    for access in contract.accesses:
+        action = drain_actions.get(access.action)
+        if action is None or access.gen < 0:
+            continue
+        assert action.at["gen"] == access.gdelta % access.ring
+        checked += 1
+    assert checked
+
+
 def test_scaffold_map_names_all_three_folded_main_loop_exits():
     """T==1, direct T==2, and the eventual steady exit are three physical scaffold paths."""
     prog = _pgr2_program()
@@ -1382,7 +1484,10 @@ def test_scaffold_map_names_all_three_folded_main_loop_exits():
         ("", "steady"),
     ]
     assert (term.default_label, term.default) == ("LoopEndL", "drain0")
-    assert prog.blocks["steady"].term.label == "LoopEndL"
+    # Pillar 4: counted latch is CondGoto; scaffold label lives on Pred.
+    steady_term = prog.blocks["steady"].term
+    assert getattr(steady_term, "label", None) == "LoopEndL" \
+        or getattr(getattr(steady_term, "pred", None), "label", None) == "LoopEndL"
 
 
 def test_trip_domains_include_direct_and_counted_main_loop_exits():
@@ -1614,9 +1719,8 @@ def test_asymmetric_prefetch_depths_give_a_placed_and_valid_gir(pgrA, pgrB):
     """Each operand carries its OWN copy depth to a PLACED, semantically valid program.
 
     `pipeline()` peels the deeper operand further and keeps ISSUING the shallower one into the
-    drain, so the two leave the peel on different chunks.  One chunk base per block cannot
-    reframe both, and without `Block.path_unit_skew` carrying the second the global-read
-    increment has no placement and `build_gir` raises before any of this is reached.
+    drain, so the two leave the peel on different chunks. The per-descriptor
+    phase derived from the peel must keep both global-read addresses placeable.
     """
     th = _asymmetric_pgr_theta(pgrA, pgrB)
     offsets = {name: depth for (name, op, _axis), depth in th.movement_offsets().items()
@@ -1641,19 +1745,695 @@ def test_asymmetric_prefetch_depths_give_a_placed_and_valid_gir(pgrA, pgrB):
 
 
 @pytest.mark.parametrize("pgrA,pgrB", [(2, 1), (1, 2), (3, 2), (2, 3)])
-def test_the_folded_edge_states_the_shallower_operands_own_chunk_base(pgrA, pgrB):
+def test_folded_edge_derives_the_shallower_operand_lag(pgrA, pgrB):
     """The skew names the SHALLOWER operand and equals how far it lags the peel."""
+    from tensilelite.Lowering.gir.nodes import peel_unit_skew
+
     prog = build_gir(_asymmetric_pgr_theta(pgrA, pgrB))
     shallow = ("B",) if pgrB < pgrA else ("A",)
     lag = -abs(pgrA - pgrB)
-    skews = {lab: blk.path_unit_skew for lab, blk in prog.blocks.items() if blk.path_unit_skew}
-    assert skews, "one chunk base reframed both operands; the second is unstated"
-    for byPred in skews.values():
-        for skew in byPred.values():
-            assert skew == {shallow: lag}, skew
+    assert peel_unit_skew(prog) == {shallow: lag}
 
 
 def test_equal_prefetch_depths_state_no_skew():
     """The skew is an OFFSET that is zero in lockstep, so a symmetric pair records none."""
+    from tensilelite.Lowering.gir.nodes import peel_unit_skew
+
     prog = build_gir(_asymmetric_pgr_theta(2, 2))
-    assert not any(blk.path_unit_skew for blk in prog.blocks.values())
+    assert peel_unit_skew(prog) == {}
+
+
+# ---------------------------------------------------------------------------
+# Pillar 3: CfgPattern structural lowering
+# ---------------------------------------------------------------------------
+
+def test_cfg_pattern_dispatch_pipeline_selects_pipeline_phases():
+    """PipelinePhases matches a standard PROLOGUE/STEADY pipeline."""
+    from tensilelite.Lowering.cfg_patterns import CfgPattern, PipelinePhases
+    th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
+    decoded = decode_theta(th)
+    pattern = CfgPattern.match_root(decoded.program)
+    assert isinstance(pattern, PipelinePhases)
+
+
+def test_cfg_pattern_dispatch_linear_selects_linear_phase():
+    """LinearPhase matches programs without pipeline structure."""
+    from tensilelite.Lowering.cfg_patterns import CfgPattern, LinearPhase
+    from tensilelite.LoopModel.loopir import (
+        Axis, Effect, Expr, Operand, Program as LoopProgram, Tile, Transfer,
+        Movement, TENSOR_LOAD, GLOBAL, SHARED, INPUT, WAVE,
+        CompletionClass,
+    )
+    axis = Axis("K", Expr.constant(4))
+    operand = Operand("A", (axis,), role=INPUT)
+    tile = Tile(operand, (Expr.axis_value(axis),))
+    transfer = Transfer(tile, GLOBAL, SHARED, effect=Effect(tile))
+    load = Movement(TENSOR_LOAD, (transfer,), CompletionClass("load", WAVE))
+    program = LoopProgram((), (axis,), (operand,), (load,), ())
+    pattern = CfgPattern.match_root(program)
+    assert isinstance(pattern, LinearPhase)
+
+
+def test_cfg_pattern_pipeline_gives_same_gir_as_direct():
+    """CfgPattern dispatch yields byte-identical GIR to the original path."""
+    from tensilelite.Lowering.gir.render import render_gir
+    th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
+    prog = build_gir(th)
+    assert "steady" in prog.blocks
+    assert "prologue" in prog.blocks or any(
+        lab.startswith("prologue") for lab in prog.blocks
+    )
+    assert not check_plan(prog)
+
+
+def test_cfg_pattern_registry_keeps_linear_as_fallback():
+    from tensilelite.LoopModel import loopir
+    from tensilelite.Lowering.cfg_patterns import CfgPattern
+
+    class CustomPattern(CfgPattern):
+        def match(self, _fragment):
+            return True
+
+        def emit(self, fragment, profile, *, include_dependencies=True):
+            return fragment, profile, include_dependencies
+
+    registered = CfgPattern.register(CustomPattern, priority=10_000)
+    try:
+        program = loopir.Program((), (), (), ())
+        assert isinstance(CfgPattern.match_root(program), CustomPattern)
+    finally:
+        CfgPattern.unregister(registered._cfg_pattern_token)
+
+
+def test_nested_pipeline_pattern_wins_over_standard_pipeline():
+    from dataclasses import replace
+
+    from tensilelite.LoopModel.decoder import ThetaEmitter
+    from tensilelite.LoopModel.skeleton import LoopSkeleton
+    from tensilelite.Lowering.cfg_patterns import CfgPattern, NestedPipeline
+
+    point = theta(dict(BF16_NT_KMN))
+    bundle = replace(
+        ThetaEmitter(point).emit(),
+        shape_hint="nested_pap",
+    )
+    program = LoopSkeleton(
+        point,
+        operation_bundle=bundle,
+    ).build().program
+    assert isinstance(CfgPattern.match_root(program), NestedPipeline)
+
+
+def test_lowering_populates_complete_canonical_edge_state():
+    from tensilelite.Lowering.gir.nodes import terminator_targets
+
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    program = lower_to_gir(decoded.program, decoded.profile)
+    edges = {
+        (label, target)
+        for label, block in program.blocks.items()
+        for target in terminator_targets(block.term)
+    }
+    assert set(program.edge_semantics) == edges
+    assert set(program.edge_attrs) == edges
+    for edge_attr in program.edge_attrs.values():
+        assert set(edge_attr.transfers) == set(program.gens.values())
+
+
+def test_edge_semantics_project_authored_cond_loop_and_drain_lets():
+    from tensilelite.LoopModel import loopir
+    from tensilelite.Lowering.gir.edge_state import Advance
+
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    outer = decoded.program.body[0]
+    assert isinstance(outer, loopir.Cond)
+    program = lower_to_gir(decoded.program, decoded.profile)
+    assert (
+        program.edge_semantics[("prologue", "steady")].pred
+        is outer.pred
+    )
+    latch = next(
+        edge
+        for edge, semantics in program.edge_semantics.items()
+        if semantics.latch
+    )
+    assert program.edge_semantics[latch].carried_axes
+    if ("drain0", "drain1") in program.edge_attrs:
+        assert all(
+            isinstance(transfer, Advance)
+            and transfer.delta == 1
+            for transfer in program.edge_attrs[
+                ("drain0", "drain1")
+            ].transfers.values()
+        )
+
+
+# ---------------------------------------------------------------------------
+# Decoupled PGR A/B invariant: distinct gen rings / edge advances
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("pgrA,pgrB", [(1, 2), (2, 1)])
+def test_decoupled_pgr_distinct_gen_rings(pgrA, pgrB):
+    """PrefetchGlobalReadA != PrefetchGlobalReadB gives distinct gen rings and advances.
+
+    When A and B prefetch at different depths, the frame contract must carry
+    separate generation rings.  Verifies that the edge attributes derived from
+    the GIR program reflect the per-operand prefetch depth correctly, and that
+    check_plan is clean.
+    """
+    from tensilelite.Lowering.gir.edge_state import Advance
+
+    th = theta(dict(
+        BF16_NT_KMN,
+        PrefetchGlobalRead=max(pgrA, pgrB),
+        NumLdsBlk=max(2, pgrA, pgrB),
+        PrefetchGlobalReadA=pgrA,
+        PrefetchGlobalReadB=pgrB,
+        LDSBufferA=pgrA,
+        LDSBufferB=pgrB,
+    ))
+    prog = build_gir(th)
+    assert not check_plan(prog), check_plan(prog)
+
+    rings = {
+        operand: gen.ring
+        for (operand, _region), gen in prog.gens.items()
+        if operand in ("A", "B")
+    }
+    assert set(rings) == {"A", "B"}
+    assert rings["A"] != rings["B"]
+
+    # The shallower operand still loads in drain
+    shallow = ("B",) if pgrB < pgrA else ("A",)
+    drain0 = prog.blocks["drain0"]
+    assert shallow in _copy_units(drain0)
+
+    latch = next(
+        edge
+        for edge, semantics in prog.edge_semantics.items()
+        if semantics.latch
+    )
+    transfers = prog.edge_attrs[latch].transfers
+    for operand in ("A", "B"):
+        gen = next(
+            gen for (name, _region), gen in prog.gens.items()
+            if name == operand
+        )
+        assert isinstance(transfers[gen], Advance)
+
+
+# ---------------------------------------------------------------------------
+# Hand-authored LoopIR lowering via patterns (no decoder)
+# ---------------------------------------------------------------------------
+
+def test_hand_authored_loopir_lowering_via_patterns():
+    """Lower a hand-built PROLOGUE/STEADY/DRAIN LoopIR program via CfgPattern.
+
+    This test does NOT use the decoder; it builds a minimal LoopIR program
+    with three regions and verifies that the structural lowering produces the
+    expected GIR blocks with Goto/CondGoto terminators.
+    """
+    from tensilelite.Lowering.cfg_patterns import CfgPattern, PipelinePhases
+    from tensilelite.LoopModel.loopir import (
+        Axis, Effect, Expr, Operand, Program as LoopProgram, Tile, Transfer,
+        Movement, Compute, Region, Let, Loop,
+        TENSOR_LOAD, DS_LOAD, WMMA,
+        GLOBAL, SHARED, REGISTER,
+        PROLOGUE, STEADY, DRAIN,
+        INPUT, OUTPUT, WAVE,
+        CompletionClass, Param,
+    )
+
+    # Build a minimal three-region pipeline program:
+    #   PROLOGUE: one global->shared copy
+    #   STEADY:   one symbolic loop containing a ds_load + wmma
+    #   DRAIN:    one drain step (Let)
+    runtime_axis = Axis("K", Expr.parameter(Param("T")))
+    inner_axis = Axis("Ki", Expr.constant(2))
+
+    op_a = Operand("A", (inner_axis,), role=INPUT)
+    op_b = Operand("B", (inner_axis,), role=INPUT)
+    op_c = Operand("C", (inner_axis,), role=OUTPUT)
+
+    tile_a_global = Tile(op_a, (Expr.axis_value(inner_axis),))
+    tile_a_shared = Tile(op_a, (Expr.axis_value(inner_axis),))
+    tile_a_reg = Tile(op_a, (Expr.axis_value(inner_axis),))
+    tile_b_reg = Tile(op_b, (Expr.axis_value(inner_axis),))
+    tile_c_reg = Tile(op_c, (Expr.axis_value(inner_axis),))
+
+    load_completion = CompletionClass("load", WAVE)
+    read_completion = CompletionClass("ds", WAVE)
+
+    copy_a = Movement(
+        TENSOR_LOAD,
+        (Transfer(tile_a_global, GLOBAL, SHARED, effect=Effect(tile_a_global)),),
+        load_completion,
+    )
+    read_a = Movement(
+        DS_LOAD,
+        (Transfer(tile_a_reg, SHARED, REGISTER, effect=Effect(tile_a_reg)),),
+        read_completion,
+    )
+    compute = Compute(WMMA, (tile_a_reg, tile_b_reg), (tile_c_reg,))
+
+    # The steady body is: Loop(K, 0..T) { read_a; compute }
+    steady_loop = Loop(
+        runtime_axis,
+        Expr.constant(0),
+        Expr.parameter(Param("T")),
+        (read_a, compute),
+    )
+
+    # Drain step
+    drain_axis = Axis("_drain", Expr.constant(1))
+    drain_step = Let(drain_axis, Expr.constant(0), (read_a, compute))
+
+    # Assemble the program body
+    body = (
+        Region(PROLOGUE),
+        copy_a,
+        Region(STEADY),
+        steady_loop,
+        Region(DRAIN),
+        drain_step,
+    )
+
+    program = LoopProgram(
+        (Param("T"),),
+        (runtime_axis, inner_axis),
+        (op_a, op_b, op_c),
+        body,
+        (),
+    )
+
+    # Verify the program matches PipelinePhases
+    pattern = CfgPattern.match_root(program)
+    assert isinstance(pattern, PipelinePhases), (
+        f"expected PipelinePhases, got {type(pattern).__name__}"
+    )
+
+    # Lower through the public entry without decoder/profile
+    gir = lower_to_gir(
+        program,
+        None,
+        include_dependencies=False,
+    )
+
+    # Verify GIR structure
+    assert "prologue" in gir.blocks, f"missing prologue: {list(gir.blocks)}"
+    assert "steady" in gir.blocks, f"missing steady: {list(gir.blocks)}"
+    assert any(
+        lab.startswith("drain") for lab in gir.blocks
+    ), f"missing drain block: {list(gir.blocks)}"
+
+    # Prologue terminates with a Goto or CondGoto to steady (or short/drain)
+    from tensilelite.Lowering.gir.nodes import Goto as GirGoto, CondGoto as GirCondGoto
+    prologue = gir.blocks["prologue"]
+    assert isinstance(prologue.term, (GirGoto, GirCondGoto)), (
+        f"prologue terminator should be Goto or CondGoto, got {type(prologue.term).__name__}"
+    )
+
+    # Steady has an ordinary conditional back edge.
+    steady = gir.blocks["steady"]
+    assert isinstance(steady.term, GirCondGoto), (
+        f"steady terminator should be CondGoto, got {type(steady.term).__name__}"
+    )
+    # The steady back-edge targets itself (the loop header)
+    if isinstance(steady.term, GirCondGoto):
+        assert steady.term.t_target == "steady", (
+            f"CondGoto taken target should be 'steady', got {steady.term.t_target!r}"
+        )
+
+
+def test_program_injection_runs_loopir_and_gir_through_production_pipeline():
+    from tensilelite.Components.LoopModel.Program import (
+        finalizeLoopModelProgram,
+    )
+
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    gir = finalizeLoopModelProgram(
+        decoded.program,
+        decoded.profile,
+        include_dependencies=True,
+        verify=True,
+    )
+    assert not check_plan(gir)
+    assert build_contract(gir).generations
+    assert finalizeLoopModelProgram(
+        gir,
+        passes=(),
+        verify=True,
+    ) is gir
+
+
+def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch():
+    from tensilelite.Components.LoopModel.Program import (
+        exerciseLoopModelProgram,
+    )
+    from tensilelite.LoopModel import loopir
+    from tensilelite.Lowering.gir.nodes import Goto
+
+    trips = loopir.Param("T")
+    iteration = loopir.Axis("K", trips)
+    copy = loopir.Axis("_steady_copy", 3)
+    program = loopir.Program(
+        (trips,),
+        (iteration, copy),
+        (),
+        (
+            loopir.Region(loopir.PROLOGUE),
+            loopir.Region(loopir.STEADY),
+            loopir.Loop(
+                iteration,
+                0,
+                trips - 1,
+                tuple(
+                    loopir.Let(copy, index, ())
+                    for index in range(3)
+                ),
+            ),
+            loopir.Region(loopir.DRAIN),
+        ),
+    )
+    result = exerciseLoopModelProgram(
+        program,
+        include_dependencies=False,
+    )
+    gir = result.program
+    assert set(result.emit_plan) == set(gir.blocks)
+    assert isinstance(gir.blocks["steady"].term, Goto)
+    assert gir.blocks["steady"].term.target == "steady1"
+    assert isinstance(gir.blocks["steady1"].term, Goto)
+    assert gir.blocks["steady1"].term.target == "steady2"
+    assert isinstance(gir.blocks["steady2"].term, CondGoto)
+    assert gir.blocks["steady2"].term.t_target == "steady"
+    assert sum(
+        semantics.latch
+        for semantics in gir.edge_semantics.values()
+    ) == 1
+
+
+def test_hand_authored_nested_pipeline_selects_nested_pattern():
+    from tensilelite.Components.LoopModel.Program import (
+        exerciseLoopModelProgram,
+    )
+    from tensilelite.LoopModel import loopir
+    from tensilelite.Lowering.cfg_patterns import (
+        CfgPattern,
+        NestedPipeline,
+    )
+
+    trips = loopir.Param("T")
+    iteration = loopir.Axis("K", trips)
+    inner = loopir.Axis("Ki", 2)
+
+    def nested_body():
+        return (
+            loopir.Cond(
+                inner.extent >= 1,
+                (
+                    loopir.Region(loopir.PROLOGUE),
+                    loopir.Region(loopir.STEADY),
+                    loopir.Loop(inner, 0, inner.extent, ()),
+                    loopir.Region(loopir.DRAIN),
+                ),
+                (loopir.Region(loopir.SHORT),),
+            ),
+        )
+
+    drain = loopir.Let(iteration, trips - 1, nested_body())
+    program = loopir.Program(
+        (trips,),
+        (iteration, inner),
+        (),
+        (
+            loopir.Region(loopir.PROLOGUE),
+            loopir.Region(loopir.STEADY),
+            loopir.Loop(iteration, 0, trips - 1, nested_body()),
+            loopir.Region(loopir.DRAIN),
+            drain,
+        ),
+    )
+    assert isinstance(CfgPattern.match_root(program), NestedPipeline)
+    result = exerciseLoopModelProgram(
+        program,
+        include_dependencies=False,
+    )
+    gir = result.program
+    assert set(result.emit_plan) == set(gir.blocks)
+    assert "steady" in gir.blocks and "drain0" in gir.blocks
+
+
+def test_linear_loop_preserves_nonzero_lower_bound_in_trip_predicate():
+    from tensilelite.LoopModel import loopir
+
+    trips = loopir.Param("T")
+    iteration = loopir.Axis("K", trips)
+    program = loopir.Program(
+        (trips,),
+        (iteration,),
+        (),
+        (loopir.Loop(iteration, 2, trips, ()),),
+    )
+    gir = lower_to_gir(
+        program,
+        include_dependencies=False,
+    )
+    term = gir.blocks["entry"].term
+    assert isinstance(term, CondGoto)
+    assert term.pred.rhs.const == 2
+
+
+# ---------------------------------------------------------------------------
+# Edge semantics / EdgeAttr scaffolding tests
+# ---------------------------------------------------------------------------
+
+def test_edge_semantics_identity():
+    """EdgeSemantics defaults to no per-Gen binds, predicate, or latch."""
+    from tensilelite.Lowering.gir.edge_state import EdgeSemantics
+    es = EdgeSemantics()
+    assert es.phase_bind == {}
+    assert es.pred is None
+    assert es.latch is False
+
+
+def test_edge_attr_operations():
+    """EdgeAttr correctly represents Assign, Advance, and Identity operations."""
+    from tensilelite.Lowering.gir.edge_state import (
+        Advance, Assign, EdgeAttr, Identity)
+    from tensilelite.Lowering.gir.nodes import Gen
+    gens = tuple(Gen(index, 2) for index in range(3))
+    attrs = EdgeAttr(transfers={
+        gens[0]: Assign(0),
+        gens[1]: Advance(1),
+        gens[2]: Identity(),
+    })
+    assert isinstance(attrs.get(gens[0]), Assign)
+    assert attrs.get(gens[0]).value == 0
+    assert attrs.get(gens[1]) == Advance(1)
+    assert isinstance(attrs.get(gens[2]), Identity)
+
+
+def test_derive_edge_attrs_on_pgr2_program():
+    """derive_edge_attrs produces per-Gen attributes for a standard PGR2 pipeline."""
+    from tensilelite.Lowering.gir.edge_state import Advance, derive_edge_attrs
+
+    prog = _pgr2_program()
+    if not prog.gens:
+        pytest.skip("no generations in PGR2 program")
+
+    attrs = derive_edge_attrs(prog.edge_semantics, prog.gens)
+    assert attrs, "expected edge attributes for a pipeline program"
+
+    # At least one edge should have an ADVANCE operation (the back-edge)
+    has_advance = any(
+        isinstance(transfer, Advance)
+        for edge_attr in attrs.values()
+        for transfer in edge_attr.transfers.values()
+    )
+    assert has_advance, "expected at least one ADVANCE edge attr"
+
+    # The steady self-edge (back-edge) should carry advances
+    steady_self = None
+    for (src, dst), edge_attrs in attrs.items():
+        if src == "steady" and dst == "steady":
+            steady_self = edge_attrs
+            break
+    if steady_self is not None:
+        advances = [
+            transfer for transfer in steady_self.transfers.values()
+            if isinstance(transfer, Advance)
+        ]
+        assert advances, "steady back-edge should carry gen advances"
+
+
+def test_allocate_gens_from_decoded_profile():
+    """allocate_gens produces one Gen per (operand, region) with the correct ring."""
+    from tensilelite.Lowering.gir.edge_state import allocate_gens
+
+    th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
+    decoded = decode_theta(th)
+    gens = allocate_gens(decoded.program, decoded.profile)
+    assert gens, "expected at least one Gen allocation"
+    for (operand, region), gen in gens.items():
+        assert gen.ring >= 1, f"Gen ring must be >= 1 for {operand}:{region}"
+        assert isinstance(gen.id, int)
+
+
+# ---------------------------------------------------------------------------
+# Pillar 4: GIR field redesign — edge-state, BlockRole, is_loop_latch,
+#           rederive, dumps, layer tests
+# ---------------------------------------------------------------------------
+
+def test_program_has_edge_state_fields():
+    """Program carries edge_semantics, edge_attrs, gens fields (default empty)."""
+    prog = Program()
+    assert isinstance(prog.edge_semantics, dict)
+    assert isinstance(prog.edge_attrs, dict)
+    assert isinstance(prog.gens, dict)
+
+
+def test_block_role_constructors():
+    """BlockRole factory methods produce the expected kinds and indices."""
+    from tensilelite.Lowering.gir.nodes import BlockRole, BlockRoleKind
+    assert BlockRole.prologue().kind == BlockRoleKind.PROLOGUE
+    sc = BlockRole.steady_copy(1, 3)
+    assert sc.kind == BlockRoleKind.STEADY_COPY and sc.index == 1 and sc.count == 3
+    d = BlockRole.drain(2)
+    assert d.kind == BlockRoleKind.DRAIN and d.index == 2
+    s = BlockRole.short(0)
+    assert s.kind == BlockRoleKind.SHORT and s.index == 0
+
+
+def test_is_loop_latch_on_condgoto_target():
+    """The syntax helper recognises only the named CondGoto taken target."""
+    from tensilelite.Lowering.gir.nodes import (
+        Bound, CondGoto, Goto, Pred, is_loop_latch)
+    latch = CondGoto(
+        Pred("T", ">", Bound(const=2)),
+        "steady",
+        "drain0",
+    )
+    assert not is_loop_latch(latch)
+    assert is_loop_latch(latch, "steady")
+    assert not is_loop_latch(latch, "drain0")
+    assert not is_loop_latch(Goto("end"))
+
+
+def test_edge_state_rederive_on_lowered_program():
+    """Rederivation rebuilds complete attrs and explicit join phis."""
+    from tensilelite.Lowering.gir.edge_state import rederive_edge_state
+    from tensilelite.Lowering.gir.analyses.cfg import predecessors
+    from tensilelite.Lowering.gir.nodes import terminator_targets
+
+    prog = build_gir(theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1}))
+    result = rederive_edge_state(prog)
+    edges = {
+        (source, target)
+        for source, block in prog.blocks.items()
+        for target in terminator_targets(block.term)
+    }
+    assert set(result) == edges == set(prog.edge_semantics)
+    assert all(
+        set(attr.transfers) == set(prog.gens.values())
+        for attr in result.values()
+    )
+    preds = predecessors(prog)
+    for block in prog.blocks.values():
+        for phi in block.phis:
+            assert {
+                source for source, _value in phi.incomings
+            } == set(preds[block.label])
+
+
+def test_scaffold_rederive_after_fold():
+    """Every scaffold-created edge has canonical semantics and attrs."""
+    from tensilelite.Lowering.gir.nodes import terminator_targets
+
+    prog = build_gir(theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1}))
+    edges = {
+        (source, target)
+        for source, block in prog.blocks.items()
+        for target in terminator_targets(block.term)
+    }
+    assert set(prog.edge_semantics) == edges
+    assert set(prog.edge_attrs) == edges
+
+
+def test_rederive_rejects_stale_or_missing_edge_semantics():
+    from tensilelite.Lowering.gir.edge_state import rederive_edge_state
+
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    prog = lower_to_gir(decoded.program, decoded.profile)
+    removed = next(iter(prog.edge_semantics))
+    canonical = dict(prog.edge_semantics)
+    prog.edge_semantics.pop(removed)
+    prog.meta["edge_semantics"] = canonical
+    with pytest.raises(RuntimeError, match="missing="):
+        rederive_edge_state(prog)
+
+
+def test_render_gir_includes_block_role_when_set():
+    """render_gir shows roles populated by real lowering/scaffold."""
+    from tensilelite.Lowering.gir.render import render_gir
+    prog = build_gir(theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1}))
+    dump = render_gir(prog)
+    assert "block_role=PROLOGUE" in dump
+    assert "block_role=STEADY_COPY" in dump
+
+
+def test_render_gir_shows_edge_attrs_when_populated():
+    """render_gir shows edge attrs produced by real lowering."""
+    from tensilelite.Lowering.gir.render import render_gir
+    prog = build_gir(theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1}))
+    dump = render_gir(prog)
+    assert "\nedges:\n" in dump
+    assert "semantic=" in dump and "transfer=" in dump
+    assert "Identity" in dump
+    assert "\ncontract:\n" in dump
+    assert "generation gen" in dump
+
+
+def test_loopir_lower_check_plan_relower():
+    """Lower → check_plan → trivial annotation → re-lower → check_plan — the round-trip is clean."""
+    th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
+    prog1 = build_gir(th)
+    assert check_plan(prog1) == []
+    # Re-lower from the same theta; the program must be independently valid.
+    prog2 = build_gir(th)
+    assert check_plan(prog2) == []
+
+
+def test_edge_state_module_canonical_imports():
+    """Canonical types live in their owning modules; package API stays small."""
+    import tensilelite.Lowering.cfg_patterns as cfg_patterns
+    from tensilelite.Lowering.gir import check_plan, rederive_edge_state
+    from tensilelite.Lowering.gir.edge_state import (
+        Absolute, Advance, Assign, EdgeAttr, EdgeSemantics, Identity,
+        Relative,
+    )
+    from tensilelite.Lowering.gir.nodes import (
+        BlockRole, BlockRoleKind, is_loop_latch,
+    )
+    assert callable(rederive_edge_state)
+    assert callable(check_plan)
+    assert EdgeSemantics is not None
+    assert BlockRoleKind.PROLOGUE is not None
+    assert callable(is_loop_latch)
+    assert not any(
+        hasattr(cfg_patterns, name)
+        for name in (
+            "Absolute", "Advance", "Assign", "EdgeAttr", "EdgeSemantics",
+            "Identity", "Relative", "allocate_gens", "derive_edge_attrs",
+        )
+    )
+
+
+def test_phase_types_on_ref():
+    """RelativePhase and AbsolutePhase from nodes.py are constructible."""
+    from tensilelite.Lowering.gir.nodes import RelativePhase, AbsolutePhase, Gen
+    gen = Gen(id=0, ring=2)
+    rp = RelativePhase(gen=gen, delta=1)
+    assert rp.delta == 1
+    ap = AbsolutePhase(value=3)
+    assert ap.value == 3

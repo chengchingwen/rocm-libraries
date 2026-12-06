@@ -209,7 +209,8 @@ def render(program: Program) -> str:
         for axis, scope in program.agents
     ) or "-"
     out = [
-        f"program params({params}) agents({agents})",
+        f"program shape={program.shape or 'hand-authored'} "
+        f"params({params}) agents({agents})",
         f"  axes: {axes}",
         "  operands:",
         *(

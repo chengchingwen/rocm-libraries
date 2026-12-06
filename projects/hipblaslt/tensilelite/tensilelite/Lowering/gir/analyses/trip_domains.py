@@ -16,7 +16,7 @@ so the frame contract ships the answer rather than the condition.
 from __future__ import annotations
 
 from ..analysis import Analysis
-from ..nodes import CondChain, CondGoto, Goto, LoopBack, LoopCopy
+from ..nodes import BlockRoleKind, CondChain, CondGoto, Goto
 
 #: Small enough to enumerate, large enough that every peel/drain literal has room above it.
 TRIP_FLOOR = 4
@@ -36,9 +36,6 @@ def _preds_of(block):
 def trip_symbol(prog):
     """The one trip symbol the domains range over, or "" when the program names none."""
     for blk in prog.blocks.values():
-        if isinstance(blk.term, (LoopBack, LoopCopy)) and blk.term.trips.var:
-            return blk.term.trips.var
-    for blk in prog.blocks.values():
         for pred, _t in _preds_of(blk)[0]:
             if pred.lhs:
                 return pred.lhs
@@ -50,10 +47,6 @@ def trip_limit(prog):
     limit = TRIP_FLOOR
     for blk in prog.blocks.values():
         term = blk.term
-        if isinstance(term, (LoopBack, LoopCopy)) and term.trips.var:
-            # Include one-trip and repeated-trip cases after the loop's subtraction/division.
-            width = int(term.copies) if isinstance(term, LoopCopy) else int(term.trips.div)
-            limit = max(limit, int(term.trips.sub) + 2 * width + TRIP_HEADROOM)
         for pred, _t in _preds_of(blk)[0]:
             if not pred.rhs.var:
                 limit = max(limit, int(pred.rhs.const) + TRIP_HEADROOM)
@@ -93,36 +86,42 @@ class TripDomains(Analysis):
         if not symbol:
             return TripDomainSet(universe, edges)
 
+        steady_labels = [
+            block.label
+            for block in sorted(
+                (
+                    block for block in prog.blocks.values()
+                    if block.block_role.kind
+                    is BlockRoleKind.STEADY_COPY
+                ),
+                key=lambda block: block.block_role.index,
+            )
+        ]
+        copy_count = max(1, len(steady_labels))
+
         for lab, blk in prog.blocks.items():
-            if isinstance(blk.term, LoopCopy) and blk.term.trips.var == symbol:
+            if (isinstance(blk.term, CondGoto)
+                    and blk.term.pred.lhs == symbol
+                    and lab in steady_labels):
                 term = blk.term
+                sub = int(term.pred.rhs.const) if not term.pred.rhs.var else 0
                 counts = {
-                    trip: (trip - int(term.trips.sub)) // max(1, int(term.trips.div))
+                    trip: (trip - sub) // 1
                     for trip in universe
                 }
-                position = int(term.index) + 1
-                copies = max(1, int(term.copies))
-                # A static continuation edge is reached on some cycle whenever more than
-                # `position` chunks exist. The exit is reached when the final partial/full
-                # cycle ends at this copy.
-                _narrow(edges, lab, term.next_target,
-                        {trip for trip, count in counts.items() if count > position})
-                _narrow(edges, lab, term.exit_target,
-                        {trip for trip, count in counts.items()
-                         if count >= position and (count - position) % copies == 0})
-                continue
-            if isinstance(blk.term, LoopBack) and blk.term.trips.var == symbol:
-                trips = blk.term.trips
-                counts = {
-                    trip: (trip - int(trips.sub)) // max(1, int(trips.div))
-                    for trip in universe
-                }
-                # One trip reaches only the exit. Two or more trips take the back edge before
-                # eventually taking that same exit, so these domains intentionally overlap.
-                _narrow(edges, lab, blk.term.body,
-                        {trip for trip, count in counts.items() if count > 1})
-                _narrow(edges, lab, blk.term.exit_target,
-                        {trip for trip, count in counts.items() if count > 0})
+                if copy_count > 1:
+                    position = steady_labels.index(lab) + 1
+                    copies = copy_count
+                    _narrow(edges, lab, term.t_target,
+                            {trip for trip, count in counts.items() if count > position})
+                    _narrow(edges, lab, term.f_target,
+                            {trip for trip, count in counts.items()
+                             if count >= position and (count - position) % copies == 0})
+                else:
+                    _narrow(edges, lab, term.t_target,
+                            {trip for trip, count in counts.items() if count > 1})
+                    _narrow(edges, lab, term.f_target,
+                            {trip for trip, count in counts.items() if count > 0})
                 continue
             arms, default = _preds_of(blk)
             if not arms:

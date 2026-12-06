@@ -1,8 +1,15 @@
 ## `tensilelite/Lowering/` — the GIR lowering stack, in full
 
-This report describes every module, class, function and method in the Python package rooted at
-`tensilelite/Lowering/`: what each piece exists to solve, how it computes its answer, and why it is
-built the way it is. It is written to be read with nothing but this text and the source tree.
+> **Historical snapshot.** This report predates the LoopIR/GIR authority transfer and intentionally
+> preserves the former architecture for provenance. It is not a current module index: named modules
+> such as `record_unemitted.py`, legacy path fields, and several pass contracts no longer exist.
+> Current layer ownership is documented in
+> `LoopModel/docs/LOOPIR_API_PROPOSAL.md`; current frame behavior is documented in
+> `gir/docs/frame-contract.md`.
+
+This report described every module, class, function and method in the Python package rooted at
+`tensilelite/Lowering/` at the time of that snapshot: what each piece existed to solve, how it
+computed its answer, and why it was built that way.
 
 ### 0. How to read this report
 

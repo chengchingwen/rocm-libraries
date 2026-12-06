@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import gcd as _gcd
 
-from ..nodes import Move, Mma, CondGoto, LoopBack, LoopCopy
+from ..nodes import BlockRoleKind, Move, Mma, CondGoto, blocks_for_role
 from ..nodes import terminator_targets
 from ..analysis import Analysis
 from .cfg import BackEdges
@@ -52,7 +52,7 @@ class Loop:
     tester:    str        # block whose CondGoto leaves the loop -- NOT always the latch
     position:  str        # PRE | POST -- derived, see `_test_position`
     trips:     Linear     # how many times the loop's work runs
-    per_trip:  int        # chunks one trip consumes (the back edge's GenXfer.adv)
+    per_trip:  int        # chunks one trip consumes
     covers:    Linear     # chunks the loop covers = trips * per_trip
     exit_to:   str
 
@@ -98,13 +98,18 @@ def _test_position(prog, tester):
     return POST if _does_work(prog.blocks[tester]) else PRE
 
 
-def _trips_from_node(t):
-    """The loop's trip count -- READ, not derived.
+def _trips_from_trips(trips):
+    """Linear form of a Trips record."""
+    return Linear(1 if trips.var else 0, -trips.sub, max(1, int(trips.div)))
 
-    `div` is how many chunks one back edge consumes, so the BACK EDGE count carries it: an
-    unrolled body runs fewer times, each time covering more.
-    """
-    return Linear(1 if t.trips.var else 0, -t.trips.sub, max(1, int(t.trips.div)))
+
+def _trips_from_node(t):
+    """Read the counted-loop predicate carried by an ordinary CondGoto."""
+    if isinstance(t, CondGoto):
+        pred = t.pred
+        sub = int(getattr(pred.rhs, "const", 0) or 0)
+        return Linear(1 if pred.lhs else 0, -sub, 1)
+    raise TypeError(f"cannot read trip count from terminator {type(t)!r}")
 
 
 class LoopShape(Analysis):
@@ -118,29 +123,21 @@ class LoopShape(Analysis):
             if tester is None:
                 continue                       # an infinite loop has no exit test to read
             latch_term = prog.blocks[be.src].term
-            if isinstance(latch_term, LoopCopy):
-                # Every copy tests the counter, so the final cycle may be partial. `trips`
-                # already counts chunks; dividing by the unroll width would drop the remainder.
+            if isinstance(latch_term, CondGoto) and latch_term.t_target == be.header:
+                # counted_back_edge on the latch (multi-copy: only the last copy back-edges).
+                # Preserve per_trip=1 so partial final unrolls keep T % N.
                 trips = _trips_from_node(latch_term)
                 out.append(Loop(be.header, be.src, tester, _test_position(prog, tester),
-                                trips, 1, trips, latch_term.exit_target))
+                                trips, 1, trips, latch_term.f_target))
                 continue
             term = prog.blocks[tester].term
-            if not isinstance(term, LoopBack):
+            if isinstance(term, CondGoto) and be.header in (term.t_target, term.f_target):
+                position = _test_position(prog, tester)
+                trips = _trips_from_node(term)
+                per_trip = 1
+                exit_to = term.f_target if term.t_target == be.header else term.t_target
+            else:
                 continue              # not a counted loop: nothing to state a trip count about
-            position = _test_position(prog, tester)
-            trips = _trips_from_node(term)
-            # chunks per trip is what the back edge itself advances the generation by; a
-            # multi-block body advances by the number of copies, and that IS the fact.
-            per_trip = term.trips.div
-            if be.xfers:
-                adv = max(xf.adv for xf in be.xfers)
-                if per_trip != adv:
-                    raise RuntimeError(
-                        f"loop {be.header!r}: the trip count divides by {per_trip} but the back "
-                        f"edge advances the generation by {adv} -- two statements of "
-                        f"chunks-per-trip that disagree")
-            exit_to = term.exit_target
             out.append(Loop(be.header, be.src, tester, position, trips, per_trip,
                             trips.scaled(per_trip), exit_to))
         return out
@@ -152,18 +149,30 @@ def reduction_coverage_violations(prog, loops):
     Returns rather than raises so a caller can decide (the verifier raises; a report-only harness
     prints).  Scoped to the summation loop -- the one whose exit leads into the drain chain -- since
     that is the only loop whose coverage the drain completes."""
-    M = prog.meta.get("peel_depth")
+    M = max(
+        (
+            int(block.block_role.count)
+            for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.PROLOGUE
+        ),
+        default=0,
+    )
     if not M:
         return []                              # unpipelined: there is no peel to split with
-    drains = [lab for lab, b in prog.blocks.items() if str(b.phase).startswith("drain")]
+    drains = [
+        block.label
+        for block in blocks_for_role(prog, BlockRoleKind.DRAIN)
+    ]
     # With a drain the loop stops M chunks short and exits into it; with the drain suppressed it
     # owns every chunk and exits straight to the epilogue.
     required = Linear(1, -M) if drains else Linear(1, 0)
-    exit_prefix = "drain" if drains else "end"
     out = []
     for lp in loops:
-        if not str(lp.exit_to).startswith(exit_prefix):
-            continue                           # not the loop the drain completes (e.g. the tail)
+        if (
+            (drains and lp.exit_to not in drains)
+            or (not drains and lp.exit_to in prog.blocks)
+        ):
+            continue
         if lp.covers != required:
             out.append(
                 f"loop {lp.header!r} ({lp.position}, {lp.per_trip} chunk/trip) covers chunks "

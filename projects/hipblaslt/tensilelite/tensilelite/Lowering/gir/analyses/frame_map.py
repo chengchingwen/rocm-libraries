@@ -11,7 +11,8 @@ collapsed onto an invented base.
 from __future__ import annotations
 
 from ..analysis import Analysis
-from ..nodes import LoopBack, LoopCopy
+from ..edge_state import Advance, Assign
+from ..nodes import AbsolutePhase, RelativePhase
 from .cfg import BackEdges, successors
 from .lds_buffers import LdsBufferIds
 
@@ -49,63 +50,37 @@ class Frame:
 
 def _rings(prog):
     """Every Gen the program rotates through: `{gen id: depth}`."""
-    out = {}
+    out = {
+        gen.id: max(1, int(gen.ring))
+        for gen in prog.gens.values()
+    }
     for blk in prog.blocks.values():
-        for phi in blk.phis:
-            out[phi.gen.id] = max(1, phi.gen.ring)
-        for xf in blk.xfers:
-            out[xf.gen.id] = max(1, xf.ring)
-        for edge_xfers in (blk.edge_xfers or {}).values():
-            for xf in edge_xfers:
-                out[xf.gen.id] = max(1, xf.ring)
         for inst in blk.body:
             for ref in tuple(getattr(inst, "srcs", ())) + tuple(getattr(inst, "dsts", ())):
-                gen = getattr(ref, "gen", None)
-                if gen is not None:
+                phase = getattr(ref, "phase", None)
+                if isinstance(phase, RelativePhase):
+                    gen = phase.gen
                     out[gen.id] = max(1, gen.ring)
     return out
 
 
 def _edge_values(prog, back):
-    """Per edge, `{gen id: (value, relative)}` -- the table `GirFrameAnalysis` applies: an edge
-    either ASSIGNS a phase or ADVANCES one.
-
-    A back edge advances by the steady trip's transfer. On the exit, drain references are stated
-    in the T-relative frame `gdelta = i - M`; convert that frame exactly once by adding `M`
-    (`-dst.gen_rel`) to the trip transfer. Using the trip transfer alone is correct accidentally
-    when M is a multiple of the ring (PGR2/ring2), but loses the final copy at PGR1/ring2."""
+    """Per edge, `{gen id: (value, relative)}` from canonical EdgeAttr."""
     out = {}
-    for lab, blk in prog.blocks.items():
-        for succ_lab in (blk.succs or ()):
-            dst = prog.blocks.get(succ_lab)
-            if dst is None:
-                continue
-            table = {}
-            is_back = back.is_back_edge(lab, succ_lab)
-            is_loop_exit = isinstance(blk.term, (LoopBack, LoopCopy)) \
-                and succ_lab == blk.term.exit_target
-            if is_back or is_loop_exit:
-                edge_xfers = (blk.edge_xfers or {}).get(succ_lab)
-                for xf in (edge_xfers if edge_xfers is not None else blk.xfers):
-                    advance = int(xf.adv)
-                    if is_loop_exit:
-                        advance -= int(dst.gen_rel or 0)
-                    table[xf.gen.id] = (advance % max(1, int(xf.ring)), True)
-            for phi in dst.phis:
-                incoming = dict(phi.incomings)
-                if incoming:
-                    if lab not in incoming:
-                        raise RuntimeError(
-                            "FrameMap: phi for Gen %d in %s has no input from %s"
-                            % (phi.gen.id, dst.label, lab)
-                        )
-                    value = incoming[lab]
-                else:
-                    value = phi.entry_val
-                if value is None:
-                    continue          # forwarded: this edge's own transfer already states it
-                table[phi.gen.id] = (int(value) % max(1, int(phi.gen.ring)), False)
-            out[(lab, succ_lab)] = table
+    for edge, attrs in prog.edge_attrs.items():
+        table = {}
+        for gen, transfer in attrs.transfers.items():
+            if isinstance(transfer, Advance):
+                table[gen.id] = (
+                    int(transfer.delta) % max(1, int(gen.ring)),
+                    True,
+                )
+            elif isinstance(transfer, Assign):
+                table[gen.id] = (
+                    int(transfer.value) % max(1, int(gen.ring)),
+                    False,
+                )
+        out[edge] = table
     return out
 
 
@@ -159,14 +134,16 @@ class FrameMapping:
         Ref's alone pins every region to the leader's rotation -- a region whose reader and writer
         then sit on different generations has no rotation between them at all."""
         ring = max(1, self._storage.depth_of(ref.tile.operand))
-        gen = getattr(ref, "gen", None)
-        if gen is not None:
+        phase = getattr(ref, "phase", None)
+        if isinstance(phase, RelativePhase):
+            gen = phase.gen
             gen_id = gen.id
             if coords is not None and len(coords) == 1:
                 gen_id = self._gen_by_region.get((ref.tile.operand, int(coords[0])), gen_id)
-            return (frame.of(gen_id) + int(ref.gdelta)) % ring
-        abs_gen = getattr(ref, "abs_gen", None)
-        return None if abs_gen is None else int(abs_gen) % ring
+            return (frame.of(gen_id) + int(phase.delta)) % ring
+        if isinstance(phase, AbsolutePhase):
+            return int(phase.value) % ring
+        return None
 
     def frame_touches(self, ref, frame, is_write):
         """Concrete storage selected by this access's frame and agent-relative address."""
@@ -245,7 +222,8 @@ class FrameMap(Analysis):
                 edges[(lab, f)] = tuple((s, _advance(f, values.get((lab, s), {}), rings))
                                         for s in succ.get(lab, ()))
 
-        generation_regions = (prog.meta or {}).get("generation_regions", {}) or {}
-        gen_by_region = {(str(fact.get("operand")), int(fact.get("region", 0))): int(gen_id)
-                         for gen_id, fact in generation_regions.items()}
+        gen_by_region = {
+            (str(operand), int(region)): int(gen.id)
+            for (operand, region), gen in prog.gens.items()
+        }
         return FrameMapping(frames, entrances, edges, storage, gen_by_region)

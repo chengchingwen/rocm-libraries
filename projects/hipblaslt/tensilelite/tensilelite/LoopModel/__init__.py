@@ -18,8 +18,9 @@ __all__ = [
     "operand_footprint_regs",
     "render_geometry", "render_schedule", "render_operand_facts",
     "validate_loopir", "agent_assignment_consistency",
-    "DecodedSchedule", "ThetaTargetProfile", "decode_theta",
-    "traversal",
+    "DecodedSchedule", "ThetaTargetProfile", "profile_for_program", "decode_theta",
+    "LoopSkeleton",
+    "traversal", "QuantityTable",
 ]
 
 
@@ -28,17 +29,23 @@ _MODULE_EXPORTS = {
         "Axis", "Global", "Shared", "Fragment", "RegionLayout", "Trajectory",
         "Movement", "Operand", "AgentAxisAssignment", "AgentAssignment", "Theta",
     ),
-    "schedule": ("build_S", "derive_S", "group_width"),
     "traversal": (
         "MmaShape", "plan_transfers", "mma_shape", "frag_regs", "free_tiles",
-        "k_tiles", "group_live_peak", "group_ring_size", "operand_buffer_regs",
+        "k_tiles", "group_ring_size", "operand_buffer_regs",
         "load_regs", "operand_tile_bytes", "operand_footprint_regs",
     ),
     "checks": ("validate_loopir", "agent_assignment_consistency"),
     "render": (
         "render_geometry", "render_schedule", "render_operand_facts",
     ),
-    "decoder": ("DecodedSchedule", "ThetaTargetProfile", "decode_theta"),
+    "decoder": (
+        "DecodedSchedule", "ThetaTargetProfile",
+        "profile_for_program", "decode_theta",
+    ),
+    "skeleton": ("LoopSkeleton",),
+    "quantities": (
+        "QuantityTable", "build_S", "derive_S", "group_live_peak", "group_width",
+    ),
 }
 _LAZY = {
     name: module
@@ -49,7 +56,7 @@ _LAZY = {
 
 def __getattr__(name):
     if name == "traversal":
-        value = import_module(f"{__name__}.traversal")
+        value = import_module(f"{__name__}.{name}")
     elif name in _LAZY:
         value = getattr(import_module(f"{__name__}.{_LAZY[name]}"), name)
     else:

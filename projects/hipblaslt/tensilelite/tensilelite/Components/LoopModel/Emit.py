@@ -4,8 +4,8 @@
 
 from rocisa.code import Module
 
-from ...Lowering import steady_chain
-from ...Lowering.gir.nodes import FILL_OPS
+from ...Lowering.gir.nodes import (
+    BlockRoleKind, block_for_role, blocks_for_role, prefetch_guard)
 from ...Lowering.gir_to_rocisa import GirToRocisa
 
 from .Program import loopModelGirProgram
@@ -34,7 +34,30 @@ def girEmitStage(writer, kernel, tPA, tPB, phase, *, internalPointerSwap=False, 
 
 def loopModelSteadyBlocks(writer, kernel) -> list:
   """GIR's steady chain for this kernel, in program order."""
-  return steady_chain(loopModelGirProgram(writer, kernel))
+  return [
+      block.label
+      for block in blocks_for_role(
+          loopModelGirProgram(writer, kernel),
+          BlockRoleKind.STEADY_COPY,
+      )
+  ]
+
+
+def _rolePhase(writer, kernel, kind, index=0) -> str:
+  """Resolve one scaffold stage from GIR's structural role."""
+  return block_for_role(
+      loopModelGirProgram(writer, kernel),
+      kind,
+      index,
+  ).label
+
+
+def _roleCount(writer, kernel, kind) -> int:
+  """Number encoded by the unique structural role."""
+  return int(block_for_role(
+      loopModelGirProgram(writer, kernel),
+      kind,
+  ).block_role.count)
 
 
 def loopModelSteadyPhase(writer, kernel, loopCopy) -> str:
@@ -46,7 +69,9 @@ def loopModelSteadyPhase(writer, kernel, loopCopy) -> str:
   """
   chain = loopModelSteadyBlocks(writer, kernel)
   if len(chain) <= 1:
-    return chain[0] if chain else "steady"
+    if not chain:
+      raise RuntimeError("UseLoopModel: GIR has no STEADY_COPY block")
+    return chain[0]
   if not 0 <= int(loopCopy) < len(chain):
     raise RuntimeError(
         "UseLoopModel: unrolled loop copy %s has no GIR steady block -- the chain is %r.  The "
@@ -55,22 +80,17 @@ def loopModelSteadyPhase(writer, kernel, loopCopy) -> str:
   return chain[int(loopCopy)]
 
 
-#: The prologue's GLOBAL->SHARED movement, which legacy issues from `setupNewTile`, and the
-#: REGISTER fill, which legacy issues at the prefetch-local point.  One GIR block, two sites.
-PROLOGUE_MOVEMENT = ("tensor_load", "gr_inc", "desc_enable", "region_inc", "gl2_prefetch")
-PROLOGUE_FILL = FILL_OPS + ("wmma", "swap")
-
-
 def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module):
   """The single-trip skipPGR ladder; it brackets the COPIES, so it follows them to their site."""
-  guard = loopModelGirProgram(writer, kernel).meta.get("prefetch_guard")
+  guard = prefetch_guard(loopModelGirProgram(writer, kernel))
   if not guard:
     return
   module.add(writer.openPrefetchGlobalRead2orMore(
       kernel, tensorParametersA, tensorParametersB, guard["gen"]))
   module.add(girEmitStage(
       writer, kernel, tensorParametersA, tensorParametersB, guard["block"]))
-  for idxPgr in range(0, kernel["PrefetchGlobalRead"] + 1):
+  for idxPgr in range(
+      0, _roleCount(writer, kernel, BlockRoleKind.PROLOGUE) + 1):
     module.add(writer.closePrefetchGlobalRead2orMore(
         kernel, tensorParametersA, tensorParametersB, idxPgr))
     if idxPgr == 1 and guard.get("skip"):
@@ -80,32 +100,17 @@ def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, m
       writer, kernel, tensorParametersA, tensorParametersB, guard["join"]))
 
 
-def loopModelPrologueCopies(writer, kernel, tensorParametersA, tensorParametersB, module):
-  """HalfPLR's global prefetch, emitted where the legacy scaffold emits its own.
-
-  HalfPLR is diffed instruction-for-instruction against its legacy twin, and legacy issues this
-  from `setupNewTile` -- ~230 lines before the prefetch-local point the rest of the prologue comes
-  from, which is a different basic block.  Every other UseLoopModel shape keeps the single site,
-  so nothing but HalfPLR moves.
-  """
-  if kernel.get("UseLoopModel", False) and kernel["_HalfPLR"]:
-    module.add(girEmitStage(writer, kernel, tensorParametersA, tensorParametersB, "prologue",
-                            kinds=PROLOGUE_MOVEMENT))
-    _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module)
-
-
 def loopModelPrologue(writer, kernel, tensorParametersA, tensorParametersB, module, pack, packPre):
-  """The prologue fork: the PLR fill, plus the copies unless HalfPLR already took them early."""
+  """Emit the role-selected prologue at its single scaffold site."""
   # Keep empty pack modules for the steady loop; the drain no longer consumes
   # localReadDo's offset state.
   for plrIdx in range(0, writer.states.numItersPLR):
     packPre[plrIdx] = Module()
     pack[plrIdx] = Module()
-  early = bool(kernel["_HalfPLR"])
-  module.add(girEmitStage(writer, kernel, tensorParametersA, tensorParametersB, "prologue",
-                          kinds=PROLOGUE_FILL if early else None))
-  if not early:
-    _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module)
+  module.add(girEmitStage(
+      writer, kernel, tensorParametersA, tensorParametersB,
+      _rolePhase(writer, kernel, BlockRoleKind.PROLOGUE)))
+  _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module)
   writer.states.SubTileIdx = (writer.states.SubTileIdx + 1) % kernel["numSubTiles"]
 
 
@@ -135,7 +140,14 @@ def loopModelSteadyIter(writer, kernel, tensorParametersA, tensorParametersB, mo
 def loopModelDrainIter(writer, kernel, tensorParametersA, tensorParametersB, module,
                        LoopModelDrainScaffold, u, waitLWCode, syncCode, remainPgr):
   """Emit one drain substep."""
-  _lmDrainStep = (kernel["PrefetchGlobalRead"] - 1) - remainPgr
+  drains = blocks_for_role(
+      loopModelGirProgram(writer, kernel), BlockRoleKind.DRAIN)
+  _lmDrainStep = len(drains) - 1 - int(remainPgr)
+  if not 0 <= _lmDrainStep < len(drains):
+    raise RuntimeError(
+        "UseLoopModel: drain scaffold step %s has no GIR DRAIN role "
+        "(remainPgr=%s, drains=%d)"
+        % (_lmDrainStep, remainPgr, len(drains)))
   LoopModelDrainScaffold.add(waitLWCode)
   LoopModelDrainScaffold.add(syncCode)
   # The drain block already carries the copies issued by the peel.
@@ -146,6 +158,7 @@ def loopModelDrainIter(writer, kernel, tensorParametersA, tensorParametersB, mod
   if u == kernel["LoopIters"] - 1:
     # GIR places the swap and global-read increment for the drain.
     module.add(girEmitStage(
-        writer, kernel, tensorParametersA, tensorParametersB, "drain%d" % _lmDrainStep,
+        writer, kernel, tensorParametersA, tensorParametersB,
+        _rolePhase(writer, kernel, BlockRoleKind.DRAIN, _lmDrainStep),
         internalPointerSwap=False))
     module.add(LoopModelDrainScaffold)

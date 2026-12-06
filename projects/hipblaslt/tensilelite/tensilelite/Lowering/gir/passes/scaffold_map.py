@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..nodes import CondGoto, CondChain, LoopBack, LoopCopy
+from ..nodes import CondGoto, CondChain
 from .early_exit import _drain_chain
 from ..analyses.cfg import BackEdges
 from .base import Pass
@@ -28,7 +28,6 @@ _SCAFFOLD_LABEL = {
     # a multi-exit header's guarded exits: typed early-exits taken before the loop is
     # entered, each landing in a progressively-more-drained variant.  Indexed by ARM POSITION.
     "early_exit":    "NoGlobalLoadLoop",
-    "tail_loop":     "TailLoopBegin",  # the K % DepthU remainder region's own back-edge
     # the peeled generation a short trip skips; TensileLite spells the pair skipPGR<PGR>_1/_2 and
     # `open/closePrefetchGlobalRead2orMore` own both labels.
     "prefetch_guard": "skipPGR",
@@ -37,6 +36,7 @@ _SCAFFOLD_LABEL = {
 
 def _label_guard_arms(prog, back_headers):
     """Give each unlabelled guard arm the scaffold's own name for it; True if any changed."""
+    changed = False
     for lab, blk in prog.blocks.items():
         t = blk.term
         if isinstance(t, CondChain):
@@ -63,28 +63,13 @@ def _label_guard_arms(prog, back_headers):
             blk.term = CondChain(tuple(arms), t.default, default_label)
             changed = True
             continue
-        if isinstance(t, LoopBack):
-            # A counted loop states its TRIP COUNT, not a comparison, so there is no
-            # `Pred` to hang the hint on -- the label lives on the terminator itself.  Its role
-            if not t.label:
-                role = "tail_loop" if blk.phase == "tail" else "back_edge"
-                lbl = _SCAFFOLD_LABEL.get(role)
-                if lbl:
-                    blk.term = LoopBack(t.trips, t.body, t.exit_target, lbl)
-                    changed = True
-            continue
-        if isinstance(t, LoopCopy):
-            if not t.label:
-                blk.term = LoopCopy(t.trips, t.index, t.copies, t.next_target,
-                                    t.exit_target, _SCAFFOLD_LABEL["back_edge"])
-                changed = True
-            continue
         if not isinstance(t, CondGoto) or t.pred.label:
             continue                                # only label a bare (label-free) CondGoto
         # a CondGoto whose taken-target is this block itself is the steady back-edge; otherwise
         # (taken-target is another block, e.g. steady) it is the peel-validity entry guard.
+        # counted_back_edge exits also need LoopEndL on the predicate.
         if lab in back_headers:
-            role = "tail_loop" if blk.phase == "tail" else "back_edge"
+            role = "back_edge"
         else:
             role = "peel_validity"
         label = _SCAFFOLD_LABEL.get(role)
@@ -100,4 +85,17 @@ class ScaffoldMapPass(Pass):
         back = am.get(BackEdges(), prog)
         back_headers = {be.src for be in back}          # blocks whose terminator is the back-edge
         if _label_guard_arms(prog, back_headers):
+            for label, block in prog.blocks.items():
+                term = block.term
+                if isinstance(term, CondGoto):
+                    meaning = prog.edge_semantics.get(
+                        (label, term.t_target)
+                    )
+                    if meaning is not None:
+                        meaning.pred = term.pred
+                elif isinstance(term, CondChain):
+                    for predicate, target in term.arms:
+                        meaning = prog.edge_semantics.get((label, target))
+                        if meaning is not None:
+                            meaning.pred = predicate
             prog.bump()

@@ -13,12 +13,10 @@ from ..analysis import AnalysisManager
 from ..verify import verify_gir
 from ..verify_dataflow import check_register_dataflow, check_ring_rotation
 from .scaffold_shape import ScaffoldShapePass
-from .entrance_frames import EntranceFramePhisPass
 from .hoist_copies import HoistCopiesPass
 from .collect_pending import CollectPendingMarksPass
 from .placement import PlacementPass
 from .apply_marks import ApplyMarksPass
-from .record_unemitted import RecordUnemittedPass
 
 
 def pipeline():
@@ -33,12 +31,10 @@ def pipeline():
     """
     return [
         ScaffoldShapePass(),
-        EntranceFramePhisPass(),
         HoistCopiesPass(reads=True),
         CollectPendingMarksPass(),
         PlacementPass(),
         ApplyMarksPass(),
-        RecordUnemittedPass(),
     ]
 
 

@@ -256,21 +256,17 @@ moment #150 or #222 makes those blocks emittable.
 The mechanism, in three parts:
 
 1. **`Block.model_only`** (`gir/nodes.py`) — a block GIR reasons over that NO backend emits.
-2. **`FoldShortPathPass`** sets it on a kept arm and records the *reason* in
-   `meta['short_loop']['model_only']`. It cannot record the count: it runs FIRST, and the marks
-   arrive later.
-3. **`RecordUnemittedPass`** (near the end of the pipeline) counts the discarded marks and their
-   kinds; **`verify_gir`'s G-EMIT** holds the two against each other and fails if a block is flagged
-   without a recorded reason, or if the count is stale because something added a mark afterwards.
+2. **`CfgPattern`** states a non-emitted short arm structurally when it builds the CFG;
+   `FoldShortPathPass` either folds that arm into an emitted path or leaves the structural block.
+3. **`verify_gir`'s G-EMIT** directly counts state-changing `Mark`s in every model-only block and
+   rejects any such drop. There is no recorded count or end-of-pipeline recorder to become stale.
 
-G-EMIT does not forbid the drop — TensileLite legitimately owns that path. **It forbids the drop
-being invisible.** It is also self-testing: the first run of the check reported *6 real marks
-against a recorded 0*, which is what moved the counting to its own end-of-pipeline pass.
+G-EMIT permits a model-only structural path only while it carries no state-changing mark.
+TensileLite may legitimately own that path, but GIR may not silently discard work assigned to it.
 
 What G-EMIT does **not** do, stated so it is not read as more than it is: it does not re-prove the
 fold. Once `FoldShortPathPass` deletes an arm there is nothing left to re-derive legality from; the
-proof lives in `ShortPathFold` and the pass carries the obligations forward. G-EMIT checks the
-*kept* side only.
+proof lives in `ShortPathFold`. G-EMIT checks the model-only side that remains.
 
 ---
 

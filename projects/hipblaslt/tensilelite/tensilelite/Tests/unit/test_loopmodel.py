@@ -11,6 +11,7 @@ import pytest
 from tensilelite.LoopModel import build_S, derive_S, render
 from tensilelite.LoopModel import checks
 from tensilelite.LoopModel import adapter
+from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.decoder import decode_theta
 from tensilelite.LoopModel.loopir import GLOBAL, REGISTER, SHARED, Axis
 from tensilelite.LoopModel.theta import Global, Shared, Trajectory
@@ -326,17 +327,26 @@ def test_counted_loop_exit_translates_the_drain_frame_once(pgr):
     from tensilelite.Lowering.gir.analysis import AnalysisManager
     from tensilelite.Lowering.gir.analyses.frame_hazards import FrameHazards, RAW
     from tensilelite.Lowering.gir.analyses.frame_map import FrameMap
+    from tensilelite.Lowering.gir.edge_state import Advance
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
     program = build_gir(_theta(dict(BF16_NT_KMN, PrefetchGlobalRead=pgr)))
     frames = AnalysisManager().get(FrameMap(), program)
-    rings = {phi.gen.id: phi.gen.ring for phi in program.block("steady").phis}
-    advances = {xfer.gen.id: xfer.adv for xfer in program.block("steady").xfers}
-    drain_rel = program.block("drain0").gen_rel
+    rings = {
+        gen.id: gen.ring for gen in program.gens.values()
+    }
+    latch_attrs = program.edge_attrs[("steady", "steady")]
+    exit_attrs = program.edge_attrs[("steady", "drain0")]
+    advances = {
+        gen.id: transfer.delta
+        for gen, transfer in latch_attrs.transfers.items()
+        if isinstance(transfer, Advance)
+    }
     exit_delta = {
-        gen_id: (advances[gen_id] - drain_rel) % ring
-        for gen_id, ring in rings.items()
+        gen.id: transfer.delta % max(1, gen.ring)
+        for gen, transfer in exit_attrs.transfers.items()
+        if isinstance(transfer, Advance)
     }
 
     exits = 0
@@ -356,8 +366,19 @@ def test_counted_loop_exit_translates_the_drain_frame_once(pgr):
                  for edge in build_contract(program).edges if edge.relative}
     assert {(steady, steady, gen_id, advances[gen_id] % ring)
             for gen_id, ring in rings.items()} <= transfers
-    assert {(drain, steady, gen_id, exit_delta[gen_id])
-            for gen_id in rings} <= transfers
+    drain_basis = -sum(
+        block.block_role.kind.name == "DRAIN"
+        for block in program.blocks.values()
+    )
+    assert {
+        (
+            drain,
+            steady,
+            gen_id,
+            (exit_delta[gen_id] - drain_basis) % ring,
+        )
+        for gen_id, ring in rings.items()
+    } <= transfers
 
     drain_raw = [
         hazard for hazard in AnalysisManager().get(FrameHazards(), program)
@@ -510,12 +531,11 @@ def _prologue_peels(nodes):
 # ===========================================================================
 def test_shared_depth_is_the_buffer_count_not_the_prefetch_depth():
     """S_shared must come from the operand's LDS BUFFER COUNT, never from `delta`."""
-    from tensilelite.LoopModel.traversal import lds_buffers
     for pgr in (1, 2):
         th = _theta({"MIWaveTile": [2, 2], "DepthU": 64, "PrefetchGlobalRead": pgr,
                      "LoopOrder": "KMN"})
         for nm in ("A", "B"):
-            assert lds_buffers(th, th.op(nm)) == 2, \
+            assert quantities.lds_buffers(th, th.op(nm)) == 2, \
                 f"PGR={pgr}: S_shared must be the NumLdsBlk=2 preset, not delta={pgr}"
 
 
@@ -525,13 +545,12 @@ def test_shared_depth_is_the_buffer_count_not_the_prefetch_depth():
 def test_per_operand_override_defaults_to_the_preset(key, base):
     """`-1` (the default) must reproduce the whole-kernel preset exactly, so adding these knobs
     changes nothing for a caller that does not set them."""
-    from tensilelite.LoopModel.traversal import lds_buffers
     p = {"MIWaveTile": [2, 2], "DepthU": 64, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1,
          "LoopOrder": "KMN"}
     ref = _theta(p)
     got = _theta(dict(p, **{key + "A": -1, key + "B": -1}))
-    assert [lds_buffers(got, got.op(n)) for n in "AB"] == \
-           [lds_buffers(ref, ref.op(n)) for n in "AB"]
+    assert [quantities.lds_buffers(got, got.op(n)) for n in "AB"] == \
+           [quantities.lds_buffers(ref, ref.op(n)) for n in "AB"]
     assert got.movement_offsets() == ref.movement_offsets()
 
 
@@ -547,22 +566,21 @@ def test_lds_buffers_above_the_allocation_is_rejected():
 def test_dtv_operand_has_no_shared_ring_depth():
     """A direct global-to-register trajectory has no shared depth."""
     from tensilelite.LoopModel.schedule import build_S
-    from tensilelite.LoopModel.traversal import lds_buffers
     th = _theta({"MIWaveTile": [2, 2], "DepthU": 64, "LoopOrder": "KMN", "DirectToVgprA": True})
     A = th.op("A")
     assert A.trajectory.shared is None
     with pytest.raises(RuntimeError, match="no shared placement"):
-        lds_buffers(th, A)
+        quantities.lds_buffers(th, A)
     depths, _minimum = build_S(th)
     assert depths.shared("A") is None
     assert depths.shared("B") == 2
 
 
 def test_chunk_reach_is_the_distance_over_the_span():
-    """`r = ceil((span - 1 + distance) / span)`, over the ONE distance the level defines.
+    """`X = floor((span - 1 + distance) / span)`, over the ONE distance the level defines.
 
-    `distance = internal_PLR * group_prefetch_unit`; capacity/staging cap the selected PLR rather
-    than silently saturating this physical conversion.
+    `distance = internal_PLR * group_prefetch_unit * carrier_walk_step`; capacity/staging cap the
+    selected PLR rather than silently saturating this physical conversion.
     """
     from tensilelite.LoopModel import schedule, traversal
     th = adapter.params_to_theta(dict(
@@ -572,12 +590,12 @@ def test_chunk_reach_is_the_distance_over_the_span():
     level = traversal.readahead_level(th)
     assert level[0] == "Ki", level         # KMN: the outermost non-region inner axis
     n_s = level[1]                              # the level's own extent, 2 here
-    assert traversal.chunks_crossed(th, A, 0) == 0, "no read-ahead -> no crossing"
+    assert quantities.chunks_crossed(th, A, 0) == 0, "no read-ahead -> no crossing"
     for dr in range(1, n_s + 1):
-        assert traversal.chunks_crossed(th, A, dr) == 1, f"dr={dr} must reach exactly one chunk"
-    assert traversal.prefetch_distance_for(th, A, n_s + 1) \
+        assert quantities.chunks_crossed(th, A, dr) == 1, f"dr={dr} must reach exactly one chunk"
+    assert quantities.prefetch_distance_for(th, A, n_s + 1) \
         == (n_s + 1) * traversal.group_prefetch_unit_tiles(th, A)
-    assert traversal.chunks_crossed(th, A, n_s + 1) == 2, \
+    assert quantities.chunks_crossed(th, A, n_s + 1) == 2, \
         "the raw physical distance crosses two chunks; Schedule caps it before emission"
 
 
@@ -1150,8 +1168,8 @@ def test_the_live_peak_is_measured_per_name_not_per_collapsed_ring(order, plr, e
     for name, (l_pf, l_war) in expect.items():
         op = th.op(name)
         g = op.fragment.groups()[0]
-        assert geometry.group_live_peak(th, op, g, post_war=False) == l_pf, (order, name)
-        assert geometry.group_live_peak(th, op, g) == l_war, (order, name)
+        assert quantities.group_live_peak(th, op, g, post_war=False) == l_pf, (order, name)
+        assert quantities.group_live_peak(th, op, g) == l_war, (order, name)
 
 
 def test_the_prefetch_lead_in_is_applied_in_the_names_own_sequence():
@@ -1162,8 +1180,8 @@ def test_the_prefetch_lead_in_is_applied_in_the_names_own_sequence():
     steps = geometry._inner_steps(th)
     op = th.op("A")
     g = op.fragment.groups()[0]
-    l_pf = geometry.group_live_peak(th, op, g, post_war=False)
-    l_war = geometry.group_live_peak(th, op, g)
+    l_pf = quantities.group_live_peak(th, op, g, post_war=False)
+    l_war = quantities.group_live_peak(th, op, g)
     assert (l_pf, l_war) == (2, 1), "prefetch lead-in lost: L_pf must be dr_g+1 above L_war"
 
 
@@ -1188,8 +1206,8 @@ def test_the_per_name_floor_is_never_above_the_collapsed_one():
         for name in ("A", "B"):
             op = th.op(name)
             for g in op.fragment.groups():
-                l_war = geometry.group_live_peak(th, op, g)
-                l_pf = geometry.group_live_peak(th, op, g, post_war=False)
+                l_war = quantities.group_live_peak(th, op, g)
+                l_pf = quantities.group_live_peak(th, op, g, post_war=False)
                 assert 1 <= l_war <= l_pf, (order, plr, mt, name, g, l_war, l_pf)
 
 
@@ -1208,8 +1226,8 @@ def test_whole_set_residency_grows_the_unit_not_the_width_floor(mi_k, kext):
     ) == kext
     steps = geometry._inner_steps(th)
     a, b = th.op("A"), th.op("B")
-    assert geometry.group_live_peak(th, a, a.fragment.groups()[0]) == 1
-    assert geometry.group_live_peak(th, b, b.fragment.groups()[0]) == 1
+    assert quantities.group_live_peak(th, a, a.fragment.groups()[0]) == 1
+    assert quantities.group_live_peak(th, b, b.fragment.groups()[0]) == 1
     assert geometry.group_unit_tiles(th, a, a.fragment.groups()[0]) == kext
     assert geometry.group_unit_tiles(th, b, b.fragment.groups()[0]) == 4 * kext
 
@@ -1219,8 +1237,8 @@ def test_mkn_whole_set_operand_uses_a_larger_unit_not_a_larger_floor():
     th = adapter.params_to_theta({"MIWaveTile": [4, 4], "PrefetchLocalRead": 0,
                                     "PrefetchGlobalRead": 2, "LoopOrder": "MKN"})
     steps = geometry._inner_steps(th)
-    la = geometry.group_live_peak(th, th.op("A"), th.op("A").fragment.groups()[0])
-    lb = geometry.group_live_peak(th, th.op("B"), th.op("B").fragment.groups()[0])
+    la = quantities.group_live_peak(th, th.op("A"), th.op("A").fragment.groups()[0])
+    lb = quantities.group_live_peak(th, th.op("B"), th.op("B").fragment.groups()[0])
     assert (la, lb) == (1, 1)
     assert geometry.group_unit_tiles(th, th.op("B"), th.op("B").fragment.groups()[0]) \
         > geometry.group_unit_tiles(th, th.op("A"), th.op("A").fragment.groups()[0])
@@ -1245,11 +1263,11 @@ def test_the_walk_satisfies_every_closed_fact_the_paper_commits_to():
         steps = geometry._inner_steps(th)
         for nm in ("A", "B"):
             op = th.op(nm)
-            dr = geometry.requested_read_ahead(th, op)
+            dr = quantities.requested_read_ahead(th, op)
             for g in op.fragment.groups():
-                l_pf = geometry.group_live_peak(th, op, g, post_war=False)
+                l_pf = quantities.group_live_peak(th, op, g, post_war=False)
                 checked += 1
-                prev = geometry.group_live_peak(
+                prev = quantities.group_live_peak(
                     th, op, g, post_war=False, off=max(0, dr - 1)
                 )
                 assert l_pf >= max(1, prev), ("read-ahead folds", order, plr, nm, l_pf, prev, dr)
@@ -2176,7 +2194,7 @@ def test_removed_first_attempt_values_are_not_public():
 
 def test_lowering_directly_converts_order_without_schedule_policy():
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-    from tensilelite.Lowering.gir.nodes import Move
+    from tensilelite.Lowering.gir.nodes import Move, RelativePhase
 
     program, _wave, load0, load1, reads = _g3_program()
     gir = lower_to_gir(program)
@@ -2206,7 +2224,7 @@ def test_lowering_directly_converts_order_without_schedule_policy():
 
 def test_stored_effect_change_removes_derived_edge_and_lowered_dependency():
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-    from tensilelite.Lowering.gir.nodes import Move
+    from tensilelite.Lowering.gir.nodes import Move, RelativePhase
 
     tile = loopir.Axis("tile", 2)
     a = loopir.Operand("A", (tile,))
@@ -2400,7 +2418,7 @@ def test_runtime_iter_is_projected_to_generation_phase_not_discarded():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.decoder import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-    from tensilelite.Lowering.gir.nodes import Move
+    from tensilelite.Lowering.gir.nodes import Move, RelativePhase
 
     params = {
         "MIWaveTile": [2, 2],
@@ -2421,7 +2439,11 @@ def test_runtime_iter_is_projected_to_generation_phase_not_discarded():
         and operation.dsts[0].tile.space == "shared"
     ]
     assert steady_copies
-    assert all(operation.dsts[0].gdelta == 1 for operation in steady_copies)
+    assert all(
+        isinstance(operation.dsts[0].phase, RelativePhase)
+        and operation.dsts[0].phase.delta == 1
+        for operation in steady_copies
+    )
     assert all(
         axis != "iter"
         for operation in steady_copies
@@ -2507,7 +2529,7 @@ def test_tdmsplit_tdmfuse_multiwave_program_lowers_to_valid_gir():
 
 def test_decoder_wires_odd_read_groups_into_tensorload_effects():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.decoder import ThetaEmitter
 
     params = {
         "MIWaveTile": [6, 2],
@@ -2523,13 +2545,13 @@ def test_decoder_wires_odd_read_groups_into_tensorload_effects():
         "VectorWidthA": 2,
         "VectorWidthB": 2,
     }
-    decoder = _Decoder(adapter.params_to_theta(params))
+    emitter = ThetaEmitter(adapter.params_to_theta(params))
     program = loopir.Program(
-        tuple(decoder.params),
-        tuple(decoder.axes),
-        tuple(decoder.operands.values()),
-        decoder._copy_nodes(),
-        decoder.agents,
+        tuple(emitter.params),
+        tuple(emitter.axes),
+        tuple(emitter.operands.values()),
+        emitter.emit_copy_nest(),
+        emitter.agents,
     )
     writes = tuple(
         effect
@@ -2560,7 +2582,7 @@ def test_decoder_wires_odd_read_groups_into_tensorload_effects():
 def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.decoder import ThetaEmitter, decode_theta
 
     params = {
         "MIWaveTile": [4, 4],
@@ -2575,13 +2597,13 @@ def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
         "VectorWidthA": 4,
         "VectorWidthB": 4,
     }
-    decoder = _Decoder(adapter.params_to_theta(params))
+    emitter = ThetaEmitter(adapter.params_to_theta(params))
     program = loopir.Program(
-        tuple(decoder.params),
-        tuple(decoder.axes),
-        tuple(decoder.operands.values()),
-        decoder._copy_nodes(),
-        decoder.agents,
+        tuple(emitter.params),
+        tuple(emitter.axes),
+        tuple(emitter.operands.values()),
+        emitter.emit_copy_nest(),
+        emitter.agents,
     )
     assert not validate_loopir(program)
     writes = tuple(
@@ -2596,7 +2618,7 @@ def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
         loopir.effect_points(effect, {program.params[0]: 1})
         for effect in writes
     )
-    finalized = _Decoder(adapter.params_to_theta(params)).build().program
+    finalized = decode_theta(adapter.params_to_theta(params)).program
     copies = {
         operation._identity
         for operation in loopir.operations(finalized)
@@ -2627,9 +2649,9 @@ def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
 )
 def test_vector_width_changes_the_explicit_tdmsplit_effect(width, expected):
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.decoder import ThetaEmitter
 
-    decoder = _Decoder(adapter.params_to_theta({
+    emitter = ThetaEmitter(adapter.params_to_theta({
         "MIWaveTile": [8, 2],
         "MatrixInstruction": [16, 16, 128, 1, 1, 8, 2, 2, 1],
         "DepthU": 128,
@@ -2643,11 +2665,11 @@ def test_vector_width_changes_the_explicit_tdmsplit_effect(width, expected):
         "VectorWidthB": 2,
     }))
     program = loopir.Program(
-        tuple(decoder.params),
-        tuple(decoder.axes),
-        tuple(decoder.operands.values()),
-        decoder._copy_nodes(),
-        decoder.agents,
+        tuple(emitter.params),
+        tuple(emitter.axes),
+        tuple(emitter.operands.values()),
+        emitter.emit_copy_nest(),
+        emitter.agents,
     )
     copies = tuple(
         operation for operation in loopir.operations(program)
@@ -2699,7 +2721,7 @@ def test_cached_loopir_text_keeps_target_prefetch_and_vgpr_header():
     assert "register_depths:" in text
     assert "vgpr read_mode" in text
     assert "derived_dependences:" in text
-    assert "\nprogram params(" in text
+    assert "\nprogram shape=" in text
 
 
 def test_two_chunk_global_prefetch_lowers_to_valid_gir():
@@ -2777,7 +2799,7 @@ def test_physical_register_ring_projection_is_materialized_in_loopir(
     }
     point = adapter.params_to_theta(params)
     depths, _minimum = build_S(point)
-    copies = traversal.ring_trip_copies(point, depths)
+    copies = quantities.ring_trip_copies(point, depths)
     assert copies == expected_copies
 
     decoded = decode_theta(point)
@@ -2995,7 +3017,7 @@ def test_fused_mixed_coverage_drain_order_lowers_to_valid_gir():
 
 def test_multi_axis_tensorload_regions_are_explicit_effect_partitions():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.decoder import ThetaEmitter
 
     params = {
         "MIWaveTile": [2, 2],
@@ -3009,14 +3031,14 @@ def test_multi_axis_tensorload_regions_are_explicit_effect_partitions():
         "TDMSplit": (2, 2, 2, 2),
         "TDMSplitWaveRegions": (1, 1),
     }
-    decoder = _Decoder(adapter.params_to_theta(params))
-    body = decoder._copy_nodes()
+    emitter = ThetaEmitter(adapter.params_to_theta(params))
+    body = emitter.emit_copy_nest()
     program = loopir.Program(
-        tuple(decoder.params),
-        tuple(decoder.axes),
-        tuple(decoder.operands.values()),
+        tuple(emitter.params),
+        tuple(emitter.axes),
+        tuple(emitter.operands.values()),
         body,
-        decoder.agents,
+        emitter.agents,
     )
     copies = tuple(
         operation for operation in loopir.operations(program)
@@ -3117,7 +3139,7 @@ def test_no_load_loop_is_an_explicit_program_transform():
     }
     point = adapter.params_to_theta(params)
     depths, _minimum = build_S(point)
-    copies = traversal.ring_trip_copies(point, depths)
+    copies = quantities.ring_trip_copies(point, depths)
     decoded = decode_theta(point)
     assert loopir.DRAIN not in {
         region.tag for region in loopir.regions(decoded.program)
@@ -3134,11 +3156,11 @@ _AB_FIRST = {"NumWaves": 4, "TDMInst": 3, "MIWaveTile": [2, 2],
 
 def _abFirstCopySteps(fuse, loopOrder):
     """The movement steps of the A/B unit as `[(region, members)]`."""
-    from tensilelite.LoopModel.decoder import _Decoder
+    from tensilelite.LoopModel.decoder import ThetaEmitter
     th = theta({**BF16_NT_KMN_PLR0, **_AB_FIRST, "TDMFuse": fuse, "LoopOrder": loopOrder})
     key, members, regions = th.movement_units()[0]
     return [(region, [m.name for m in moving])
-            for region, moving in _Decoder(th)._copy_steps(key, members, regions)]
+            for region, moving in ThetaEmitter(th).copy_steps(key, members, regions)]
 
 
 def test_ab_first_walk():
@@ -3172,6 +3194,155 @@ _KERNEL_WRITER_ASSEMBLY = Path(__file__).resolve().parents[2] / "KernelWriterAss
 
 _LOOPMODEL_REGISTERS = (Path(__file__).resolve().parents[2]
                         / "Components" / "LoopModel" / "Registers.py")
+
+
+_LOOPMODEL_QUANTITIES = (
+    Path(__file__).resolve().parents[2] / "LoopModel" / "quantities.py"
+)
+
+_LOOPMODEL_GEOMETRY = (
+    Path(__file__).resolve().parents[2] / "LoopModel" / "geometry.py"
+)
+
+
+def test_quantities_does_not_import_schedule_or_traversal():
+    tree = ast.parse(
+        _LOOPMODEL_QUANTITIES.read_text(encoding="utf-8"),
+        filename=str(_LOOPMODEL_QUANTITIES),
+    )
+    forbidden = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""] + [
+                alias.name for alias in node.names
+            ]
+        else:
+            continue
+        forbidden.extend(
+            name
+            for name in names
+            if name.split(".")[-1] in {"schedule", "traversal"}
+        )
+    assert forbidden == []
+
+
+def test_schedule_is_an_identity_facade_over_quantities():
+    from tensilelite.LoopModel import quantities, schedule
+
+    names = (
+        "BufferDepths",
+        "OperandPlan",
+        "PrefetchRefusal",
+        "Schedule",
+        "_read_placement",
+        "_readahead_shift",
+        "build_S",
+        "chunks_crossed",
+        "copy_first_operands",
+        "copy_must_be_first",
+        "derive_S",
+        "group_live_peak",
+        "group_reuse_floor",
+        "group_width",
+        "lds_buffers",
+        "loads_in_place",
+        "prefetch_distance_for",
+        "prefetch_refusal",
+        "prefetch_refusals",
+        "prefetch_steps_for",
+        "preloaded_tiles",
+        "quantity_table",
+        "register_reuse_verdict",
+        "reload_positions",
+        "requested_read_ahead",
+    )
+    assert all(
+        getattr(schedule, name) is getattr(quantities, name)
+        for name in names
+    )
+
+
+def test_quantity_table_does_not_call_legacy_schedule_helpers(monkeypatch):
+    from tensilelite.LoopModel import schedule
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("QuantityTable called a legacy schedule facade")
+
+    for name in (
+        "build_S",
+        "group_width",
+        "copy_must_be_first",
+        "loads_in_place",
+    ):
+        monkeypatch.setattr(schedule, name, forbidden)
+
+    point = theta(dict(BF16_NT_KMN))
+    operand = point.op("A")
+    values = quantities.QuantityTable(point).as_mapping(operand)
+    assert values["L_realized"]
+
+
+def test_schedule_facade_uses_injected_quantity_implementation(monkeypatch):
+    import importlib
+    from tensilelite.LoopModel import schedule
+
+    marker = object()
+    with monkeypatch.context() as patch:
+        patch.setattr(quantities, "build_S", lambda *_args, **_kwargs: marker)
+        patch.setattr(
+            quantities,
+            "group_width",
+            lambda *_args, **_kwargs: marker,
+        )
+        importlib.reload(schedule)
+        assert schedule.build_S(None) is marker
+        assert schedule.group_width(None, None, None) is marker
+
+    importlib.reload(schedule)
+
+
+def test_geometry_contains_no_quantity_or_timeline_policy():
+    tree = ast.parse(
+        _LOOPMODEL_GEOMETRY.read_text(encoding="utf-8"),
+        filename=str(_LOOPMODEL_GEOMETRY),
+    )
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+    moved = {
+        "chunks_crossed",
+        "concurrent_regions",
+        "derived_group_reuse_floor",
+        "group_live_peak",
+        "group_reuse_floor",
+        "group_ring_depth",
+        "lds_buffers",
+        "prefetch_capacity",
+        "prefetch_distance_for",
+        "register_reuse_verdict",
+        "reload_anchor",
+        "reload_positions",
+        "requested_read_ahead",
+        "resident_free_tiles",
+        "ring_positions",
+        "ring_trip_copies",
+        "ring_turns",
+    }
+    assert moved.isdisjoint(functions)
+    assert not any(
+        isinstance(node, (ast.Import, ast.ImportFrom))
+        and any(
+            alias.name.rsplit(".", 1)[-1] in {
+                "quantities", "schedule", "traversal",
+            }
+            for alias in node.names
+        )
+        for node in ast.walk(tree)
+    )
 
 
 def _function(path, name, namespace=None):
@@ -3636,9 +3807,9 @@ def test_calculated_f8_split_ring_matches_allocation():
     theta = adapter.params_to_theta(kernel)
     depths = BufferDepths(theta, include_shared=False)
 
-    assert kernel["VgprAllocA"] == geometry.group_ring_depth(
+    assert kernel["VgprAllocA"] == quantities.group_ring_depth(
         theta, theta.op("A"), "g0", depths) == 4
-    assert kernel["VgprAllocB"] == geometry.group_ring_depth(
+    assert kernel["VgprAllocB"] == quantities.group_ring_depth(
         theta, theta.op("B"), "g0", depths) == 3
 
 
@@ -3667,13 +3838,13 @@ def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     for name, (plr, period) in expected.items():
         operand = theta.op(name)
         group = operand.fragment.groups()[0]
-        width = geometry.group_ring_depth(theta, operand, group, depths)
+        width = quantities.group_ring_depth(theta, operand, group, depths)
         assert not hasattr(operand.fragment, "va_includes_regions")
         assert not hasattr(operand.fragment, "va_time_shares_regions")
-        assert geometry.requested_read_ahead(theta, operand, depths) == plr
+        assert quantities.requested_read_ahead(theta, operand, depths) == plr
         assert schedule.want(operand) == plr
         assert schedule.steps(operand, group, plr) == plr
-        assert geometry.ring_positions(theta, operand, group, width) == period
+        assert quantities.ring_positions(theta, operand, group, width) == period
 
     a_slot = geometry.ring_slot(theta, theta.op("A"), "g0", 3)
     assert a_slot.evaluate({"Mo": 1, "Ki": 0, "Mi": 0}) == 2
@@ -3767,3 +3938,216 @@ def test_wio1_clr1_va1_holds_its_complete_two_tile_prefetch_unit():
 
     assert kernel["VgprAllocA"] == 1
     adapter.params_to_theta(kernel)
+
+
+def test_loop_shape_registry_allows_a_more_specific_plugin():
+    from tensilelite.LoopModel.skeleton import LoopShape
+
+    class CustomShape(LoopShape):
+        @classmethod
+        def matches(cls, _context):
+            return True
+
+        def assemble(self, program, _skeleton):
+            return program
+
+    token = LoopShape.register(CustomShape, priority=10_000)
+    try:
+        selected = LoopShape.find(SimpleNamespace(
+            bundle=SimpleNamespace(shape_hint=""),
+        ))
+        assert isinstance(selected, CustomShape)
+    finally:
+        LoopShape.unregister(token)
+
+
+def test_standard_shape_builds_one_merged_pipeline_structure():
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    markers = tuple(loopir.regions(decoded.program))
+    assert sum(marker.tag is loopir.PROLOGUE for marker in markers) == 1
+    assert sum(marker.tag is loopir.STEADY for marker in markers) == 1
+    root = decoded.program.body
+    if len(root) == 1 and isinstance(root[0], loopir.Cond):
+        root = root[0].then_body
+        assert tuple(
+            node.tag for node in root if isinstance(node, loopir.Region)
+        ) == (loopir.PROLOGUE, loopir.STEADY, loopir.DRAIN)
+    prologue_end = next(
+        index for index, node in enumerate(root)
+        if isinstance(node, loopir.Region)
+        and node.tag is loopir.STEADY
+    )
+    prologue_start = next(
+        index for index, node in enumerate(root)
+        if isinstance(node, loopir.Region)
+        and node.tag is loopir.PROLOGUE
+    )
+    prologue = root[prologue_start + 1:prologue_end]
+    prologue_ops = tuple(loopir.operations(
+        loopir.Program(
+            decoded.program.params,
+            decoded.program.axes,
+            decoded.program.operands,
+            prologue,
+            decoded.program.agents,
+        )
+    ))
+    assert any(
+        isinstance(operation, loopir.Movement)
+        and operation.op is loopir.TENSOR_LOAD
+        for operation in prologue_ops
+    )
+    assert any(
+        isinstance(operation, loopir.Movement)
+        and operation.op is loopir.DS_LOAD
+        for operation in prologue_ops
+    )
+
+
+def test_standard_shape_does_not_call_the_legacy_pipeline_transform(monkeypatch):
+    from tensilelite.LoopModel.loopir import functional
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("StandardPipelineShape called legacy pipeline()")
+
+    monkeypatch.setattr(functional, "pipeline", forbidden)
+    decoded = decode_theta(theta(dict(BF16_NT_KMN)))
+    assert tuple(loopir.regions(decoded.program))
+
+
+@pytest.mark.parametrize(
+    "buffers,period,copies,stride",
+    ((2, 1, 2, 1), (3, 4, 3, 2), (4, 1, 4, 3)),
+)
+def test_copy_shape_residue_is_generic(buffers, period, copies, stride):
+    from math import gcd
+    from tensilelite.LoopModel.skeleton import residue_stride
+
+    assert buffers // gcd(buffers, period) == copies
+    assert residue_stride(buffers, period) == stride
+
+
+@pytest.mark.parametrize("copies", (2, 3, 4))
+def test_copy_steady_materializes_requested_copy_count(copies):
+    from tensilelite.LoopModel.skeleton import AssemblyContext
+
+    trips = loopir.Param("T")
+    iteration = loopir.Axis("iter", trips)
+    program = loopir.Program(
+        (trips,),
+        (iteration,),
+        (),
+        (
+            loopir.Region(loopir.STEADY),
+            loopir.Loop(iteration, 0, trips, ()),
+        ),
+    )
+    context = AssemblyContext(SimpleNamespace(read_operands=()))
+    copied = context.copy_steady(program, copies)
+    lets = tuple(
+        node for node in loopir.walk(copied)
+        if isinstance(node, loopir.Let)
+        and node.axis.name == "_steady_copy"
+    )
+    assert len(lets) == copies
+    assert {node.value.constant_value for node in lets} == set(range(copies))
+
+
+def test_five_copy_shape_does_not_invent_an_unlowerable_residue_switch():
+    point = theta({
+        "MatrixInstruction": [16, 16, 128, 1, 1, 4, 4, 2, 2],
+        "MIWaveTile": [4, 4],
+        "MIWaveTileA": 4,
+        "MIWaveTileB": 4,
+        "DepthU": 256,
+        "ElemBytes": 1,
+        "ProblemType": {"DataType": "F8", "MXBlockA": 32, "MXBlockB": 32},
+        "MXBlockA": 32,
+        "MXBlockB": 32,
+        "PrefetchGlobalRead": 2,
+        "PrefetchLocalRead": 1,
+        "PrefetchLocalReadA": 2,
+        "PrefetchLocalReadB": 1,
+        "NumWaves": 4,
+        "TDMInst": 3,
+        "TDMSplitA": 2,
+        "TDMSplitB": 2,
+        "TDMFuse": 4,
+        "VgprAllocA": 10,
+        "VgprAllocB": 10,
+        "WmmaInnerOrder": 6,
+        "WmmaOuterOrder": 3,
+        "WmmaFactorM": 4,
+        "WmmaFactorN": 2,
+        "WmmaFactorK": 2,
+        "NumLdsBlk": 2,
+    })
+    decoded = decode_theta(point)
+    copy_axis = next(
+        axis for axis in decoded.program.axes
+        if axis.name == "_steady_copy"
+    )
+    assert copy_axis.extent.constant_value == 5
+    assert not any(
+        isinstance(node, loopir.Switch)
+        for node in loopir.walk(decoded.program)
+    )
+    assert lower_to_gir(decoded.program, decoded.profile).blocks
+
+
+def test_nested_pap_shape_is_selected_and_builds_nested_regions():
+    from dataclasses import replace
+
+    from tensilelite.LoopModel.decoder import ThetaEmitter
+    from tensilelite.LoopModel.skeleton import LoopSkeleton
+
+    point = theta(dict(BF16_NT_KMN))
+    bundle = replace(
+        ThetaEmitter(point).emit(),
+        shape_hint="nested_pap",
+    )
+    decoded = LoopSkeleton(
+        point,
+        operation_bundle=bundle,
+    ).build()
+    nested = tuple(
+        node for node in loopir.walk(decoded.program)
+        if isinstance(node, loopir.Cond)
+        and {
+            candidate.tag
+            for candidate in node.then_body
+            if isinstance(candidate, loopir.Region)
+        } >= {loopir.PROLOGUE, loopir.STEADY, loopir.DRAIN}
+    )
+    assert nested
+
+
+def test_hand_authored_program_gets_profile_without_shape_decoder():
+    from tensilelite.LoopModel.decoder import (
+        decode_theta,
+        profile_for_program,
+    )
+
+    point = theta(dict(BF16_NT_KMN))
+    program = decode_theta(point).program
+    profile = profile_for_program(point, program)
+    profile.validate(program)
+    assert profile.theta is point
+
+
+def test_shape_policy_does_not_hide_legacy_decoder_helpers_in_new_modules():
+    from tensilelite.LoopModel import decoder, skeleton
+
+    source = "\n".join(
+        inspect.getsource(module)
+        for module in (decoder, skeleton)
+    )
+    assert "class _Decoder" not in source
+    for legacy in (
+        "def _apply_pipelines",
+        "def _fill_reads",
+        "def _rewrite_last_drain",
+        "def _unroll_half_plr_shape",
+        "def _schedule_refill_run",
+    ):
+        assert legacy not in source

@@ -5,6 +5,7 @@
 from typing import NamedTuple
 
 from ...LoopModel import traversal as _geometry
+from ...LoopModel.quantities import group_ring_depth
 
 from . import Order
 
@@ -325,7 +326,7 @@ def loopModelRegBuffers(writer, kernel):
   for op in theta.operands:
     if op.trajectory.fragment_fill is None:
       continue
-    w = max((_geometry.group_ring_depth(theta, op, group, S)
+    w = max((group_ring_depth(theta, op, group, S)
              for group in op.fragment.groups()), default=1)
     widths[op.name] = max(1, int(w))
   return widths

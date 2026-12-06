@@ -7,13 +7,24 @@ dataflow analysis over the GIR CFG.
 
 from __future__ import annotations
 
-from ..nodes import Move, Mark, CondGoto, Goto
+from ..nodes import (
+    AbsolutePhase,
+    BlockRoleKind,
+    CondGoto,
+    Goto,
+    Mark,
+    Move,
+    RelativePhase,
+    chunk_index,
+    is_prologue_role,
+)
 from ..nodes import (copy_unit, descriptor_unit, first_shared_ref, read_operand,
                      read_pointer_unit, Region,
                      PendingMark, BLOCK_ENTRY, BLOCK_EXIT, EARLIEST, MIDPOINT)
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors
+from ..edge_state import Advance, Assign
 
 
 # The pointer value the scaffold establishes before the kernel body runs: both the TDM descriptor
@@ -50,8 +61,9 @@ def _ring_for_unit(prog, hop, unit):
         for inst in blk.body:
             acc = _hop_access(prog, inst, hop)
             if acc is not None and acc[0] == unit:
-                g = getattr(acc[1], "gen", None)
-                if g is not None:
+                phase = acc[1].phase
+                if isinstance(phase, RelativePhase):
+                    g = phase.gen
                     first = max(1, g.ring) if first is None else first
                     byOperand.setdefault(
                         getattr(getattr(acc[1], "tile", None), "operand", None),
@@ -67,9 +79,8 @@ def _ring_for_unit(prog, hop, unit):
 def _requirements(prog, blk, hop, unit, ring):
     """Ordered [(inst, required_generation)] for `blk`, in the BLOCK'S OWN chunk frame.
 
- A Ref's `gdelta` is an offset from `blk.gen_rel`, so subtracting it yields the
- frame-free carry -- the number that is comparable with any other block's once the edge's chunk
- delta is applied. An absolute (peel) Ref names its generation outright."""
+ A RelativePhase delta is normalized by the block's structural role basis.
+ An absolute peel Ref names its generation outright."""
     out = []
     for inst in blk.body:
         # A `buffer_pin` is a requirement with no access behind it: a conditionally-executed
@@ -82,10 +93,10 @@ def _requirements(prog, blk, hop, unit, ring):
         if acc is None or acc[0] != unit:
             continue
         ref = acc[1]
-        if getattr(ref, "gen", None) is not None:
-            req = (ref.gdelta - (blk.gen_rel or 0)) % ring
-        elif getattr(ref, "abs_gen", None) is not None:
-            req = ref.abs_gen % ring
+        if isinstance(ref.phase, RelativePhase):
+            req = ref.phase.delta % ring
+        elif isinstance(ref.phase, AbsolutePhase):
+            req = ref.phase.value % ring
         else:
             continue                     # a ring-less access carries no pointer requirement
         out.append((inst, req))
@@ -110,7 +121,7 @@ def _unemitted_edges(prog, headers=None):
  enters a loop header" and dropped the other side. Two things were wrong with that.
  
     """
-    return {(lab, s) for lab, blk in prog.blocks.items() for s in (blk.succs or ())
+    return {(lab, s) for lab, targets in successors(prog).items() for s in targets
             if s in prog.blocks and prog.blocks[s].model_only}
 
 
@@ -137,14 +148,32 @@ def _topo_order_swap(prog, fwd_succs, fwd_preds):
     return order
 
 
-def _edge_delta(prog, src, dst, back_pairs):
-    """Chunks the summation timeline advances crossing `src`->`dst`."""
-    dst_base = prog.blocks[dst].path_chunk_base.get(src, prog.blocks[dst].chunk_base)
-    d = dst_base - prog.blocks[src].chunk_base
-    if (src, dst) in back_pairs:
-        adv = max((xf.adv for xf in prog.blocks[src].xfers), default=1)
-        d += adv
-    return d
+def _edge_delta(prog, src, dst, back_pairs, unit):
+    """Pointer-generation delta from roles, with latch advance from EdgeAttr."""
+    if (
+        is_prologue_role(prog.blocks[src].block_role.kind)
+        and prog.blocks[dst].block_role.kind is BlockRoleKind.DRAIN
+    ):
+        return 0
+    delta = (
+        chunk_index(prog, prog.blocks[dst])
+        - chunk_index(prog, prog.blocks[src])
+    )
+    if (src, dst) not in back_pairs:
+        return delta
+    attrs = prog.edge_attrs.get((src, dst))
+    members = set(unit) if isinstance(unit, tuple) else {unit}
+    advance = max(
+        (
+            transfer.delta
+            for (operand, _region), gen in prog.gens.items()
+            if operand in members
+            for transfer in (attrs.get(gen),)
+            if isinstance(transfer, Advance)
+        ),
+        default=1,
+    )
+    return delta + int(advance)
 
 
 class SwapRegions(Analysis):
@@ -206,7 +235,8 @@ class SwapRegions(Analysis):
                 raise RuntimeError(
                     f"SwapRegions: block {blk!r} is a JOIN whose predecessors leave the {hop} "
                     f"pointer for {unit!r} at different generations, so no single placement in "
-                    f"{blk!r} is correct for both paths -- the critical edge must be split. "
+                    f"{blk!r} is correct for both paths ({have!r} vs {want!r}) -- "
+                    f"the critical edge must be split. "
                     f"Reported, not resolved by preferring a predecessor.")
             raise RuntimeError(
                 f"SwapRegions: the {hop} pointer for {unit!r} must change from {have!r} to "
@@ -216,7 +246,8 @@ class SwapRegions(Analysis):
                 f"Reported, not resolved by preferring a side.")
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs,
-                                      lambda a, b: _edge_delta(prog, a, b, back_pairs),
+                                      lambda a, b: _edge_delta(
+                                          prog, a, b, back_pairs, unit),
                                       prog.entry, ENTRY_GENERATION, modulus=ring)
         # The Mark names the pointer the way its hop names pointers: a read swap belongs to an
         # operand (`operand`), a copy swap to the Phi movement (`unit`, a member tuple).  Carrying

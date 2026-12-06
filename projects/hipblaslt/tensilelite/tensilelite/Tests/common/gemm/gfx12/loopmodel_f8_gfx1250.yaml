@@ -11,6 +11,7 @@ GlobalParameters:
   Architecture: gfx1250
   KeepBuildTmp: True
   OutputLoopIR: True
+  LoopModelIRVerify: True
   PrintLevel: 2
   DataInitTypeA: 3
   DataInitTypeB: 3

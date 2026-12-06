@@ -6,7 +6,7 @@ from contextlib import contextmanager
 
 from ...Component import Component
 from ...LoopModel.adapter import kernel_to_params, params_to_theta
-from ...LoopModel.schedule import build_S
+from ...LoopModel.quantities import build_S
 
 
 def loopModelSolutionName(writer) -> str:

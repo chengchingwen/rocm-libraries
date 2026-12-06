@@ -6,9 +6,19 @@ verify_gir -- the GIR well-formedness verifier.
 
 from __future__ import annotations
 
-from .nodes import Move, Mma, Mark, MARK_KINDS, terminator_targets
+from .nodes import (
+    MARK_KINDS,
+    BlockRoleKind,
+    Mark,
+    Mma,
+    Move,
+    RelativePhase,
+    terminator_targets,
+)
 from .analysis import AnalysisManager
+from .analyses.cfg import predecessors
 from .analyses import BackEdges
+from .edge_state import Advance, Assign, Identity
 from .analyses.loop_shape import LoopShape, reduction_coverage_violations
 from .analyses.frame_hazards import FrameHazards, _disjoint_storage
 from .analyses.reg_band import RegBandAnalysis
@@ -55,8 +65,9 @@ def _refs_of(inst):
 
 
 def _check_gen_ssa(prog):
-    # Collect Gen defs (phis + xfers) and Gen uses (Refs).
-    defs = set()
+    # Program owns Gen definitions; block phis state explicit joins.
+    defs = {gen.id for gen in prog.gens.values()}
+    preds = predecessors(prog)
     for blk in prog.blocks.values():
         seen = set()
         for phi in blk.phis:
@@ -65,15 +76,17 @@ def _check_gen_ssa(prog):
                     f"G-GEN-SSA: block {blk.label!r} has several phis for Gen id={phi.gen.id}")
             seen.add(phi.gen.id)
             defs.add(phi.gen.id)
-            if phi.incomings and {pred for pred, _value in phi.incomings} != set(blk.preds):
+            if phi.incomings and {
+                pred for pred, _value in phi.incomings
+            } != set(preds.get(blk.label, ())):
                 raise RuntimeError(
                     f"G-GEN-SSA: phi for Gen id={phi.gen.id} in {blk.label!r} does not name "
                     "every predecessor")
     uses = set()
     for blk, inst in _all_insts(prog):
         for ref in _refs_of(inst):
-            if getattr(ref, "gen", None) is not None:
-                uses.add(ref.gen.id)
+            if isinstance(ref.phase, RelativePhase):
+                uses.add(ref.phase.gen.id)
     # every Gen with a def must have a use (strict; a dropped consumer is the bug)
     for gid in defs:
         if gid not in uses:
@@ -108,46 +121,41 @@ def _check_semantic(prog):
                 raise RuntimeError(f"G-SEMANTIC: node in {blk.label} carries physical attr '{a}'")
 
 
-def _check_phase_counts(phases):
-    """At most one prologue and one tail block."""
-    n_pro = sum(1 for p in phases if p == "prologue")
+def _check_phase_counts(prog):
+    """At most one structural prologue."""
+    n_pro = sum(
+        block.block_role.kind is BlockRoleKind.PROLOGUE
+        for block in prog.blocks.values()
+    )
     if n_pro > 1:
         raise RuntimeError(f"G-CFG: {n_pro} prologue blocks (expected <=1)")
-    n_tail = sum(1 for p in phases if p == "tail")
-    if n_tail > 1:
-        raise RuntimeError(f"G-CFG: {n_tail} tail blocks (expected <=1)")
     # exactly M drain blocks, M taken FROM THE LOWERING (`meta['M']`, the peel depth theta derives),
     # never approximated as PGR-1.  This half of G-CFG was documented but unchecked; a lowering
 
 
-def _check_drain_count(phases, steps):
+def _check_drain_count(prog, steps):
     """The drain has exactly one block per chunk the lowering says ramps out."""
     if steps is not None:
-        n_drain = sum(1 for p in phases if isinstance(p, str) and p.startswith("drain"))
-        if n_drain != steps:
+        n_drain = sum(
+            block.block_role.kind is BlockRoleKind.DRAIN
+            for block in prog.blocks.values()
+        )
+        if n_drain not in (0, steps):
             raise RuntimeError(
                 f"G-CFG: {n_drain} drain blocks but the lowering records {steps} drain step(s) "
                 f"-- the drain must be exactly that many straight-line steps ")
 
 
-def _check_short_arm_count(prog, phases, M):
+def _check_short_arm_count(prog, M):
     """The `T < M` arm has one block per peeled chunk, or none once it is folded."""
-    sl = prog.meta.get("short_loop")
-    n_short = sum(1 for p in phases if isinstance(p, str) and p.startswith("short"))
-    if sl is not None and M is not None:
-        if sl.get("steps") != M:
-            raise RuntimeError(
-                f"G-CFG: short_loop records {sl.get('steps')} steps but the peel depth M is {M} -- "
-                f"the T<M path has exactly one step per peeled chunk")
-        want = 0 if sl.get("verdict") == "folded" else M
-        if n_short != want:
-            raise RuntimeError(
-                f"G-CFG: {n_short} short blocks but verdict {sl.get('verdict')!r} requires "
-                f"{want} -- a folded arm keeps none, an unfolded one keeps all M")
-    elif n_short:
+    n_short = sum(
+        block.block_role.kind is BlockRoleKind.SHORT
+        for block in prog.blocks.values()
+    )
+    if n_short not in (0, M):
         raise RuntimeError(
-            f"G-CFG: {n_short} short blocks but no short_loop record -- the arm's verdict must be "
-            f"carried, not inferred from the block names")
+            f"G-CFG: {n_short} short blocks but peel depth is {M}; "
+            "an unfolded arm has one block per peel and a folded arm has none")
     # steady loops = blocks with a self/dominating back-edge.
     #
 
@@ -155,8 +163,7 @@ def _check_short_arm_count(prog, phases, M):
 def _check_loop_headers(prog, am, expect_steady_loops):
     """Exactly one steady loop header, unless the caller expects more."""
     be = am.get(BackEdges(), prog)
-    tail_labels = {lab for lab, blk in prog.blocks.items() if blk.phase == "tail"}
-    loop_headers = {e.header for e in be} - tail_labels
+    loop_headers = {e.header for e in be}
     if expect_steady_loops == "one" and len(loop_headers) > 1:
         raise RuntimeError(
             f"G-CFG: {len(loop_headers)} summation-loop headers in single-tile scope (expected "
@@ -165,11 +172,17 @@ def _check_loop_headers(prog, am, expect_steady_loops):
 
 
 def _check_cfg(prog, am, expect_steady_loops="one"):
-    phases = [blk.phase for blk in prog.blocks.values()]
-    M = prog.meta.get("peel_depth")
-    _check_phase_counts(phases)
-    _check_drain_count(phases, prog.meta.get("drain_steps", M))
-    _check_short_arm_count(prog, phases, M)
+    M = max(
+        (
+            int(block.block_role.count)
+            for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.PROLOGUE
+        ),
+        default=0,
+    )
+    _check_phase_counts(prog)
+    _check_drain_count(prog, M)
+    _check_short_arm_count(prog, M)
     _check_loop_headers(prog, am, expect_steady_loops)
 
 
@@ -209,21 +222,12 @@ def _check_tokens(prog, am):
 
 
 def _check_emit(prog):
-    counted = 0
-    for rec in (prog.meta.get("short_loop") or {}).get("model_only", {}),:
-        counted += rec.get("marks_dropped", 0) if rec else 0
     actual = sum(1 for blk in prog.blocks.values() if blk.model_only
                  for n in blk.body if isinstance(n, Mark) and n.kind != "phase_boundary")
-    declared_blocks = {b.label for b in prog.blocks.values() if b.model_only}
-    if declared_blocks and not (prog.meta.get("short_loop") or {}).get("model_only"):
+    if actual:
         raise RuntimeError(
-            f"G-EMIT: blocks {sorted(declared_blocks)} are model_only but nothing records WHY or "
-            f"how much was discarded with them -- an unemitted block must be a stated decision")
-    if actual != counted:
-        raise RuntimeError(
-            f"G-EMIT: {actual} state-changing Mark(s) sit in model-only blocks but {counted} were "
-            f"recorded -- a pass added to a block nothing emits without declaring the loss.  Either "
-            f"place them where they are emitted, or update the record so the drop stays visible")
+            f"G-EMIT: {actual} state-changing Mark(s) sit in model-only "
+            "blocks and would be dropped")
 
 
 def _check_trip(prog, am):
@@ -233,6 +237,36 @@ def _check_trip(prog, am):
 
 
 def _check_term(prog):
+    actual_edges = {
+        (label, target)
+        for label, block in prog.blocks.items()
+        for target in terminator_targets(block.term)
+    }
+    if set(prog.edge_semantics) != actual_edges:
+        raise RuntimeError(
+            "G-TERM: EdgeSemantics keys disagree with CFG: "
+            f"missing={sorted(actual_edges - set(prog.edge_semantics))}, "
+            f"stale={sorted(set(prog.edge_semantics) - actual_edges)}"
+        )
+    if set(prog.edge_attrs) != actual_edges:
+        raise RuntimeError(
+            "G-TERM: EdgeAttr keys disagree with CFG: "
+            f"missing={sorted(actual_edges - set(prog.edge_attrs))}, "
+            f"stale={sorted(set(prog.edge_attrs) - actual_edges)}"
+        )
+    expected_gens = set(prog.gens.values())
+    for edge, attrs in prog.edge_attrs.items():
+        if set(attrs.transfers) != expected_gens:
+            raise RuntimeError(
+                f"G-TERM: {edge} does not state every Gen transfer"
+            )
+        if not all(
+            isinstance(transfer, (Assign, Advance, Identity))
+            for transfer in attrs.transfers.values()
+        ):
+            raise RuntimeError(
+                f"G-TERM: {edge} has an unknown transfer"
+            )
     for lab, blk in prog.blocks.items():
         if blk.term is None:
             raise RuntimeError(f"G-TERM: block {lab} has no terminator")
@@ -240,32 +274,6 @@ def _check_term(prog):
         for t in targets:
             if t not in prog.blocks and t != "end":
                 raise RuntimeError(f"G-TERM: block {lab} targets missing block '{t}'")
-        unknown_xfers = set((blk.edge_xfers or {})) - targets
-        if unknown_xfers:
-            raise RuntimeError(
-                f"G-TERM: block {lab} has edge transfers for non-successors "
-                f"{sorted(unknown_xfers)}")
-    # declared succs must equal the terminator's raw targets ("end" sink included)
-    for lab, blk in prog.blocks.items():
-        if blk.succs:
-            declared = set(blk.succs)
-            actual = set(terminator_targets(blk.term))
-            if declared != actual:
-                raise RuntimeError(
-                    f"G-TERM: block {lab} succs {sorted(declared)} disagree with terminator "
-                    f"{sorted(actual)}")
-    # declared preds must equal the CFG preds among REAL blocks (the "end" sink has no block)
-    computed_preds = {lab: set() for lab in prog.blocks}
-    for lab, blk in prog.blocks.items():
-        for t in terminator_targets(blk.term):
-            if t in prog.blocks:
-                computed_preds[t].add(lab)
-    for lab, blk in prog.blocks.items():
-        declared = set(blk.preds)
-        if declared and declared != computed_preds[lab]:
-            raise RuntimeError(
-                f"G-TERM: block {lab} preds {sorted(declared)} disagree with CFG "
-                f"{sorted(computed_preds[lab])}")
 
 
 def _check_operands(prog):

@@ -1,6 +1,9 @@
 # LoopIR API: second design
 
-Status: implemented.
+Status: LoopIR and the authority transfer are implemented. Quantity policy,
+shape construction, structural lowering, canonical GIR edge state, frame
+contracts, and L3 planning each have one owning layer. Production parity is a
+separate build-only gate, not a second source of IR authority.
 
 This design keeps the useful part of the first attempt: a small mutable
 schedule tree and immutable logical expressions, tiles, effects, and
@@ -163,15 +166,74 @@ return the same `Program`; semantic operation values remain immutable and
 preserve hidden logical identity where one operation gains multiple structural
 occurrences.
 
-Theta decoding selects concrete bodies, loops, and operation occurrences, then
-uses these primitives. Region choice, “last drain Let”, guard policy, ordering
-keys, and HalfPLR recognition remain decoder policy rather than public LoopIR
-APIs. Lowering does not reinterpret them or make additional scheduling
-decisions.
+Theta emission selects concrete operations and a phase-free nest. Registered
+`LoopShape` plugins own Region choice, drain/SHORT construction, steady-copy
+closure, residue switches, and refill ordering. These remain producer policy
+rather than public LoopIR node kinds; lowering does not reinterpret them or
+make additional scheduling decisions.
+
+## Named quantities (geometry / QuantityTable)
+
+Schedule scalars live behind a unit-named API; **current code is authority**, not
+prose formulas that may have gone stale:
+
+| Module | Role |
+| --- | --- |
+| `LoopModel/geometry.py` | Pure structural coverage, strides, presence, carrier merge, and ring-address expressions |
+| `LoopModel/quantities.py` | Authority for L/D/X/C/VA/S/P/N_copy, refusal and register-timeline policy, `Schedule`, depth derivation, and `QuantityTable` |
+| `LoopModel/traversal.py` | Compatibility re-export of the structural `geometry` API |
+| `LoopModel/schedule.py` | Identity compatibility façade over `quantities` |
+
+`Schedule.want()` is the selected operand-level lead before depth realization.
+`Schedule.steps(operand, group, want)` is the capped per-group realized lead;
+`OperandLead` and `GroupLead` expose both values without conflating them.
+
+Closed forms such as `X = floor((Span - 1 + D) / Span)` and
+`D = L · U · W` must match the helpers. Prefer fixing a docstring over changing
+numeric behavior unless there is a proven defect.
+
+## Layer stack (experimental suite)
+
+```text
+θ / params  →  LoopSkeleton + LoopShape  →  LoopIR Program
+            →  CfgPattern (Linear / Pipeline / Nested)  →  GIR
+            →  EdgeSemantics → EdgeAttr → frame contract / Emit
+```
+
+| Module | Role |
+| --- | --- |
+| `LoopModel/decoder.py` | `ThetaEmitter`, operation bundle, target profile factory |
+| `LoopModel/skeleton.py` | `LoopSkeleton`, shape-owned `RefillOrder`, and ordered `StandardPipelineShape` / `CopyLoopShape` / `NestedPapShape` plugins that directly own prologue/steady/drain/SHORT and copy-residue construction |
+| `Lowering/cfg_patterns.py` | Pattern dispatch for `lower_to_gir` |
+| `Lowering/gir/edge_state.py` | `EdgeSemantics` / `EdgeAttr` / `rederive_edge_state` |
+| `Lowering/gir/nodes.py` | Canonical `Program`, `BlockRole`, terminators, phis, and `RelativePhase` / `AbsolutePhase` references |
+
+Hand-authored LoopIR (or a hijacked decoded Program) must lower and emit without
+decoder-named special cases in contract/scaffold. Scaffold CFG edits call
+`rederive_edge_state` rather than inventing a parallel `path_*` patch language.
 
 Target projection facts are finalized against that exact Program. A later rewrite that changes a
 read tile while preserving its operation identity must re-finalize the decoded schedule; lowering
 rejects a stale profile rather than consulting Theta again.
+
+### Suite injection contract
+
+The production producer remains `decode_theta(theta)`. Experimental cases may
+instead:
+
+1. build a `ThetaOperationBundle` with `ThetaEmitter`, optionally select an
+   explicit shape hint, and pass it to `LoopSkeleton`;
+2. hand-author or rewrite a LoopIR `Program`, then call
+   `profile_for_program(theta, program)` for physical rings/placements; or
+3. hand-author a well-formed GIR `Program`.
+
+`Components.LoopModel.Program.finalizeLoopModelProgram` accepts either
+LoopIR+profile or GIR and runs the production structural scaffold and
+verification. `exerciseLoopModelProgram` continues through frame-contract
+construction and the L3 emit plan, which is the suite entry for a layer
+substitution case; its result exposes `program`, `contract`, and `emit_plan`.
+Internal emitters, bundles, shapes, and edge classes live in their owning
+modules rather than being re-exported from package roots.
 
 ## Logical read retiming
 
@@ -290,7 +352,8 @@ The lowerer may inspect only:
 - target projection methods supplied by `ThetaTargetProfile`.
 
 It must not import Theta traversal or scheduling policy. Runtime `iter` expressions are preserved
-and projected into GIR `abs_gen`/`gdelta`; they are never discarded.
+and projected into GIR `RelativePhase` / `AbsolutePhase` references; they are
+never discarded.
 
 Physical register-ring phase can require several existing GIR steady blocks. The frontend derives
 the closure period from target projection facts and materializes `_steady_copy` Lets in Program
@@ -303,6 +366,7 @@ before lowering; lowering reads that explicit structure and receives no loop-cop
 3. No address quantity enters `Program`, `Tile`, `Effect`, or `Dependence`.
 4. Every scheduling choice is visible as ordinary LoopIR structure or tile expressions before
    lowering.
-5. Lowering the new Program through the unchanged GIR pipeline is equivalent to the legacy
-   Theta/LoopIR path.
-6. Comment-free assembly is byte-identical after normalizing only nondeterministic label suffixes.
+5. Hand-authored and decoded Programs use the same lowering, scaffold, contract,
+   and Emit pipeline.
+6. Accepted-solution manifests and ELF `.text` are byte-identical to the pinned
+   executable baseline for each gate input and SIA.

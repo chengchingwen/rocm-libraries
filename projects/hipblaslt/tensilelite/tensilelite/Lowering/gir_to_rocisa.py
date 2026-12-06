@@ -13,11 +13,10 @@ from .gir.analyses.reg_band import RegBandAnalysis
 from .gir.coverage import plan_coverage
 from .gir.emit_plan import plan_program
 from .gir.frame_contract import build_contract
-from .gir.nodes import FILL_OPS, Move
+from .gir.nodes import BlockRoleKind, FILL_OPS, Move, frame_contract_basis
 from .gir.render import inst_line
 from .gir_tag import gir_tag
 from .leaves import LeafEmitters
-from .loopir_to_gir import steady_chain
 from ..Components.TDMFuse import tdmFusedGroups, tdmSetOwner
 from ..Common.MxScaleLayout import mxIssueTpList
 from rocisa.instruction import GirActionKind, SSchedulingFence
@@ -61,11 +60,23 @@ class GirToRocisa:
         self.tPA, self.tPB = tPA, tPB
         # Leaf emitters provide the layer-2-to-3 realization. The register ring
         # width is a GIR fact passed as a field.
-        self._M = int(prog.meta.get("peel_depth", 0))
+        prologue = next(
+            (
+                block for block in prog.blocks.values()
+                if block.block_role.kind is BlockRoleKind.PROLOGUE
+            ),
+            None,
+        )
+        self._M = (
+            0 if prologue is None else int(prologue.block_role.count)
+        )
         import os as _os, sys as _sys
         if _os.environ.get("ST_DUMP_PEEL"):
-            print("[peel] M=%d PGR=%s PLR=%s" % (self._M, kernel.get("PrefetchGlobalRead"),
-                  kernel.get("PrefetchLocalRead")), file=_sys.stderr)
+            print(
+                "[peel] M=%d PLR=%s"
+                % (self._M, kernel.get("PrefetchLocalRead")),
+                file=_sys.stderr,
+            )
         self._memberRegions = dict(prog.meta.get("unit_member_regions", {}) or {})
         self._regLayout = dict(prog.meta.get("register_layout", {}) or {})
         self._coveredReads = frozenset((prog.meta.get("read_coverage", {}) or {}).keys())
@@ -111,6 +122,8 @@ class GirToRocisa:
         tpByOperand = tpByOperand or self._tp
         w = self._leaf                      # reg_depth already set at construction (a GIR fact)
         out = Module("GIR %s body" % phase)
+        self._relativeBasis = frame_contract_basis(
+            prog, prog.blocks[phase])
 
         acts = list(self._plans[phase])
         if kinds is not None:
@@ -127,7 +140,10 @@ class GirToRocisa:
                 "instruction would write a register whose act lives elsewhere." % (phase, _v))
 
         # The scaffold's loop body carries two masks GIR does not model; this block IS that body.
-        in_loop = phase in steady_chain(prog)
+        in_loop = (
+            prog.blocks[phase].block_role.kind
+            is BlockRoleKind.STEADY_COPY
+        )
         self._maskedCopy = self._maskedInc = not in_loop
         # One advance of the shared LDS write increment per BLOCK, claimed by the first swap.
         self._advancedWriteInc = False
@@ -144,7 +160,11 @@ class GirToRocisa:
 
         for _i, act in enumerate(acts):
             # Every tag this act produces quotes the line `render_gir` prints for the node.
-            self._actLine = inst_line(act.source) if getattr(act, "source", None) else act.kind
+            self._actLine = (
+                inst_line(act.source, self._relativeBasis)
+                if getattr(act, "source", None)
+                else act.kind
+            )
             self._emit_loop_masks(out, act.kind)
             before = len(out.flatitems())
             kind, at = act.kind, act.at
@@ -337,7 +357,11 @@ class GirToRocisa:
         """Stamp an act with the GIR dump line of the node that produced it."""
         node = getattr(act, "source", None)
         out.addComment0(gir_tag("%s %s" % (
-            phase, inst_line(node) if node is not None else act.kind)))
+            phase,
+            inst_line(node, self._relativeBasis)
+            if node is not None
+            else act.kind,
+        )))
 
     def _fused_tp(self, unit, tpByOperand, what):
         """`(tP_even, tP_odd)` for a fused movement, after checking the scaffold can realize it.
