@@ -8507,7 +8507,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # the constant lead above; an override of PrefetchLeadWmmas alone also sets it to 0.
       stinky_module_options["PrefetchLeadCycles"] = \
         self.gl2PrefetchLeadCycles(kernel, tensorParametersA, tensorParametersB) \
-        if kernel["HalfPLR"] and kernel["PrefetchGL2"] else 0
+        if kernel["_HalfPLR"] and kernel["PrefetchGL2"] else 0
       if self.states.localReadSideOrder[0] == "B":
         stinky_module_options["DsReadOrder"] = 0  # Preserve selected B-then-A emission.
       # Tuning overrides from GlobalParameters, then the kernel's own, win over the values above.

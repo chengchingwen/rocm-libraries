@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from tensilelite.Lowering.gir import check_plan
-from tensilelite.Tests.unit.test_loopmodel import BF16_NT_KMN, build_gir, theta
+from test_loopmodel import BF16_NT_KMN, build_gir, theta
 
 
 _GFX12 = (

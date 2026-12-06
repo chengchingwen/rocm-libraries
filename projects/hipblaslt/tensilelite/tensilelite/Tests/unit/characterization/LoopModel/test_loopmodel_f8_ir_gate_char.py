@@ -14,7 +14,7 @@ from tensilelite.LoopModel import QuantityTable, adapter, build_S
 from tensilelite.LoopModel.decoder import decode_theta
 from tensilelite.Lowering.gir import check_plan
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-from tensilelite.Tests.unit.test_loopmodel import theta as _theta
+from test_loopmodel import theta as _theta
 
 
 #: Representative f8 TN fork from loopmodel_f8_gfx1250.yaml (first problem block).

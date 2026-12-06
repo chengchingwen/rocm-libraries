@@ -11,7 +11,7 @@ from tensilelite.LoopModel import build_S
 from tensilelite.LoopModel import quantities as Q
 from tensilelite.LoopModel import geometry as T
 from tensilelite.LoopModel.quantities import QuantityTable, group_register_buffers
-from tensilelite.Tests.unit.test_loopmodel import (
+from test_loopmodel import (
     _theta as _make_theta,
     calculate_registers,
 )
