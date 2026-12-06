@@ -4,26 +4,31 @@
 
 from __future__ import annotations
 
-from . import traversal as geometry
-from .schedule import Schedule, build_S, prefetch_refusals
-from .traversal import (
+from . import geometry
+from .quantities import (
+    QuantityTable,
+    lds_buffers,
+    prefetch_capacity,
+    prefetch_refusals,
+    resident_free_tiles,
+)
+from .geometry import (
     _region_count,
     frag_regs,
     free_tiles,
-    lds_buffers,
     operand_buffer_regs,
     presence,
     readahead_level,
     reload_modes,
     reloads_whole_set,
-    resident_free_tiles,
     summation_names,
     summation_tiles,
     varying_axes,
 )
 
 
-def _geometry_unit_table(lines, theta, depths):
+def _geometry_unit_table(lines, theta, quantities):
+    depths = quantities.depths
     lines.append(
         "  operand units: op  P(original/region/group)  "
         "U(rotation/group)  PLR(request/cap/realized)"
@@ -31,6 +36,11 @@ def _geometry_unit_table(lines, theta, depths):
     for operand in theta.operands:
         if operand.is_output or not operand.movements:
             continue
+        lead = quantities.lead(operand)
+        realized = min(
+            (group.realized for group in lead.groups.values()),
+            default=0,
+        )
         lines.append(
             "    %-6s %d/%d/%d                    %d/%d              %d/%d/%d"
             % (
@@ -40,15 +50,22 @@ def _geometry_unit_table(lines, theta, depths):
                 geometry.group_prefetch_unit_tiles(theta, operand),
                 geometry.rotation_unit_tiles(theta, operand),
                 geometry.group_rotation_unit_tiles(theta, operand),
-                geometry.requested_read_ahead(theta, operand),
-                geometry.prefetch_capacity(theta, operand, depths),
-                geometry.requested_read_ahead(theta, operand, depths),
+                lead.selected,
+                prefetch_capacity(theta, operand, depths),
+                realized,
             )
         )
 
 
-def _geometry_operand_table(lines, depths, requested_steps, theta, allocated=None):
-    plans = Schedule(theta, depths)
+def _geometry_operand_table(
+    lines,
+    quantities,
+    requested_steps,
+    theta,
+    allocated=None,
+):
+    depths = quantities.depths
+    plans = quantities.schedule
     lines.append(
         "  operand role   axes               free ktiles fragregs tileB reads "
         "shared_depth register_depths vgpr read_mode"
@@ -178,7 +195,8 @@ def render_geometry(theta, valu=None) -> str:
     the `vgpr` column falls back to theta's own footprint, which is what a
     standalone theta has and not what a kernel allocates.
     """
-    depths, _minimum = build_S(theta)
+    quantities = QuantityTable(theta)
+    depths = quantities.depths
     shape = geometry.mma_shape(theta)
 
     def level(axis):
@@ -214,14 +232,20 @@ def render_geometry(theta, valu=None) -> str:
                 for (operand, operation, axis), depth in rows
             )
         )
-    requested = Schedule(theta, depths).read_ahead_steps
+    requested = quantities.schedule.read_ahead_steps
     lines.append(
         f"  mma_grid={shape.m_tiles}x{shape.n_tiles}x{shape.k_tiles} "
         f"count={shape.count}"
     )
-    _geometry_unit_table(lines, theta, depths)
+    _geometry_unit_table(lines, theta, quantities)
     allocated = {op: alloc.total for op, alloc in (valu or {}).items()}
-    _geometry_operand_table(lines, depths, requested, theta, allocated)
+    _geometry_operand_table(
+        lines,
+        quantities,
+        requested,
+        theta,
+        allocated,
+    )
     if valu:
         _valu_alloc_table(lines, valu)
     _geometry_ring_table(lines, depths, requested, theta)

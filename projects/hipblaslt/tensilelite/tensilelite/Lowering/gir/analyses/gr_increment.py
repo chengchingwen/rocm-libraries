@@ -7,7 +7,18 @@ dataflow over the GIR CFG (the same shape as SwapRegions).
 
 from __future__ import annotations
 
-from ..nodes import Move, Mark, successor_labels
+from ..edge_state import Advance
+from ..nodes import (
+    AbsolutePhase,
+    BlockRoleKind,
+    is_prologue_role,
+    Mark,
+    Move,
+    peel_unit_skew,
+    reference_origin,
+    RelativePhase,
+    successor_labels,
+)
 from ..nodes import (copy_unit, Region, PendingMark, BLOCK_ENTRY, BLOCK_EXIT, EARLIEST)
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
@@ -33,15 +44,14 @@ def _copy_of(inst, prog):
     return (_canonical_unit(prog, members), walk_ref(prog, refs))
 
 
-def _chunk_of(blk, ref, peel_seq=None):
+def _chunk_of(prog, blk, ref, peel_seq=None):
     """The absolute summation chunk a copy fetches, on the global chunk timeline.
 
-    Loop-carried ref: `blk.chunk_base + (gdelta - blk.gen_rel)` -- frame-free, comparable across
-    blocks.
+    A RelativePhase is resolved against the structural role's frame origin.
     """
-    if getattr(ref, "gen", None) is not None:
-        return blk.chunk_base + (ref.gdelta - (blk.gen_rel or 0))
-    if getattr(ref, "abs_gen", None) is not None:
+    if isinstance(ref.phase, RelativePhase):
+        return reference_origin(prog, blk) + ref.phase.delta
+    if isinstance(ref.phase, AbsolutePhase):
         return peel_seq          # positional index among this operand's peel copies
     return None
 
@@ -121,8 +131,8 @@ class GrIncrementRegions(Analysis):
             acc = _copy_of(inst, prog)
             if acc is None or acc[0] != unit:
                 continue
-            c = _chunk_of(blk, acc[1], peel_seq=npeel // nmov)
-            if getattr(acc[1], "gen", None) is None:
+            c = _chunk_of(prog, blk, acc[1], peel_seq=npeel // nmov)
+            if isinstance(acc[1].phase, AbsolutePhase):
                 npeel += 1                       # this unit's next peel LOAD (see above)
             if c is not None:
                 out.append((inst, c))
@@ -144,7 +154,20 @@ class GrIncrementRegions(Analysis):
 
         accesses = {lab: [RequiredValue(lab, inst, chunk) for inst, chunk in reqs.get(lab, ())]
                     for lab in prog.blocks}
-        adv_of = {be.src: max((xf.adv for xf in be.xfers), default=1) for be in back}
+        adv_of = {
+            be.src: max(
+                (
+                    transfer.delta
+                    for transfer in prog.edge_attrs.get(
+                        (be.src, be.header),
+                        (),
+                    ).transfers.values()
+                    if isinstance(transfer, Advance)
+                ),
+                default=1,
+            )
+            for be in back
+        }
         back_set = {(be.src, be.header) for be in back}
 
         def delta(a, b):
@@ -152,16 +175,20 @@ class GrIncrementRegions(Analysis):
             # re-enters the same block one trip on, so the value leaving must be `adv` further along
             if (a, b) in back_set:
                 return adv_of.get(a, 1)
-            # ...except where a folded edge leaves THIS unit behind the base the block states,
-            # which a lockstep peel never does, so this is 0 for every symmetric program.
-            return prog.blocks[b].path_unit_skew.get(a, {}).get(unit, 0)
+            if (
+                is_prologue_role(prog.blocks[a].block_role.kind)
+                and prog.blocks[b].block_role.kind is BlockRoleKind.DRAIN
+            ):
+                return int(peel_unit_skew(prog).get(tuple(unit), 0))
+            return 0
 
         def on_conflict(kind, detail):
             blk, other, have, want = detail
             if kind == "join":
                 raise RuntimeError(
                     f"GrIncrementRegions: block {blk!r} is a JOIN whose predecessors leave the "
-                    f"global-read address for {unit!r} at different chunks; no single increment "
+                    f"global-read address for {unit!r} at different chunks "
+                    f"({have!r} vs {want!r}); no single increment "
                     f"placement in {blk!r} is correct for both paths -- the edge must be split. "
                     f"Reported, not resolved by preferring a predecessor.")
             raise RuntimeError(

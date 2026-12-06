@@ -2,16 +2,22 @@
 # SPDX-License-Identifier: MIT
 """Build and cache the finalized GIR program for a LoopModel kernel."""
 
+from dataclasses import dataclass
+
 from ...Common.GlobalParameters import globalParameters
 from ...LoopModel.checks import validate_loopir
 from ...LoopModel.decoder import decode_theta
+from ...LoopModel.loopir import Program as LoopProgram
 from ...LoopModel.loopir import render as render_loopir
 from ...LoopModel.render import render_geometry
 from ...Lowering import gir_text
 from ...Lowering.loopir_to_gir import lower_to_gir
 from ...Lowering.gir import check_plan
 from ...Lowering.gir.analyses import Gl2PrefetchRegions
+from ...Lowering.gir.emit_plan import plan_program
+from ...Lowering.gir.frame_contract import build_contract
 from ...Lowering.gir.frame_contract import install_frame_contract
+from ...Lowering.gir.nodes import Program as GirProgram
 from ...Lowering.gir.nodes import read_pointer_operands
 from ...Lowering.gir.passes import pipeline as gir_pipeline
 from ...Lowering.gir.passes import run_pipeline
@@ -21,6 +27,111 @@ from ...Lowering.gir.passes.manual_schedule import (
 )
 
 from .Theta import loopModelTheta, namingSolution
+
+
+def lowerLoopModelProgram(
+    source,
+    profile=None,
+    *,
+    include_dependencies=True,
+    verify=True,
+):
+    """Accept decoded/hand-authored LoopIR or an already-authored GIR."""
+
+    if isinstance(source, GirProgram):
+        return source
+    if not isinstance(source, LoopProgram):
+        raise TypeError(
+            "LoopModel source must be a LoopIR Program or GIR Program"
+        )
+    if verify:
+        violations = validate_loopir(source, profile)
+        if violations:
+            raise ValueError(
+                "LoopIR validation failed (%d violation(s)):\n  %s"
+                % (len(violations), "\n  ".join(violations[:8]))
+            )
+    return lower_to_gir(
+        source,
+        profile,
+        include_dependencies=include_dependencies,
+        verify=False,
+    )
+
+
+def runLoopModelProgram(program, *, passes=None, verify=True):
+    """Run the production scaffold/placement pipeline on authored GIR."""
+
+    if not isinstance(program, GirProgram):
+        raise TypeError("runLoopModelProgram expects a GIR Program")
+    run_pipeline(
+        program,
+        passes=gir_pipeline() if passes is None else passes,
+        verify=verify,
+    )
+    if verify:
+        violations = check_plan(program)
+        if violations:
+            raise ValueError(
+                "GIR plan failed (%d violation(s)):\n  %s"
+                % (len(violations), "\n  ".join(violations[:8]))
+            )
+    return program
+
+
+def finalizeLoopModelProgram(
+    source,
+    profile=None,
+    *,
+    include_dependencies=True,
+    verify=True,
+    passes=None,
+):
+    """Public suite injection: LoopIR+profile or GIR through production passes."""
+
+    program = lowerLoopModelProgram(
+        source,
+        profile,
+        include_dependencies=include_dependencies,
+        verify=verify,
+    )
+    return runLoopModelProgram(
+        program,
+        passes=passes,
+        verify=verify,
+    )
+
+
+@dataclass(frozen=True)
+class _ProgramExercise:
+    program: GirProgram
+    contract: object
+    emit_plan: dict
+
+
+def exerciseLoopModelProgram(
+    source,
+    profile=None,
+    *,
+    include_dependencies=True,
+    verify=True,
+    passes=None,
+):
+    """Run an injected suite case through lowering, scaffold, contract, and L3 planning."""
+
+    program = finalizeLoopModelProgram(
+        source,
+        profile,
+        include_dependencies=include_dependencies,
+        verify=verify,
+        passes=passes,
+    )
+    return _ProgramExercise(
+        program=program,
+        contract=build_contract(program),
+        emit_plan=plan_program(program),
+    )
+
 
 def _valuAllocation(writer):
     """Each operand's `ValuAlloc` as vgprAllocationImplClassic sized it.

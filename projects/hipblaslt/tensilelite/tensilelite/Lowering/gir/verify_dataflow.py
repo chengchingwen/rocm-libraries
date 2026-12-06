@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from .analyses.cfg import successors
 from .emit_plan import plan_block
-from .nodes import FILL_OPS, Mark, Mma, Move
+from .nodes import BlockRoleKind, FILL_OPS, Mark, Mma, Move
 from .render import _mma_line, _move_line
 
 
@@ -149,12 +149,35 @@ def _walk(prog, phase, regs, viol, acts=None, raise_wrong_source=False):
                     regs.slots[n] = (held, frozenset(consumed), defining_event)
 
 
-def prologue_blocks(prog, entry="prologue", loop="steady"):
+def _steady_header(prog):
+    return next(
+        (
+            block.label
+            for block in prog.blocks.values()
+            if block.block_role.kind is BlockRoleKind.STEADY_COPY
+            and block.block_role.index == 0
+        ),
+        None,
+    )
+
+
+def _actions_for_block(prog, phase, acts):
+    label = _steady_header(prog) if phase is None else phase
+    if label is None:
+        return None, []
+    return label, (
+        plan_block(prog, label) if acts is None else list(acts)
+    )
+
+
+def prologue_blocks(prog, entry=None, loop=None):
     """The prologue REGION in program order: every block from `entry` that reaches `loop`.
 
     The prologue is not one block -- a peeled prefetch generation gets its own, guarded -- so the
     fill this walk models is spread over all of them.
     """
+    entry = prog.entry if entry is None else entry
+    loop = _steady_header(prog) if loop is None else loop
     if entry not in prog.blocks or loop not in prog.blocks:
         return [entry] if entry in prog.blocks else []
     succ = successors(prog)
@@ -173,8 +196,11 @@ def prologue_blocks(prog, entry="prologue", loop="steady"):
             and reaches(blk.label, loop) and not reaches(loop, blk.label)]
 
 
-def loop_chain_blocks(prog, loop="steady"):
+def loop_chain_blocks(prog, loop=None):
     """The loop body in program order: the header, then the blocks the back edge passes through."""
+    loop = _steady_header(prog) if loop is None else loop
+    if loop is None:
+        return []
     succ = successors(prog)
 
     def reaches(src, want, seen=None):
@@ -194,13 +220,15 @@ def loop_chain_blocks(prog, loop="steady"):
         cur = nxt
 
 
-def check_register_dataflow(prog, entry="prologue", loop="steady", plans=None,
+def check_register_dataflow(prog, entry=None, loop=None, plans=None,
                             raise_wrong_source=False) -> list:
     """USE-BEFORE-DEF / OVERWRITE-BEFORE-USE / WRONG-SOURCE over the pipelined shape.
 
     `raise_wrong_source` stops at the first WRONG SOURCE instead of collecting: a wmma reading
     another source is a wrong answer, so the build path refuses rather than reports.
     """
+    entry = prog.entry if entry is None else entry
+    loop = _steady_header(prog) if loop is None else loop
     viol, regs = [], _RegFile()
     blocks = list(prog.blocks)
     get = (lambda ph: None) if plans is None else (lambda ph: plans.get(ph))
@@ -242,16 +270,19 @@ def check_register_dataflow(prog, entry="prologue", loop="steady", plans=None,
     return viol
 
 
-def check_region_coverage(prog, phase="steady", acts=None) -> list:
+def check_region_coverage(prog, phase=None, acts=None) -> list:
     """Every storage region of an operand is read, and no region it does not have.
 
     `operand_regions` is theta's own per-operand count.  Under-coverage means a region is written by
     a copy and never consumed; over-coverage means a read names a region that does not exist, which
     on the address side is a displacement into somebody else's bytes."""
+    phase, acts = _actions_for_block(prog, phase, acts)
+    if phase is None:
+        return []
     viol = []
     have = prog.meta.get("operand_regions", {}) or {}
     seen = {}
-    for act in (plan_block(prog, phase) if acts is None else acts):
+    for act in acts:
         if act.kind in FILL_OPS:
             seen.setdefault(act.at["tc"], set()).add(act.at.get("region", 0))
     # AN WAVE-RELATIVE REGION IS COVERED BY THE AGENTS, NOT BY THE COORDINATE.
@@ -269,11 +300,13 @@ def check_region_coverage(prog, phase="steady", acts=None) -> list:
     return viol
 
 
-def check_source_coverage(prog, phase="steady", acts=None) -> list:
+def check_source_coverage(prog, phase=None, acts=None) -> list:
     """One steady trip reads each `(operand, tile, k, residency-pass)` EXACTLY ONCE."""
+    phase, acts = _actions_for_block(prog, phase, acts)
+    if phase is None:
+        return []
     viol = []
     in0, in1 = _wmma_inputs(prog)
-    acts = plan_block(prog, phase) if acts is None else list(acts)
     want = {}
     for act in acts:
         if act.kind != "wmma":
@@ -307,15 +340,18 @@ def check_source_coverage(prog, phase="steady", acts=None) -> list:
     return viol
 
 
-def check_address_keys(prog, packed, phase="steady", acts=None, force_within=False) -> list:
+def check_address_keys(prog, packed, phase=None, acts=None, force_within=False) -> list:
     """The ADDRESS-level check, which needs one geometry fact the plan does not carry.
 
     `check_source_coverage` proves the reads name distinct SOURCE coordinates.  That is not the
     same as distinct ADDRESSES.  The leaf builds an address from TWO coupled choices.
     
     """
+    phase, acts = _actions_for_block(prog, phase, acts)
+    if phase is None:
+        return []
     viol, keys = [], {}
-    for act in (plan_block(prog, phase) if acts is None else acts):
+    for act in acts:
         if act.kind not in FILL_OPS:
             continue
         at = act.at
@@ -337,15 +373,18 @@ def check_address_keys(prog, packed, phase="steady", acts=None, force_within=Fal
     return viol
 
 
-def check_refill_splits_consumers(prog, phase="steady", acts=None) -> list:
+def check_refill_splits_consumers(prog, phase=None, acts=None) -> list:
     """A HOISTED refill must not split consumers of the SAME logical value.
 
     A short physical ring legitimately reuses one register for two different logical tiles inside
     a body.  The refill belongs between those consumer sets; only an overlap of the logical values
     consumed on both sides means it split a generation.
     """
+    phase, acts = _actions_for_block(prog, phase, acts)
+    if phase is None:
+        return []
     order = {}
-    for i, act in enumerate(plan_block(prog, phase) if acts is None else acts):
+    for i, act in enumerate(acts):
         at = act.at
         if act.kind in FILL_OPS:
             units = tuple(at.get("unit_indexes") or
@@ -408,7 +447,7 @@ def _read_slot_pattern(prog, label) -> dict:
     return out
 
 
-def check_ring_rotation(prog, loop="steady") -> list:
+def check_ring_rotation(prog, loop=None) -> list:
     """Each copy of the loop body starts its rings one PERIOD further round.
 
     A ring of `W` buffers whose trip walks `P` positions must send every value from slot `s` in
@@ -453,7 +492,7 @@ def check_ring_rotation(prog, loop="steady") -> list:
     return viol
 
 
-def check_drain_continues_rotation(prog, loop="steady") -> list:
+def check_drain_continues_rotation(prog, loop=None) -> list:
     """A loop-exit block RESUMES the copy chain; it does not restart it.
 
     A drain built at copy 0 replays the slots `steady` already wrote and serves a wmma the
@@ -558,7 +597,7 @@ def _walk_values(prog, phases, held, viol=None):
     return held
 
 
-def check_wmma_reads_its_own_value(prog, loop="steady") -> list:
+def check_wmma_reads_its_own_value(prog, loop=None) -> list:
     """A wmma source must still hold the (tile, k) that wmma's coordinate names.
 
     The loop body is the whole copy chain, walked twice so the second pass sees what the previous
@@ -587,12 +626,22 @@ def check_plan(prog, plans=None) -> list:
     scheduled between two consumers of the value it overwrites.  Register DATAFLOW and register
     SCHEDULING are different questions and the first does not imply the second.
     """
-    steady = None if plans is None else plans.get("steady")
+    steady_label = _steady_header(prog)
+    steady = (
+        None
+        if plans is None or steady_label is None
+        else plans.get(steady_label)
+    )
     out = []
-    out += check_region_coverage(prog, acts=steady)
-    out += check_source_coverage(prog, acts=steady)
+    if steady_label is not None:
+        out += check_region_coverage(
+            prog, phase=steady_label, acts=steady)
+        out += check_source_coverage(
+            prog, phase=steady_label, acts=steady)
     out += check_register_dataflow(prog, plans=plans)
-    out += check_refill_splits_consumers(prog, acts=steady)
+    if steady_label is not None:
+        out += check_refill_splits_consumers(
+            prog, phase=steady_label, acts=steady)
     out += check_unit_index_fits_its_buffer(prog)
     out += check_wmma_reads_its_own_value(prog)
     out += check_ring_rotation(prog)

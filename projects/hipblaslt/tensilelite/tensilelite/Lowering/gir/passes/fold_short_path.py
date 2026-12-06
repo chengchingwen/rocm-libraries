@@ -7,28 +7,8 @@ then remove the arm.
 
 from __future__ import annotations
 
-from ..nodes import CondGoto, Goto, LoopBack, LoopCopy, Mma, Move
-from ..nodes import copy_unit, descriptor_unit, terminator_targets
-
-
-def _peel_skew(prog):
-    """`{unit: chunks it sits BEHIND the deepest}` after the peel -- 0 for every unit in lockstep.
-
-    Per-operand prefetch depths let the prologue peel one tensor further than another, and the
-    folded edge's block base can only state the deepest one.
-    """
-    reached = {}
-    entry = prog.blocks.get(prog.entry)
-    for inst in (entry.body if entry else ()):
-        if not isinstance(inst, Move):
-            continue
-        members, dsts = copy_unit(inst)
-        if members is None or not dsts or dsts[0].abs_gen is None:
-            continue
-        unit = descriptor_unit(prog, members)
-        reached[unit] = max(reached.get(unit, 0), int(dsts[0].abs_gen))
-    deepest = max(reached.values(), default=0)
-    return {unit: gen - deepest for unit, gen in reached.items() if gen != deepest}
+from ..nodes import BlockRoleKind, CondGoto, Goto, Mma, Move
+from ..nodes import terminator_targets
 
 
 def _register_slots(refs):
@@ -54,8 +34,10 @@ def folded(prog) -> bool:
 
     The question a consumer must ASK rather than assume.  True also when there was no arm to begin
     with (M == 0): the shared shape is then trivially what the Program has."""
-    sl = prog.meta.get("short_loop")
-    return sl is None or sl.get("verdict") == "folded"
+    return not any(
+        block.block_role.kind is BlockRoleKind.SHORT
+        for block in prog.blocks.values()
+    )
 
 
 class FoldShortPathPass(Pass):
@@ -65,7 +47,6 @@ class FoldShortPathPass(Pass):
 
     def run(self, prog, am):
         v = am.get(ShortPathFold(), prog)
-        sl = prog.meta.get("short_loop")
         if v.verdict == NA:
             return
 
@@ -88,22 +69,14 @@ class FoldShortPathPass(Pass):
             raise RuntimeError(
                 f"the `T < M` path cannot be emitted in EITHER shape: {v.reason}.\n"
                 f"  unserved consumers ({len(v.unbound or ())}):\n{worst}"
-                f"  shape: short_loop={sl!r} peel_depth={prog.meta.get('peel_depth')!r} "
+                f"  shape: peel_depth={max((b.block_role.count for b in prog.blocks.values() if b.block_role.kind is BlockRoleKind.PROLOGUE), default=0)!r} "
                 f"inner_order={tuple(prog.meta.get('inner_axis_order') or ())} "
                 f"mma_inputs={tuple(prog.meta.get('mma_inputs') or ())}\n"
                 f"Folding would hide it behind a path that happens to work; emitting the arm would "
                 f"ship known-broken code.  Fix the arm (it is built by `emit.build_ir`, not here) -- "
                 f" for the two ways this has happened.")
 
-        if sl is None:                       # blocks exist but nothing recorded them: a lowering bug
-            raise RuntimeError(
-                "short blocks are present but `meta['short_loop']` is missing -- the arm's verdict "
-                "must be carried, not inferred from block names")
-
-        record = dict(sl, fold=v.verdict, reason=v.reason, obligations=v.obligations,
-                      extras=v.extras)
-
-        self._fold_arm(prog, record, v)
+        self._fold_arm(prog, v)
 
     @staticmethod
     def _merge_short_ordering(prog, verdict):
@@ -163,7 +136,7 @@ class FoldShortPathPass(Pass):
             prog.bump()
         return changed
 
-    def _fold_arm(self, prog, record, v):
+    def _fold_arm(self, prog, v):
         """FOLD/VACUOUS: rewire every edge into the short arm, then drop its blocks."""
         assert v.verdict in (FOLD, SPLIT, VACUOUS), v.verdict
         short = set(v.short_blocks)
@@ -171,59 +144,37 @@ class FoldShortPathPass(Pass):
 
         # THE FOLDED EDGE INHERITS THE ARM'S FRAME.  Rewiring `-> short0` into `-> drain0`
         # does not merely change a target: the two land at DIFFERENT positions on the summation
-        arm_base = prog.blocks[v.short_blocks[0]].chunk_base if v.short_blocks else 0
-        # One base states the DEEPEST unit's frame; a shallower one sits behind it by its skew.
-        skew = _peel_skew(prog)
-
-        def _rewire(src_lab):
-            # `first_drain` is "end" when the coverage leaves no drain block to land in; there is then
-            # no frame to state.
-            if first_drain in prog.blocks:
-                prog.blocks[first_drain].path_chunk_base[src_lab] = arm_base
-                if skew:
-                    prog.blocks[first_drain].path_unit_skew[src_lab] = dict(skew)
+        def _rewire(src_lab, old_target):
+            meaning = prog.edge_semantics.pop(
+                (src_lab, old_target),
+                None,
+            )
+            if meaning is None:
+                raise RuntimeError(
+                    f"fold short: missing semantics for {src_lab}->{old_target}"
+                )
+            prog.edge_semantics[(src_lab, first_drain)] = meaning
 
         for lab, blk in prog.blocks.items():
             if lab in short:
                 continue
             t = blk.term
             if isinstance(t, CondGoto) and t.f_target in short:
-                _rewire(lab)
+                _rewire(lab, t.f_target)
                 blk.term = CondGoto(t.pred, t.t_target, first_drain)
-                blk.succs = (t.t_target, first_drain)
             elif isinstance(t, Goto) and t.target in short:
-                _rewire(lab)
+                _rewire(lab, t.target)
                 blk.term = Goto(first_drain)
-                blk.succs = (first_drain,)
-            elif isinstance(t, LoopBack) and t.exit_target in short:
-                _rewire(lab)
-                blk.term = LoopBack(t.trips, t.body, first_drain, t.label)
-                blk.succs = (t.body, first_drain)
-            elif isinstance(t, LoopCopy) and t.exit_target in short:
-                _rewire(lab)
-                blk.term = LoopCopy(t.trips, t.index, t.copies, t.next_target,
-                                    first_drain, t.label)
-                blk.succs = (t.next_target, first_drain)
 
         for lab in short:
             del prog.blocks[lab]
+        prog.edge_semantics = {
+            edge: meaning
+            for edge, meaning in prog.edge_semantics.items()
+            if edge[0] not in short and edge[1] not in short
+        }
 
-        # preds are a DECLARED fact checked by G-TERM, so recompute them from the rewritten
-        # terminators rather than patching drain0 by name.
-        computed = {lab: set() for lab in prog.blocks}
-        for lab, blk in prog.blocks.items():
-            for tgt in terminator_targets(blk.term):
-                if tgt in prog.blocks:
-                    computed[tgt].add(lab)
-        for lab, blk in prog.blocks.items():
-            if blk.preds:
-                blk.preds = tuple(sorted(computed[lab]))
-
-        record["verdict"] = "folded"
-        # the arm is GONE, so the model-only declaration goes with it: a record naming deleted
-        # blocks would leave G-EMIT checking a count against nothing.
-        record.pop("model_only", None)
-        prog.meta["short_loop"] = record
-        prog.bump()
+        from ..edge_state import rederive_edge_state
+        rederive_edge_state(prog)
 
 

@@ -6,7 +6,7 @@ Gl2PrefetchRegions -- WHERE the GL2 cache prefetch goes, once per summation chun
 
 from __future__ import annotations
 
-from ..nodes import Mark, Move, copy_unit
+from ..nodes import BlockRoleKind, Mark, Move, copy_unit
 from ..nodes import Region, PendingMark, BLOCK_ENTRY, BLOCK_EXIT, MIDPOINT
 from ..analysis import Analysis
 # IMPORTED, not re-derived: `gr_increment` reads a movement's identity the same way, and a
@@ -41,7 +41,7 @@ class Gl2PrefetchRegions(Analysis):
             return []
         out = []
         for name, block in prog.blocks.items():
-            if not self._is_steady(name):
+            if not self._is_steady(block):
                 continue
             fetches = self._fetches(prog, block)
             if not fetches:
@@ -86,10 +86,10 @@ class Gl2PrefetchRegions(Analysis):
         return out
 
     @staticmethod
-    def _is_steady(name):
+    def _is_steady(block):
         """The steady body only, and one mark per steady block and movement -- which is one per
         summation chunk and movement, the same rate as `gr_increment`, because the scaffold's own
         placement is one per `_loopBody` call and `_loopBody` is called once per loop copy
         (`KernelWriter.py` ~6288).
         """
-        return name.startswith("steady")
+        return block.block_role.kind is BlockRoleKind.STEADY_COPY

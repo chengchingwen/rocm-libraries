@@ -10,7 +10,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from ..nodes import FILL_OPS, Move, Mma, Mark
+from ..nodes import (
+    AbsolutePhase,
+    BlockRoleKind,
+    FILL_OPS,
+    Mark,
+    Mma,
+    Move,
+    RelativePhase,
+    chunk_index,
+    folded_frame_base,
+)
+from ..edge_state import Assign
 from ..analysis import Analysis
 
 
@@ -65,27 +76,33 @@ def _groups(inst):
 
 
 def _entry_gens(prog):
-    """{gen.id: entry_val} from the loop headers' phis.
+    """{gen.id: entry value} from non-latch edges into loop headers.
 
     On the folded path the steady loop takes ZERO trips (that is what `T < M` means), so every
     loop-carried generation still holds its phi's entry value and a drain Ref's `gdelta` resolves
     against that.  This is the one place the folded path's semantics enter the resolution, and it
     is a consequence of the branch being taken, not a convention."""
+    headers = {
+        target
+        for (_source, target), semantics in prog.edge_semantics.items()
+        if semantics.latch
+    }
     out = {}
-    for blk in prog.blocks.values():
-        if not blk.loop:
+    for (source, target), attrs in prog.edge_attrs.items():
+        if target not in headers:
             continue
-        for phi in blk.phis:
-            if phi.entry_val is not None:
-                out[phi.gen.id] = phi.entry_val
+        semantics = prog.edge_semantics.get((source, target))
+        if semantics is not None and semantics.latch:
+            continue
+        for gen, transfer in attrs.transfers.items():
+            if isinstance(transfer, Assign):
+                out[gen.id] = int(transfer.value)
     return out
 
 
-def _frame_base(blk):
+def _frame_base(prog, blk):
     """The CHUNK POSITION a block's `gdelta = 0` is stated against, ON THE FOLDED PATH."""
-    if blk.gen_rel is None:
-        return 0                       # absolute-generation block (prologue, short arm): no frame
-    return blk.chunk_base - 1 - int(blk.gen_rel)
+    return folded_frame_base(prog, blk)
 
 
 def _shared_generation(ref, entry, base=0):
@@ -93,10 +110,13 @@ def _shared_generation(ref, entry, base=0):
 
     `base` is the block's folded-path chunk position (`_frame_base`); `gdelta` is an offset from
     it, so the chunk named is `base + gdelta` and the generation is that chunk mod the ring."""
-    if ref.abs_gen is not None:
-        return int(ref.abs_gen)
-    if ref.gen is not None:
-        return (entry.get(ref.gen.id, 0) + base + ref.gdelta) % max(1, ref.gen.ring)
+    if isinstance(ref.phase, AbsolutePhase):
+        return int(ref.phase.value)
+    if isinstance(ref.phase, RelativePhase):
+        gen = ref.phase.gen
+        return (
+            entry.get(gen.id, 0) + base + ref.phase.delta
+        ) % max(1, gen.ring)
     return None
 
 
@@ -166,7 +186,7 @@ def _trace(prog, labels, entry, step_of, free_axes):
     for lab in labels:
         blk = prog.blocks[lab]
         step = step_of(lab)
-        base = _frame_base(blk)
+        base = _frame_base(prog, blk)
         for inst in blk.body:
             if isinstance(inst, Mark):
                 continue
@@ -381,21 +401,25 @@ class ShortPathFold(Analysis):
 
     def run(self, prog, am):
         short_labels = tuple(lab for lab, b in prog.blocks.items()
-                             if str(b.phase).startswith("short"))
+                             if b.block_role.kind is BlockRoleKind.SHORT)
         if not short_labels:
             return FoldVerdict(NA, "no short arm in this Program (M == 0, or already folded)")
 
-        # the folded path: the prologue, then the drain chain in peel order.  Derived from the
-        # blocks' own frame (`chunk_base`), not from a name sort -- 'drain10' must not sort before
+        # The folded path: prologue then drain chain in structural role order.
         pro = prog.entry
         drains = sorted((lab for lab, b in prog.blocks.items()
-                         if str(b.phase).startswith("drain")),
-                        key=lambda l: prog.blocks[l].chunk_base)
+                         if b.block_role.kind is BlockRoleKind.DRAIN),
+                        key=lambda label: chunk_index(
+                            prog, prog.blocks[label]
+                        ))
         if not drains:
             return FoldVerdict(SPLIT, "no drain chain to fold into",
                                short_blocks=short_labels)
         folded_labels = (pro,) + tuple(drains)
-        short_labels = tuple(sorted(short_labels, key=lambda l: prog.blocks[l].chunk_base))
+        short_labels = tuple(sorted(
+            short_labels,
+            key=lambda label: chunk_index(prog, prog.blocks[label]),
+        ))
 
         drain_step = {lab: i for i, lab in enumerate(drains)}
         short_step = {lab: i for i, lab in enumerate(short_labels)}

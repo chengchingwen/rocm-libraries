@@ -13,6 +13,7 @@ GlobalParameters:
   PrintSolutionRejectionReason: True
   Architecture: gfx1250
   KeepBuildTmp: True
+  LoopModelIRVerify: True
   PrintLevel: 2
 
 BenchmarkProblems:

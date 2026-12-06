@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..nodes import Move
+from ..nodes import AbsolutePhase, Move, RelativePhase
 from ..analysis import Analysis
 
 
@@ -193,11 +193,11 @@ class LdsBufferIdSet:
 
 
 def _depth_of_ref(ref) -> int:
-    gen = getattr(ref, "gen", None)
-    if gen is not None:
-        return max(1, int(gen.ring))
-    abs_gen = getattr(ref, "abs_gen", None)
-    return 1 if abs_gen is None else max(1, int(abs_gen) + 1)
+    if isinstance(ref.phase, RelativePhase):
+        return max(1, int(ref.phase.gen.ring))
+    if isinstance(ref.phase, AbsolutePhase):
+        return max(1, int(ref.phase.value) + 1)
+    return 1
 
 
 def _expand(operand, regions, depth):
@@ -223,7 +223,7 @@ class LdsBufferIds(Analysis):
         per_ref, wanted, unresolved = {}, set(), []
         for blk, _inst, ref, is_write in touches:
             op = ref.tile.operand
-            if getattr(ref, "gen", None) is None and getattr(ref, "abs_gen", None) is None:
+            if ref.phase is None:
                 unresolved.append((op, blk.label))
                 continue
             bufs = tuple(sorted(_expand(op, geometry.regions_of(ref, is_write), rings[op]),

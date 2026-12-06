@@ -24,6 +24,7 @@ GlobalParameters:
   Architecture: gfx1250
   KeepBuildTmp: True
   OutputLoopIR: True
+  LoopModelIRVerify: True
   PrintLevel: 2
 
 BenchmarkProblems:
@@ -741,7 +742,7 @@ BenchmarkProblems:
       - LdsPadMetadata: [0]
       - LDSTrInst: [false]
       - StaggerU: [0]
-      - ScheduleIterAlg: [4]
+      - ScheduleIterAlg: [0, 4]
       - PrefetchLocalRead: [1]
       - PrefetchGlobalRead: [2]
       - PrefetchGL2: [0, 1]
@@ -822,7 +823,7 @@ BenchmarkProblems:
         - LdsPadMetadata: [0]
         - LDSTrInst: [False]
         - StaggerU: [0]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - PrefetchLocalRead: [1]
         - PrefetchGlobalRead: [2]
         - PrefetchGL2: [0, 1]
@@ -903,7 +904,7 @@ BenchmarkProblems:
         - LdsPadMetadata: [0]
         - LDSTrInst: [False]
         - StaggerU: [0]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - PrefetchLocalRead: [1]
         - PrefetchGlobalRead: [2]
         - PrefetchGL2: [0, 1]
@@ -982,7 +983,7 @@ BenchmarkProblems:
         - LdsPadMetadata: [0]
         - LDSTrInst: [False]
         - StaggerU: [0]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - PrefetchLocalRead: [1]
         - PrefetchGlobalRead: [2]
         - PrefetchGL2: [0]
@@ -1061,7 +1062,7 @@ BenchmarkProblems:
         - LdsPadMetadata: [0]
         - LDSTrInst: [False]
         - StaggerU: [0]
-        - ScheduleIterAlg: [4]
+        - ScheduleIterAlg: [0, 4]
         - PrefetchLocalRead: [0, 1]
         - PrefetchGlobalRead: [2]
         - PrefetchGL2: [0]

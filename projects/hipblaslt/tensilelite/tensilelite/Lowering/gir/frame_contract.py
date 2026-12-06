@@ -7,12 +7,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .analysis import AnalysisManager
-from .analyses.frame_map import FrameMap
 from .analyses.lds_buffers import LdsBufferIds
-from .analyses.cfg import reachable
+from .analyses.cfg import predecessors, reachable, successors
 from .analyses.trip_domains import TripDomains
+from .edge_state import Advance, Assign
 from .emit_plan import plan_program
-from .nodes import Move, successor_labels
+from .nodes import (
+    AbsolutePhase,
+    BlockRoleKind,
+    blocks_for_role,
+    frame_contract_basis,
+    Move,
+    RelativePhase,
+    successor_labels,
+)
 
 
 # --- the facts ---------------------------------------------------------------
@@ -99,42 +107,27 @@ def _shared_refs(action):
 
 def _generations(prog) -> dict:
     """Every rotating buffer the program names, with its ring, entry phase and per-trip advance."""
-    facts = {}
-
-    def ensure(gen, ring=None):
-        if gen is None:
-            return None
-        depth = max(1, int(ring if ring is not None else gen.ring))
-        fact = facts.setdefault(int(gen.id), {"ring": depth, "entry": None, "advance": None})
-        if fact["ring"] != depth:
-            raise RuntimeError("frame contract: inconsistent ring for Gen %d" % gen.id)
-        return fact
-
-    for block in prog.blocks.values():
-        for phi in block.phis:
-            fact = ensure(phi.gen)
-            if phi.entry_val is None:
-                continue
-            value = int(phi.entry_val) % fact["ring"]
-            if fact["entry"] not in (None, value):
-                raise RuntimeError("frame contract: inconsistent phi entry for Gen %d" % phi.gen.id)
-            fact["entry"] = value
-        for xfer in block.xfers:
-            fact = ensure(xfer.gen, xfer.ring)
-            value = int(xfer.adv) % fact["ring"]
-            if fact["advance"] not in (None, value):
-                raise RuntimeError("frame contract: inconsistent transfer for Gen %d" % xfer.gen.id)
-            fact["advance"] = value
-        for edge_xfers in (block.edge_xfers or {}).values():
-            for xfer in edge_xfers:
-                ensure(xfer.gen, xfer.ring)
-        for inst in block.body:
-            if isinstance(inst, Move):
-                for ref in tuple(inst.srcs) + tuple(inst.dsts):
-                    ensure(getattr(ref, "gen", None))
-
-    return {gid: Generation(gid, fact["ring"], fact["entry"] or 0, fact["advance"] or 0)
-            for gid, fact in facts.items()}
+    entries = {gen.id: 0 for gen in prog.gens.values()}
+    advances = {gen.id: 0 for gen in prog.gens.values()}
+    for edge, attrs in prog.edge_attrs.items():
+        semantics = prog.edge_semantics.get(edge)
+        for gen, transfer in attrs.transfers.items():
+            if isinstance(transfer, Assign):
+                entries[gen.id] = int(transfer.value) % max(1, gen.ring)
+            elif isinstance(transfer, Advance) and semantics is not None \
+                    and semantics.latch:
+                advances[gen.id] = (
+                    int(transfer.delta) % max(1, gen.ring)
+                )
+    return {
+        gen.id: Generation(
+            gen.id,
+            max(1, int(gen.ring)),
+            entries.get(gen.id, 0),
+            advances.get(gen.id, 0),
+        )
+        for gen in prog.gens.values()
+    }
 
 
 def _anchor_actions(prog, plans, label, first, seen=()):
@@ -149,33 +142,16 @@ def _anchor_actions(prog, plans, label, first, seen=()):
     actions = plans.get(label, ())
     if actions:
         return (actions[0].action_id,)
-    neighbours = prog.blocks[label].succs if first else prog.blocks[label].preds
+    neighbours = (
+        successors(prog).get(label, ())
+        if first
+        else predecessors(prog).get(label, ())
+    )
     out = set()
     for neighbour in neighbours:
         if neighbour in prog.blocks:
             out.update(_anchor_actions(prog, plans, neighbour, first, tuple(seen) + (label,)))
     return tuple(sorted(out))
-
-
-def _forward_delta(frames, predecessor, destination, gen) -> int:
-    """The affine phase transfer of one forwarding phi input.
-
-    `None` in a GenPhi does not mean "no edge semantics": it forwards the value after GIR's edge
-    transfer. Deriving that from FrameMap is what stops the serialized contract substituting ST's
-    loop-edge convention for GIR's exact dataflow.
-    """
-    ring = max(1, int(gen.ring))
-    deltas = {
-        (target.of(gen.id) - source.of(gen.id)) % ring
-        for source in frames.frames(predecessor)
-        for label, target in frames.successors((predecessor, source))
-        if label == destination
-    }
-    if len(deltas) != 1:
-        raise RuntimeError(
-            "frame contract: phi transfer %s->%s for Gen %d is not one affine delta: %r"
-            % (predecessor, destination, gen.id, sorted(deltas)))
-    return next(iter(deltas))
 
 
 def _region_of(operand, regions):
@@ -195,9 +171,11 @@ def _region_of(operand, regions):
 
 
 def _gens_by_region(prog):
-    """`(operand, region) -> gen id`, the inverse of `generation_regions`."""
-    return {(str(fact.get("operand")), int(fact.get("region", 0))): int(gen_id)
-            for gen_id, fact in ((prog.meta or {}).get("generation_regions", {}) or {}).items()}
+    """`(operand, region) -> gen id` from Program-owned generations."""
+    return {
+        (str(operand), int(region)): int(gen.id)
+        for (operand, region), gen in prog.gens.items()
+    }
 
 
 def _storage_id(operand, region, storage_ids):
@@ -209,7 +187,19 @@ def _storage_id(operand, region, storage_ids):
     return storage_ids.setdefault((operand, region), len(storage_ids))
 
 
-def _accesses_of(action, storage, distributed, by_region, storage_ids, frame_basis=0):
+def _contract_basis(prog, block):
+    """ST's stable frame basis, derived from structural drain roles."""
+    return frame_contract_basis(prog, block)
+
+
+def _accesses_of(
+    action,
+    storage,
+    distributed,
+    by_region,
+    storage_ids,
+    basis=0,
+):
     """Every shared touch of one action, one `SharedAccess` per frame-region instance.
 
     An instance names ITS OWN region's generation.  A `Ref` carries one `gen`, so a read spanning
@@ -219,8 +209,13 @@ def _accesses_of(action, storage, distributed, by_region, storage_ids, frame_bas
     out = []
     for ref, is_write in _shared_refs(action):
         operand = str(ref.tile.operand)
-        gen = getattr(ref, "gen", None)
-        absolute = getattr(ref, "abs_gen", None)
+        relative = (
+            ref.phase if isinstance(ref.phase, RelativePhase) else None
+        )
+        absolute = (
+            ref.phase if isinstance(ref.phase, AbsolutePhase) else None
+        )
+        gen = None if relative is None else relative.gen
         for regions in storage.geometry.frame_region_instances_of(ref, is_write):
             region = _region_of(operand, regions)
             gen_id = -1 if gen is None else int(gen.id)
@@ -232,72 +227,98 @@ def _accesses_of(action, storage, distributed, by_region, storage_ids, frame_bas
                 operand=_storage_id(operand, region, storage_ids),
                 ring=max(1, int(storage.depth_of(ref.tile.operand))),
                 gen=gen_id,
-                # The serialized frame advances between unrolled steady copies. GIR itself keeps
-                # one frame and states that same advance in each Ref's gdelta, so remove the
-                # block basis here: concrete generation = (frame+basis) + (gdelta-basis).
-                gdelta=int(getattr(ref, "gdelta", 0) or 0) - int(frame_basis),
-                absolute=-1 if absolute is None else int(absolute),
+                gdelta=(
+                    0 if relative is None else int(relative.delta)
+                ) + int(basis),
+                absolute=(
+                    -1 if absolute is None else int(absolute.value)
+                ),
                 cross_agent=bool(distributed.get(ref.tile.operand))))
     return out
 
 
-def _steady_frame_basis(prog):
-    """Chunk-coordinate basis carried by each unrolled steady-copy block."""
-    return {
-        label: (int(block.gen_rel) if block.gen_rel is not None
-                and (label == "steady" or label.startswith("steady")) else 0)
-        for label, block in prog.blocks.items()
+def _live_generations(prog, plans, accesses):
+    """The buffer generations whose values can reach a physical shared-memory access.
+
+    GIR edge state is deliberately complete, but the frame contract is an executable
+    scheduling projection rather than a second CFG dump.  Carrying a dead generation into a
+    terminal compute-only drain creates a frame transition with no shared-memory consumer and
+    can perturb the scheduler.  Propagate uses backwards through canonical edge transfers so
+    control-only forwarding blocks still carry every generation needed downstream.
+    """
+    owner = {
+        action.action_id: label
+        for label, block_actions in plans.items()
+        for action in block_actions
     }
+    live = {label: set() for label in prog.blocks}
+    for access in accesses:
+        label = owner.get(access.action)
+        if label is not None and access.gen >= 0:
+            live[label].add(int(access.gen))
 
-
-def _edges_of(prog, plans, frames, generations, basis):
-    """Every phi input, as the phase one block's generation receives from another."""
-    out = set()
-    stated = set()
-    for block in prog.blocks.values():
-        destinations = _anchor_actions(prog, plans, block.label, True)
-        for phi in block.phis:
-            for pred, value in phi.incomings:
-                sources = _anchor_actions(prog, plans, pred, False)
-                if not sources or not destinations:
-                    raise RuntimeError(
-                        "frame contract: phi input %s->%s has no physical action anchor"
-                        % (pred, block.label))
-                relative = value is None
-                ring = max(1, int(phi.gen.ring))
-                phase = (
-                    (_forward_delta(frames, pred, block.label, phi.gen)
-                     + basis.get(block.label, 0) - basis.get(pred, 0)) % ring
-                    if relative
-                    else (int(value) + basis.get(block.label, 0)) % ring
-                )
-                for source in sources:
-                    for destination in destinations:
-                        out.add(Edge(int(destination), int(source), int(phi.gen.id),
-                                     phase, relative))
-                stated.add((pred, block.label, int(phi.gen.id)))
-
-    # A multi-copy steady body is one logical loop trip split across several physical blocks.
-    # Its non-header edges have no phi, but the frame still advances by one copy. State that
-    # transition explicitly so the consumer does not have to recover it from per-access gdeltas.
-    for source_label, source_block in prog.blocks.items():
-        for destination_label in source_block.succs:
-            if destination_label not in prog.blocks:
-                continue
-            delta = basis.get(destination_label, 0) - basis.get(source_label, 0)
-            if not delta:
-                continue
-            sources = _anchor_actions(prog, plans, source_label, False)
-            destinations = _anchor_actions(prog, plans, destination_label, True)
-            if not sources or not destinations:
-                continue
-            for gen_id, generation in generations.items():
-                if (source_label, destination_label, gen_id) in stated:
+    cfg_successors = successors(prog)
+    changed = True
+    while changed:
+        changed = False
+        for source in prog.blocks:
+            before = len(live[source])
+            for destination in cfg_successors.get(source, ()):
+                if destination not in prog.blocks:
                     continue
-                phase = delta % max(1, int(generation.ring))
-                for source in sources:
-                    for destination in destinations:
-                        out.add(Edge(int(destination), int(source), int(gen_id), phase, True))
+                attrs = prog.edge_attrs.get((source, destination))
+                if attrs is None:
+                    continue
+                transferable = {int(gen.id) for gen in attrs.transfers}
+                live[source].update(live[destination] & transferable)
+            changed |= len(live[source]) != before
+    return live
+
+
+def _edges_of(prog, plans, live):
+    """Project live canonical per-Gen edge transfers onto physical anchors."""
+    out = set()
+    for (source_label, destination_label), attrs in prog.edge_attrs.items():
+        if destination_label not in prog.blocks:
+            continue
+        sources = _anchor_actions(
+            prog, plans, source_label, False
+        )
+        destinations = _anchor_actions(
+            prog, plans, destination_label, True
+        )
+        if not sources or not destinations:
+            continue
+        source_basis = _contract_basis(
+            prog, prog.blocks[source_label])
+        destination_basis = _contract_basis(
+            prog, prog.blocks[destination_label])
+        for gen, transfer in attrs.transfers.items():
+            if int(gen.id) not in live.get(destination_label, ()):
+                continue
+            if isinstance(transfer, Assign):
+                value, relative = (
+                    int(transfer.value) - destination_basis,
+                    False,
+                )
+            elif isinstance(transfer, Advance):
+                value, relative = (
+                    int(transfer.delta)
+                    + source_basis
+                    - destination_basis,
+                    True,
+                )
+            else:
+                continue
+            for source in sources:
+                for destination in destinations:
+                    out.add(Edge(
+                        int(destination),
+                        int(source),
+                        int(gen.id),
+                        value % max(1, int(gen.ring)),
+                        relative,
+                    ))
     return sorted(out, key=lambda e: (e.relative, e.dst, e.src, e.gen, e.value))
 
 
@@ -320,13 +341,63 @@ def _guards_of(prog, plans, domains, first_free_gen):
                 out.append((target, domains.admits(label, target)))
         return out
 
+    def split_prefetch_shape(arms):
+        indexed = tuple(enumerate(arms, start=1))
+        peel = next(
+            (
+                (index, prog.blocks[target])
+                for index, (target, _domain) in indexed
+                if prog.blocks[target].block_role.kind
+                is BlockRoleKind.PREFETCH_PEEL
+            ),
+            None,
+        )
+        skip = next(
+            (
+                prog.blocks[target]
+                for _index, (target, _domain) in indexed
+                if prog.blocks[target].block_role.kind
+                is BlockRoleKind.PREFETCH_SKIP
+            ),
+            None,
+        )
+        if (
+            peel is None
+            or skip is None
+            or peel[1].block_role.index != skip.block_role.index
+        ):
+            return None
+        join = next(
+            (
+                block
+                for block in blocks_for_role(prog, BlockRoleKind.JOIN)
+                if block.block_role.index == peel[1].block_role.index
+            ),
+            None,
+        )
+        steady = blocks_for_role(prog, BlockRoleKind.STEADY_COPY)
+        if join is None or len(steady) <= 1:
+            return None
+        steady_labels = {block.label for block in steady}
+        join_edges = tuple(
+            (join.label, target)
+            for target in successor_labels(join)
+            if target in steady_labels
+        )
+        steady_edges = tuple(
+            (block.label, target)
+            for block in steady
+            for target in successor_labels(block)
+            if target in steady_labels
+        )
+        return peel[0], join_edges, steady_edges
+
     everywhere = [(lab, arms_of(lab)) for lab in prog.blocks]
     consuming = [(src, dst, domains.admits(src, dst))
                  for src, dst, in ((s, d) for s in prog.blocks for d in dict.fromkeys(
                      successor_labels(prog.blocks[s])) if d in prog.blocks)]
 
     generations, incomings, requires = {}, [], []
-    prefetch = (prog.meta or {}).get("prefetch_guard") or {}
     for label, arms in everywhere:
         if len(arms) < 2 or all(d == domains.universe for _t, d in arms):
             continue
@@ -339,7 +410,8 @@ def _guards_of(prog, plans, domains, first_free_gen):
                     if src in after
                     and any(not (d & edge) for _t, d in arms) and any(d & edge for _t, d in arms)
                     and (src, dst) not in {(label, t) for t, _d in arms}]
-        if not refusers:
+        split_prefetch = split_prefetch_shape(arms)
+        if not refusers and split_prefetch is None:
             continue
         gen_id = first_free_gen + len(generations)
         generations[label] = (gen_id, arms)
@@ -353,23 +425,26 @@ def _guards_of(prog, plans, domains, first_free_gen):
                     requires.append(Requires(
                         int(destination), int(source), gen_id,
                         (GUARD_UNDECIDED, index)))
-        # The short arm skips the peeled copy and reaches `prologue_join`, but it does not enter
-        # the modeled steady software pipeline. Constrain that join explicitly: otherwise its
-        # one-time rank-0 RAW is merged into the recurring loop-header requirement.
-        targets = {target for target, _domain in arms}
-        if "steady1" in prog.blocks \
-                and targets == {prefetch.get("block"), prefetch.get("skip")}:
-            full = next(index for index, (target, _domain) in enumerate(arms, start=1)
-                        if target == prefetch.get("block"))
-            join = prefetch.get("join")
-            if join in prog.blocks:
-                for successor in prog.blocks[join].succs:
-                    if successor not in prog.blocks:
-                        continue
-                    for source in _anchor_actions(prog, plans, join, False):
-                        for destination in _anchor_actions(prog, plans, successor, True):
-                            requires.append(
-                                Requires(int(destination), int(source), gen_id, (full,)))
+        if split_prefetch is not None:
+            full_arm, join_edges, steady_edges = split_prefetch
+            for src, dst in join_edges:
+                for source in _anchor_actions(prog, plans, src, False):
+                    for destination in _anchor_actions(prog, plans, dst, True):
+                        requires.append(Requires(
+                            int(destination),
+                            int(source),
+                            gen_id,
+                            (int(full_arm),),
+                        ))
+            for src, dst in steady_edges:
+                for source in _anchor_actions(prog, plans, src, False):
+                    for destination in _anchor_actions(prog, plans, dst, True):
+                        requires.append(Requires(
+                            int(destination),
+                            int(source),
+                            gen_id,
+                            (GUARD_UNDECIDED, int(full_arm)),
+                        ))
         for src, dst, edge in refusers:
             allowed = tuple(sorted(
                 [GUARD_UNDECIDED] + [i for i, (_t, d) in enumerate(arms, start=1) if d & edge]))
@@ -381,47 +456,6 @@ def _guards_of(prog, plans, domains, first_free_gen):
     return guard_gens, incomings, requires
 
 
-def _steady_copy_guard(prog, plans, gen_id):
-    """One-way control state for an unrolled steady-copy chain."""
-    if "steady" not in prog.blocks:
-        return {}, [], []
-    chain = ["steady"]
-    while "steady%d" % len(chain) in prog.blocks:
-        chain.append("steady%d" % len(chain))
-    if len(chain) <= 1:
-        return {}, [], []
-
-    # State 0 is the one-time entry into copy 0; state 1 is recurring copy 0. Keeping them
-    # distinct prevents the finite frame graph from aliasing the prologue with a later ring wrap.
-    generation = Generation(gen_id, len(chain) + 1, 0, 0)
-    incomings, requires = [], []
-
-    def edge(source_label, destination_label, source_values, destination_value):
-        if destination_label not in prog.blocks[source_label].succs:
-            return
-        sources = _anchor_actions(prog, plans, source_label, False)
-        destinations = _anchor_actions(prog, plans, destination_label, True)
-        for source in sources:
-            for destination in destinations:
-                incomings.append(
-                    Edge(int(destination), int(source), gen_id, int(destination_value), False))
-                requires.append(
-                    Requires(int(destination), int(source), gen_id,
-                             tuple(int(value) for value in source_values)))
-
-    # Entry is copy 0; every intra-chain edge is a one-way jump to the next copy.
-    first = chain[0]
-    for predecessor in prog.blocks[first].preds:
-        if predecessor not in chain:
-            edge(predecessor, first, (0,), 0)
-    for index, source in enumerate(chain[:-1]):
-        destination = chain[index + 1]
-        source_values = (0, 1) if index == 0 else (index + 1,)
-        edge(source, destination, source_values, index + 2)
-    edge(chain[-1], first, (len(chain),), 1)
-    return {gen_id: generation}, incomings, requires
-
-
 def build_contract(prog) -> Contract:
     """The frame facts of `prog`, with no GIR CFG topology in them."""
     analyses = AnalysisManager()
@@ -429,7 +463,6 @@ def build_contract(prog) -> Contract:
     if storage.unresolved:
         raise RuntimeError("frame contract: unresolved shared references %r"
                            % (storage.unresolved[:4],))
-    frames = analyses.get(FrameMap(), prog)
     plans = plan_program(prog)
 
     actions = [action for block_actions in plans.values() for action in block_actions]
@@ -441,27 +474,27 @@ def build_contract(prog) -> Contract:
     by_region = _gens_by_region(prog)
     storage_ids = {}
     contract = Contract(generations=_generations(prog))
-    basis = _steady_frame_basis(prog)
     for label, block_actions in plans.items():
         for action in block_actions:
             contract.actions[action.action_id] = Action(
                 action.action_id, action.kind, anchors[action.action_id])
             contract.accesses.extend(
-                _accesses_of(action, storage, distributed, by_region, storage_ids,
-                             basis.get(label, 0)))
-    contract.edges = _edges_of(prog, plans, frames, contract.generations, basis)
+                _accesses_of(
+                    action,
+                    storage,
+                    distributed,
+                    by_region,
+                    storage_ids,
+                    _contract_basis(prog, prog.blocks[label]),
+                ))
+    live = _live_generations(prog, plans, contract.accesses)
+    contract.edges = _edges_of(prog, plans, live)
     domains = analyses.get(TripDomains(), prog)
     first_free = max(contract.generations, default=-1) + 1
     guard_gens, guard_incomings, guard_requires = _guards_of(prog, plans, domains, first_free)
     contract.generations.update(guard_gens)
     contract.edges = list(contract.edges) + guard_incomings
     contract.requires = guard_requires
-    copy_gen = max(contract.generations, default=-1) + 1
-    copy_gens, copy_incomings, copy_requires = _steady_copy_guard(
-        prog, plans, copy_gen)
-    contract.generations.update(copy_gens)
-    contract.edges.extend(copy_incomings)
-    contract.requires.extend(copy_requires)
     return contract
 
 

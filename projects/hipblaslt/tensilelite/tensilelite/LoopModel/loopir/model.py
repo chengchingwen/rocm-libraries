@@ -566,6 +566,7 @@ class Program:
     operands: tuple[Operand, ...]
     body: tuple[LoopIR, ...]
     agents: tuple[tuple[Axis, Scope], ...]
+    shape: str
     _identity: object = field(repr=False)
 
     def __init__(
@@ -576,6 +577,7 @@ class Program:
         body: tuple[LoopIR, ...],
         agents=(),
         *,
+        shape="",
         _identity=None,
     ):
         params = _tuple(params, "Program.params")
@@ -589,6 +591,7 @@ class Program:
         object.__setattr__(self, "operands", operands)
         object.__setattr__(self, "body", body)
         object.__setattr__(self, "agents", agents)
+        object.__setattr__(self, "shape", str(shape or ""))
         object.__setattr__(self, "_identity", _identity or object())
 
     def check(self) -> "Program":

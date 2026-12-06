@@ -16,6 +16,15 @@ def successors(prog):
             for lab, blk in prog.blocks.items()}
 
 
+def predecessors(prog):
+    """{label: [predecessor labels]} derived only from terminators."""
+    out = {label: [] for label in prog.blocks}
+    for source, targets in successors(prog).items():
+        for target in targets:
+            out[target].append(source)
+    return out
+
+
 def reachable(prog):
     """{label: set(labels reachable from it, excluding itself unless via a cycle)}.
 
@@ -72,13 +81,11 @@ class Dominators(Analysis):
 
 
 class BackEdge:
-    """A back-edge (src -> header) whose header dominates src. Carries the source block's
- GenXfer list so frame_map keys the transfer per back-edge (not xfers[0])."""
+    """A CFG back-edge whose header dominates its source."""
 
-    def __init__(self, src, header, xfers):
+    def __init__(self, src, header):
         self.src = src            # block LABEL the back-edge leaves from
         self.header = header      # block LABEL the back-edge targets (loop header)
-        self.xfers = xfers        # list[GenXfer] on the src block
 
 
 class BackEdgeSet:
@@ -103,5 +110,5 @@ class BackEdges(Analysis):
         for lab, blk in prog.blocks.items():
             for s in _succ_labels(blk):
                 if s in prog.blocks and s in dom.get(lab, set()):
-                    edges.append(BackEdge(lab, s, list(blk.xfers)))
+                    edges.append(BackEdge(lab, s))
         return BackEdgeSet(edges)

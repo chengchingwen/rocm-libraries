@@ -4,75 +4,47 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
-from functools import cached_property, lru_cache
-import heapq
+from functools import cached_property
 import itertools
 
-from . import traversal as geometry
+from . import geometry
 from .loopir import (
     DS_LOAD,
     GLOBAL,
     IMMEDIATE,
     INPUT,
     OUTPUT,
-    PROLOGUE,
     REGISTER,
     SHARED,
-    SHORT,
-    STEADY,
     TENSOR_LOAD,
     WAVE,
     Axis,
-    Compare,
     CompletionClass,
     Compute,
     Cond,
-    DRAIN,
     Effect,
     Expr,
-    Let,
     Loop,
     Movement,
     Operand,
     Param,
     Program,
-    Region,
-    Switch,
     Transfer,
     WMMA,
-    append,
-    compose,
-    expr_equivalent,
-    find_loop,
     operations,
-    pipeline,
-    replace,
-    rewrite_operation,
     substitute_operation,
-    unroll,
-    walk,
 )
-from .loopir.functional import (
-    _append_region,
-    _defer_loops,
-    _drop_drain,
-    _hoist_region,
-    _repeat_steady,
-    _rewrite_region,
-    _schedule_runs,
-    _unroll_region,
-    _unroll_runs,
-)
-from .schedule import (
-    Schedule,
+from .quantities import (
+    QuantityTable,
     _read_placement,
     _readahead_shift,
-    build_S,
-    copy_first_operands,
+    group_ring_depth,
     loads_in_place,
+    prefetch_distance_for,
     preloaded_tiles,
+    reload_anchor,
+    ring_positions,
 )
 
 
@@ -135,7 +107,7 @@ class ThetaTargetProfile:
         )
 
     @staticmethod
-    def _read_signature(operation):
+    def read_signature(operation):
         return tuple(
             (
                 transfer.local_tile.operand.name,
@@ -157,7 +129,7 @@ class ThetaTargetProfile:
             if not isinstance(operation, Movement) \
                     or operation.op is not DS_LOAD:
                 continue
-            if self._read_signature(operation) not in self.read_signatures.get(
+            if self.read_signature(operation) not in self.read_signatures.get(
                 operation._identity,
                 (),
             ):
@@ -216,7 +188,7 @@ class ThetaTargetProfile:
                 issue_axes,
             )
             positions = (
-                geometry.ring_positions(
+                ring_positions(
                     self.theta,
                     descriptor,
                     label,
@@ -466,10 +438,10 @@ class ThetaTargetProfile:
             "ring_rotation": {
                 operand.name: {
                     index: (
-                        geometry.group_ring_depth(self.theta, operand, group, self.depths),
-                        geometry.ring_positions(
+                        group_ring_depth(self.theta, operand, group, self.depths),
+                        ring_positions(
                             self.theta, operand, group,
-                            geometry.group_ring_depth(
+                            group_ring_depth(
                                 self.theta, operand, group, self.depths)),
                     )
                     for index, group in enumerate(operand.fragment.groups())
@@ -491,7 +463,219 @@ class DecodedSchedule:
     profile: ThetaTargetProfile
 
 
+@dataclass(frozen=True)
+class ThetaOperationBundle:
+    """Decoder-independent theta operations and target facts.
 
+    ``body`` is the emitted iteration nest before phase Regions are created.
+    Loop-shape assembly consumes only this value; it never reaches back into
+    ``ThetaEmitter``.
+    """
+
+    theta: object
+    quantities: QuantityTable
+    params: tuple
+    axes: tuple
+    operands: tuple
+    agents: tuple
+    body: tuple
+    axis_by_name: object
+    operation_offsets: object
+    operation_descriptors: object
+    operation_groups: object
+    read_operations: tuple
+    read_operands: tuple
+    copy_rank: object
+    operand_order: object
+    copy_first: frozenset
+    needs_refill_schedule: bool
+    read_retiming: object
+    fill_reads: tuple
+    suppressed_reads: object
+    register_inplace: frozenset
+    shared_inplace: frozenset
+    shape_hint: str = ""
+
+    @property
+    def depths(self):
+        return self.quantities.depths
+
+    @property
+    def schedule(self):
+        return self.quantities.schedule
+
+    def seed_program(self) -> Program:
+        """Create a phase-free Program containing the emitted iteration nest."""
+
+        return Program(
+            self.params,
+            self.axes,
+            self.operands,
+            self.body,
+            self.agents,
+        )
+
+
+class ThetaProfileFactory:
+    """Finalize target facts for an assembled or hand-authored LoopIR Program."""
+
+    def __init__(self, bundle: ThetaOperationBundle):
+        if not isinstance(bundle, ThetaOperationBundle):
+            raise TypeError("profile factory requires a ThetaOperationBundle")
+        self.bundle = bundle
+
+    def profile(self, program: Program) -> ThetaTargetProfile:
+        bundle = self.bundle
+        final_reads = tuple(
+            operation
+            for operation in operations(program)
+            if isinstance(operation, Movement) and operation.op is DS_LOAD
+        )
+        read_prefetch = {
+            operation._identity: int(
+                bundle.schedule.want(
+                    bundle.operation_descriptors[operation._identity]
+                )
+                or 0
+            )
+            for operation in final_reads
+        }
+        read_advances = {
+            operation._identity: int(
+                bundle.read_retiming[operation._identity][0]
+            )
+            for operation in final_reads
+        }
+        read_issue_bindings = {
+            operation._identity: ()
+            for operation in final_reads
+        }
+        read_signatures = {}
+        for operation in final_reads:
+            read_signatures.setdefault(operation._identity, set()).add(
+                ThetaTargetProfile.read_signature(operation)
+            )
+        return ThetaTargetProfile(
+            bundle.theta,
+            bundle.depths,
+            bundle.schedule,
+            read_prefetch,
+            read_advances,
+            read_issue_bindings,
+            {
+                identity: frozenset(signatures)
+                for identity, signatures in read_signatures.items()
+            },
+            bundle.register_inplace,
+            bundle.shared_inplace,
+            bundle.copy_first,
+        )
+
+    def finalize(self, program: Program, *, verify=True) -> DecodedSchedule:
+        if not isinstance(verify, bool):
+            raise TypeError("decode verification flag must be a bool")
+        if verify:
+            program.check()
+        return DecodedSchedule(program, self.profile(program))
+
+
+
+
+
+def profile_for_program(theta, program: Program, quantities=None):
+    """Build target facts for hand-authored LoopIR without invoking a shape."""
+
+    if not isinstance(program, Program):
+        raise TypeError("profile_for_program expects a LoopIR Program")
+    quantities = quantities or QuantityTable(theta)
+    depths = quantities.depths
+    schedule = quantities.schedule
+    final_reads = tuple(
+        operation
+        for operation in operations(program)
+        if isinstance(operation, Movement) and operation.op is DS_LOAD
+    )
+    descriptors = {}
+    for operation in final_reads:
+        names = {
+            transfer.local_tile.operand.name
+            for transfer in operation.transfers
+        }
+        if len(names) != 1:
+            raise RuntimeError(
+                "one hand-authored DS_LOAD must name exactly one operand"
+            )
+        descriptors[operation._identity] = theta.op(next(iter(names)))
+
+    read_prefetch = {}
+    read_advances = {}
+    read_signatures = {}
+    for operation in final_reads:
+        descriptor = descriptors[operation._identity]
+        selected = schedule.want(descriptor)
+        groups = tuple(descriptor.fragment.groups()) or ("g0",)
+        realized = min(
+            schedule.steps(descriptor, group, selected)
+            for group in groups
+        )
+        read_prefetch[operation._identity] = int(selected)
+        read_advances[operation._identity] = int(
+            prefetch_distance_for(theta, descriptor, realized)
+        )
+        read_signatures[operation._identity] = frozenset(
+            (ThetaTargetProfile.read_signature(operation),)
+        )
+
+    requested_steps = schedule.read_ahead_steps
+    register_inplace = frozenset(
+        operand.name
+        for operand in theta.operands
+        if operand.trajectory.fragment_fill is not None
+        and any(
+            depth < 2
+            or loads_in_place(
+                theta,
+                operand,
+                requested_steps,
+                depths,
+                groups=(group,),
+                plans=schedule,
+            )
+            for group, depth in depths.groups_of(operand.name).items()
+        )
+    )
+    chunk = theta.summation_chunk_name()
+    shared_inplace = frozenset(
+        operand.name
+        for operand in theta.operands
+        if operand.trajectory.shared is not None
+        and (
+            operand.trajectory.shared.ring_depth < 2
+            or operand.trajectory.shared.ring_depth
+            <= (
+                theta.off_at(operand, TENSOR_LOAD, chunk)
+                if chunk is not None else 0
+            )
+        )
+    )
+    copy_first = frozenset(
+        operand.name
+        for operand in theta.operands
+        if operand.trajectory.shared is not None
+        and quantities.copy_must_lead(operand)
+    )
+    return ThetaTargetProfile(
+        theta,
+        depths,
+        schedule,
+        read_prefetch,
+        read_advances,
+        {operation._identity: () for operation in final_reads},
+        read_signatures,
+        register_inplace,
+        shared_inplace,
+        copy_first,
+    )
 
 
 def _coverage_anchor(guard_axes, anchor, advance):
@@ -503,11 +687,14 @@ def _coverage_anchor(guard_axes, anchor, advance):
             **anchor}
 
 
-class _Decoder:
-    def __init__(self, theta):
+class ThetaEmitter:
+    """Emit theta's phase-free operation and iteration nest."""
+
+    def __init__(self, theta, quantities=None):
         self.theta = theta
-        self.depths, _ = build_S(theta)
-        self.schedule = Schedule(theta, self.depths)
+        self.quantities = quantities or QuantityTable(theta)
+        self.depths = self.quantities.depths
+        self.schedule = self.quantities.schedule
         self._needs_refill_schedule = any(
             self.schedule.want(operand) > 0
             for operand in theta.operands
@@ -544,7 +731,10 @@ class _Decoder:
             )
         )
         self.copy_first = frozenset(
-            copy_first_operands(theta, self.depths, self.schedule)
+            operand.name
+            for operand in theta.operands
+            if operand.trajectory.shared is not None
+            and self.quantities.copy_must_lead(operand)
         )
         self.params = []
         self.axes = []
@@ -639,7 +829,7 @@ class _Decoder:
         )
         self._read_cache = {}
         self._compute_cache = None
-        self._register_occurrence_cache = {}
+        self._emission = None
 
     def _declare_axes(self):
         runtime = 0
@@ -740,7 +930,7 @@ class _Decoder:
         self.operation_operand[operation._identity] = descriptor
         return operation
 
-    def _copy_steps(self, key, members, region_count):
+    def copy_steps(self, key, members, region_count):
         """`(region, members moving together)` in issue order, one entry per tensor_load.
 
         ONE fuse group for this unit fuses the whole walk: every region carries every member that
@@ -844,7 +1034,7 @@ class _Decoder:
                 continue
             driver = max(members, key=lambda member: max(1, member.split))
             active = set(driver.region_axes)
-            for region, moving in self._copy_steps(_key, members, region_count):
+            for region, moving in self.copy_steps(_key, members, region_count):
                 transfers = []
                 for member in moving:
                     movement = member.trajectory.shared_fill
@@ -1070,7 +1260,7 @@ class _Decoder:
     def _reload_cycle(self, descriptor, groups):
         selected = tuple(groups or descriptor.fragment.groups())
         width = min(
-            geometry.group_ring_depth(
+            group_ring_depth(
                 self.theta, descriptor, group, self.depths
             )
             for group in selected
@@ -1087,7 +1277,7 @@ class _Decoder:
             return {}
         wanted = {}
         for group in (groups or descriptor.fragment.groups()):
-            positions = geometry.reload_anchor(
+            positions = reload_anchor(
                 self.theta,
                 descriptor,
                 group,
@@ -1105,7 +1295,7 @@ class _Decoder:
     def _place_read(self, operation, depth):
         descriptor = self.operation_operand[operation._identity]
         groups = self.operation_groups.get(operation._identity)
-        advance, span, position, _replacements = self._read_retiming(operation)
+        advance, span, position, _replacements = self._retime_read(operation)
         guard_axes = self._read_guard_axes(descriptor, depth)
         leader = self._read_coverage_guard(descriptor)
         invariant = {name for name, step in guard_axes if step == 0}
@@ -1127,7 +1317,7 @@ class _Decoder:
                     self.theta,
                     descriptor,
                     group,
-                    geometry.group_ring_depth(
+                    group_ring_depth(
                         self.theta, descriptor, group, self.depths
                     ),
                 )
@@ -1177,10 +1367,15 @@ class _Decoder:
             bool(advance),
         )
 
-    def _suppressed_read(self, operation):
+    def _emit_suppressed_read(self, operation):
         descriptor = self.operation_operand[operation._identity]
         groups = self.operation_groups.get(operation._identity)
-        advance, span, position, _replacements = self._read_retiming(operation)
+        advance, span, position, replacements = self._retime_read(operation)
+        # The legacy recipe built this guard after the common retiming pass, so
+        # the replacement inserted into the final drain must carry the shifted
+        # tile expressions too.  Keeping the original operation here silently
+        # restored an unretimed read only on the suppressed final-drain path.
+        operation = substitute_operation(operation, replacements)
         depth = next(
             (
                 index for index, axis in enumerate(self.inner_levels)
@@ -1248,33 +1443,14 @@ class _Decoder:
                 ))
         return tuple(output)
 
-    def _iteration_tree(self):
+    def _emit_iteration_tree(self):
         body = self._copy_nodes() + self._inner_nest() + self._store_nodes()
         for descriptor in reversed(self.theta.outer_axes()):
             axis = self.axis_by_name[descriptor.name]
             body = (Loop(axis, 0, axis.extent, body),)
         return body
 
-    def _apply_pipelines(self, program):
-        current = program
-        for descriptor in reversed(self.theta.ord):
-            if descriptor.extent.constant_value != 0:
-                continue
-            axis = self.axis_by_name[descriptor.name]
-            specs = tuple(
-                (operation, int(self.operation_offsets[operation._identity][descriptor.name]))
-                for operation in operations(current)
-                if int(self.operation_offsets.get(operation._identity, {}).get(
-                    descriptor.name, 0
-                ) or 0) > 0
-            )
-            if not specs:
-                continue
-            loop = find_loop(current, axis)
-            current = pipeline(current, loop.node, specs)
-        return current
-
-    def _operation_runs_ahead(self, operation):
+    def _runs_ahead(self, operation):
         descriptor = self.operation_operand.get(operation._identity)
         return (
             isinstance(operation, Movement)
@@ -1283,15 +1459,15 @@ class _Decoder:
             and int(self.schedule.want(descriptor) or 0) > 0
         )
 
-    def _read_retiming(self, operation):
+    def _retime_read(self, operation):
         identity = operation._identity
-        cached = self._read_retiming_cache.get(identity)
+        cached = self._retimed_reads.get(identity)
         if cached is not None:
             return cached
         descriptor = self.operation_operand.get(operation._identity)
-        if descriptor is None or not self._operation_runs_ahead(operation):
+        if descriptor is None or not self._runs_ahead(operation):
             result = 0, 1, 0, {}
-            self._read_retiming_cache[identity] = result
+            self._retimed_reads[identity] = result
             return result
         groups = self.operation_groups.get(operation._identity)
         wanted = self.schedule.want(descriptor)
@@ -1328,78 +1504,14 @@ class _Decoder:
             axis = self.axis_by_name[outer.name]
             replacements[axis] = axis + shifted // max(1, int(span))
         result = int(advance), max(1, int(span)), position, replacements
-        self._read_retiming_cache[identity] = result
+        self._retimed_reads[identity] = result
         return result
 
     @cached_property
-    def _read_retiming_cache(self):
+    def _retimed_reads(self):
         return {}
 
-    def _apply_inner_shifts(self, program):
-        current = program
-        for operation in tuple(operations(current)):
-            advance, _span, _position, replacements = self._read_retiming(
-                operation
-            )
-            if advance:
-                current = rewrite_operation(
-                    current,
-                    operation,
-                    lambda node, replacements=replacements: substitute_operation(
-                        node,
-                        replacements,
-                    ),
-                )
-        return current
-
-    def _prefetch_order_key(self, operation):
-        descriptor = self.operation_operand[operation._identity]
-        tile = operation.transfers[0].local_tile
-        by_axis = {
-            axis.name: expression.constant_value
-            for axis, expression in zip(tile.operand.axes, tile.indices)
-        }
-        coordinate = tuple(
-            int(by_axis.get(axis.name) or 0)
-            for axis in self.theta.inner_axes()
-        )
-        return (
-            coordinate,
-            self.copy_rank.get(descriptor.name, len(self.copy_rank)),
-            geometry.frag_regs(self.theta, descriptor),
-            self._operand_order[descriptor.name],
-        )
-
-    def _copy_order_key(self, operation):
-        coordinates = []
-        for transfer in operation.transfers:
-            by_axis = {
-                axis.name: expression.constant_value
-                for axis, expression in zip(
-                    transfer.local_tile.operand.axes,
-                    transfer.local_tile.indices,
-                )
-            }
-            coordinates.append(tuple(
-                int(by_axis.get(axis.name) or 0)
-                for axis in self.theta.ord
-            ))
-        unit = tuple(
-            transfer.local_tile.operand.name
-            for transfer in operation.transfers
-        )
-        return (
-            min(coordinates),
-            min(self.copy_rank.get(name, len(self.copy_rank)) for name in unit),
-            sum(
-                geometry.operand_tile_bytes(self.theta, self.theta.op(name))
-                // max(1, self.theta.op(name).split)
-                for name in unit
-            ),
-            min(self._operand_order[name] for name in unit),
-        )
-
-    def _fill_reads(self):
+    def _emit_fill_reads(self):
         events = []
         axis_names = tuple(axis.name for axis in self.theta.inner_axes())
         for descriptor in self.read_operands:
@@ -1479,1070 +1591,65 @@ class _Decoder:
         events.sort(key=lambda event: event[:-1])
         return tuple(event[-1] for event in events)
 
-    @staticmethod
-    def _guard_value(predicate, axis):
-        if not isinstance(predicate, Compare) or predicate.op != "==":
-            return None
-        axis_expression = axis._as_expr()
-        if expr_equivalent(predicate.lhs, axis_expression):
-            return predicate.rhs.constant_value
-        if expr_equivalent(predicate.rhs, axis_expression):
-            return predicate.lhs.constant_value
-        return None
+    def emit_copy_nest(self):
+        """Emit only the global-to-shared movement nest."""
 
-    def _simplify_short_guards(self, program, selected_operations):
-        identities = {
-            operation._identity
-            for operation in selected_operations
-        }
+        return self._copy_nodes()
 
-        def selected(nodes):
-            return [
-                node for node in walk(nodes)
-                if isinstance(node, (Movement, Compute))
-                and node._identity in identities
-            ]
+    def emit(self) -> ThetaOperationBundle:
+        """Emit the phase-free iteration nest and immutable assembly facts."""
 
-        def edit_body(body, active=None):
-            output = []
-            current = active
-            for node in body:
-                if isinstance(node, Region):
-                    current = node.tag
-                    output.append(node)
-                    continue
-                if isinstance(node, Loop):
-                    node.body = edit_body(node.body, current)
-                elif isinstance(node, Cond):
-                    node.then_body = edit_body(node.then_body, current)
-                    node.else_body = edit_body(node.else_body, current)
-                    then_selected = selected(node.then_body)
-                    else_selected = selected(node.else_body)
-                    if (
-                        current is SHORT
-                        and then_selected
-                        and else_selected
-                        and {
-                            operation._identity
-                            for operation in then_selected
-                        } == {
-                            operation._identity
-                            for operation in else_selected
-                        }
-                    ):
-                        output.extend(node.then_body)
-                        continue
-                    predicate = node.pred
-                    if current is SHORT and then_selected:
-                        active_ids = set()
-                        for operation in then_selected:
-                            if isinstance(operation, Movement):
-                                coordinates = {}
-                                for index, transfer in enumerate(
-                                    operation.transfers
-                                ):
-                                    for tile in (
-                                        transfer.local_tile,
-                                        operation.effect_for(index).tile,
-                                    ):
-                                        for coordinate, expression in enumerate(
-                                            tile.indices
-                                        ):
-                                            coordinates.setdefault(
-                                                (tile.operand, coordinate),
-                                                [],
-                                            ).append(expression)
-                                for expressions in coordinates.values():
-                                    free_axes = {
-                                        id(axis): axis
-                                        for expression in expressions
-                                        for axis in expression.free_axes()
-                                    }
-                                    for axis_id, axis in free_axes.items():
-                                        extent = axis.extent.constant_value
-                                        if extent is None:
-                                            active_ids.add(axis_id)
-                                            continue
-                                        signatures = []
-                                        for value in range(int(extent)):
-                                            environment = {
-                                                other: 0
-                                                for other in free_axes.values()
-                                            }
-                                            environment[axis] = value
-                                            signatures.append(tuple(sorted(
-                                                expression.evaluate(environment)
-                                                for expression in expressions
-                                            )))
-                                        if any(
-                                            signature != signatures[0]
-                                            for signature in signatures[1:]
-                                        ):
-                                            active_ids.add(axis_id)
-                            else:
-                                active_ids.update(
-                                    id(axis)
-                                    for tile in (
-                                        operation.reads + operation.writes
-                                    )
-                                    for expression in tile.indices
-                                    for axis in expression.free_axes()
-                                )
-                        guards = tuple(
-                            axis for axis in predicate.free_axes()
-                            if id(axis) not in active_ids
-                        )
-                        bare = tuple(
-                            axis for axis in guards
-                            if self._guard_value(predicate, axis) is not None
-                        )
-                        if len(bare) == 1:
-                            predicate = bare[0] == 0
-                    node.pred = predicate
-                elif isinstance(node, Let):
-                    node.body = edit_body(node.body, current)
-                elif isinstance(node, Switch):
-                    node.cases = tuple(
-                        (value, edit_body(case, current))
-                        for value, case in node.cases
-                    )
-                    node.otherwise = edit_body(node.otherwise, current)
-                output.append(node)
-            return tuple(output)
-
-        return program.with_body(edit_body(program.body), check=False)
-
-    @staticmethod
-    def _replace_operation_units(body, replacements):
-        output = []
-        for node in body:
-            identities = {
-                nested._identity
-                for nested in walk((node,))
-                if isinstance(nested, (Movement, Compute))
-            }
-            selected = identities & replacements.keys()
-            if isinstance(node, Cond) and len(identities) == 1 and selected:
-                output.append(replacements[next(iter(selected))])
-            elif isinstance(node, (Movement, Compute)) \
-                    and node._identity in replacements:
-                output.append(replacements[node._identity])
-            elif isinstance(node, Loop):
-                node.body = _Decoder._replace_operation_units(
-                    node.body,
-                    replacements,
-                )
-                output.append(node)
-            elif isinstance(node, Cond):
-                node.then_body = _Decoder._replace_operation_units(
-                    node.then_body,
-                    replacements,
-                )
-                node.else_body = _Decoder._replace_operation_units(
-                    node.else_body,
-                    replacements,
-                )
-                output.append(node)
-            elif isinstance(node, Let):
-                node.body = _Decoder._replace_operation_units(
-                    node.body,
-                    replacements,
-                )
-                output.append(node)
-            elif isinstance(node, Switch):
-                node.cases = tuple(
-                    (
-                        value,
-                        _Decoder._replace_operation_units(
-                            case,
-                            replacements,
-                        ),
-                    )
-                    for value, case in node.cases
-                )
-                node.otherwise = _Decoder._replace_operation_units(
-                    node.otherwise,
-                    replacements,
-                )
-                output.append(node)
-            else:
-                output.append(node)
-        return tuple(output)
-
-    def _rewrite_last_drain(self, program, replacements):
-        candidates = []
-
-        def visit(body, active=None):
-            current = active
-            for node in body:
-                if isinstance(node, Region):
-                    current = node.tag
-                    continue
-                if current is DRAIN and isinstance(node, Let):
-                    candidates.append(node)
-                if isinstance(node, (Loop, Let)):
-                    visit(node.body, current)
-                elif isinstance(node, Cond):
-                    visit(node.then_body, current)
-                    visit(node.else_body, current)
-                elif isinstance(node, Switch):
-                    for _value, case in node.cases:
-                        visit(case, current)
-                    visit(node.otherwise, current)
-
-        visit(program.body)
-        if not candidates:
-            return program
-        target = candidates[-1]
-        replacement = Let(
-            target.axis,
-            target.value,
-            self._replace_operation_units(target.body, dict(replacements)),
+        if self._emission is not None:
+            return self._emission
+        body = self._emit_iteration_tree()
+        read_operations = tuple(
+            operation
+            for descriptor in self.read_operands
+            for operation in self._reads_for_operand(descriptor)
         )
-        return replace(program, target, (replacement,))
-
-    def _has_three_half_ring(self, copies):
-        if copies != 3:
-            return False
-        for operand in self.read_operands:
-            if not geometry.vgpr_subdivided(self.theta, operand):
-                continue
-            for group in operand.fragment.groups():
-                buffers = geometry.group_ring_depth(
-                    self.theta,
-                    operand,
-                    group,
-                    self.depths,
-                )
-                positions = geometry.ring_positions(
-                    self.theta,
-                    operand,
-                    group,
-                    buffers,
-                )
-                if buffers == 3 and positions % buffers:
-                    return True
-        return False
-
-    def _unroll_half_plr_shape(self, program, copies):
-        """Expose the three HalfPLR rotations around one unrolled WMMA shape."""
-
-        if not self._has_three_half_ring(copies):
-            return program
-        copy_axis = next(
-            (
-                axis for axis in program.axes
-                if axis.name == "_steady_copy"
-            ),
-            None,
-        )
-        if copy_axis is None:
-            raise RuntimeError("three-half ring requires a steady-copy axis")
-        copy_steps = tuple(
-            node for node in walk(program)
-            if isinstance(node, Let) and node.axis is copy_axis
-        )
-        if len(copy_steps) != copies:
-            raise RuntimeError(
-                "three-half ring requires one Let per steady copy"
-            )
-
-        summation = set(geometry.summation_names(self.theta))
-        first_body = copy_steps[0].body
-        reduction_axes = tuple(
-            self.axis_by_name[axis.name]
-            for axis in self.theta.inner_axes()
-            if axis.name in summation
-        )
-        if not reduction_axes:
-            shape_loops = []
-            seen = set()
-            for node in walk(first_body):
-                if (
-                    isinstance(node, Loop)
-                    and node.lo.constant_value is not None
-                    and node.hi.constant_value is not None
-                    and id(node) not in seen
-                ):
-                    seen.add(id(node))
-                    shape_loops.append(node)
-            if not shape_loops:
-                raise RuntimeError("three-half ring has no finite shape Loop")
-            target = shape_loops[0]
-            residue = 2 * copy_axis % 3
-            dispatch = Switch(
-                residue,
-                tuple((value, (target,)) for value in range(3)),
-            )
-            program = replace(program, target, (dispatch,))
-            for loop in reversed(shape_loops):
-                program = unroll(program, loop)
-            return program
-
-        free_loops = []
-        seen = set()
-        for node in walk(first_body):
-            if (
-                isinstance(node, Loop)
-                and node.axis.name not in summation
-                and node.lo.constant_value is not None
-                and node.hi.constant_value is not None
-                and id(node) not in seen
-            ):
-                seen.add(id(node))
-                free_loops.append(node)
-        for loop in reversed(free_loops):
-            program = unroll(program, loop)
-
-        reduction_loops = tuple(
-            node for node in walk(copy_steps[0].body)
-            if isinstance(node, Loop)
-            # BY IDENTITY, as the selection just below does: `in` compares with `==`, and an
-            # Axis builds a PREDICATE from that, which has no truth value.
-            and any(node.axis is axis for axis in reduction_axes)
-        )
-        target = next(
-            (
-                node for axis in reversed(reduction_axes)
-                for node in reduction_loops
-                if node.axis is axis
-            ),
-            None,
-        )
-        if target is None:
-            raise RuntimeError("three-half ring has no reduction shape Loop")
-
-        loop_iters = 1
-        position = Expr.constant(0)
-        stride = 1
-        for axis in reversed(reduction_axes):
-            position = position + stride * axis
-            extent = int(axis.extent.constant_value)
-            stride *= max(1, extent)
-            loop_iters *= max(1, extent)
-        residue = 2 * (copy_axis * loop_iters + position) % 3
-        dispatch = Switch(
-            residue,
-            tuple((value, target.body) for value in range(3)),
-        )
-        return replace(
-            program,
-            target,
-            (
-                Loop(
-                    target.axis,
-                    target.lo,
-                    target.hi,
-                    (dispatch,),
-                ),
-            ),
-        )
-
-    def _tile_coordinate(self, tile):
-        environment = {
-            key: 0
-            for axis in self.axes
-            for key in (axis, axis.name)
-        }
-        environment.update({param: 0 for param in self.params})
-        environment.update({param.name: 0 for param in self.params})
-        return {
-            axis.name: int(index.evaluate(environment))
-            for axis, index in zip(tile.operand.axes, tile.indices)
-        }
-
-    def _register_occurrence(
-        self,
-        tile,
-        *,
-        placement_environment=None,
-        prefetch_steps=0,
-        groups=None,
-    ):
-        descriptor = self.theta.op(tile.operand.name)
-        coordinate = self._tile_coordinate(tile)
-        bindings = {
-            getattr(axis, "name", axis): int(value)
-            for axis, value in (placement_environment or {}).items()
-        }
-        cache_key = (
-            descriptor.name,
-            tuple(sorted(coordinate.items())),
-            tuple(sorted(bindings.items())),
-            int(prefetch_steps),
-            tuple(groups or ()),
-        )
-        cached = self._register_occurrence_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        labels = tuple(descriptor.fragment.groups()) or ("g0",)
-        group_number = geometry.group_index(self.theta, descriptor, coordinate)
-        group_number = min(max(0, int(group_number)), len(labels) - 1)
-        group = labels[group_number]
-        buffers = geometry.group_ring_depth(
-            self.theta, descriptor, group, self.depths)
-        if prefetch_steps:
-            slots, _source = _read_placement(
-                self.theta,
-                descriptor,
-                self.depths,
-                prefetch_steps=prefetch_steps,
-                groups=groups or (group,),
-                plans=self.schedule,
-            )
-            expression = slots[0][1]
-            for axis in expression.free_axes():
-                value = bindings.get(axis, bindings.get(axis.name, 0))
-                bindings[axis] = value
-                bindings[axis.name] = value
-            slot = expression.evaluate(bindings)
-        else:
-            slot = geometry.ring_slot(
-                self.theta, descriptor, group, buffers).evaluate(coordinate)
-        unit = geometry.unit_tile_index(self.theta, descriptor, coordinate)
-
-        varying = geometry.varying_axes(self.theta, descriptor)
-        strides, span = geometry.axis_strides(
-            self.theta, varying, geometry.transfer_extents(self.theta, descriptor))
-        position = sum(int(strides[name]) * int(coordinate.get(name, 0))
-                       for name in strides)
-        outer = self.theta.summation_chunk_name("iter")
-        ordinal = int(coordinate.get(outer, 0)) * max(1, int(span)) + position
-        value = (
-            int(coordinate.get(outer, 0)),
-            tuple((name, int(coordinate.get(name, 0))) for name in varying),
-        )
-        occurrence = (descriptor.name, group, int(slot), int(unit)), value, ordinal
-        self._register_occurrence_cache[cache_key] = occurrence
-        return occurrence
-
-    def _schedule_refill_run(self, operations):
-        """Stable occurrence schedule satisfying physical-register RAW/WAR edges."""
-        units = tuple(operations)
-        if not self._needs_refill_schedule:
-            return units
-
-        def operation_of(node):
-            environment = {}
-            while isinstance(node, Let) and len(node.body) == 1:
-                value = node.value.constant_value
-                if value is not None:
-                    environment[node.axis] = value
-                    environment[node.axis.name] = value
-                node = node.body[0]
-            return node, environment
-
-        unpacked = tuple(operation_of(unit) for unit in units)
-        operations = tuple(item[0] for item in unpacked)
-        environments = tuple(item[1] for item in unpacked)
-
-        edges = [set() for _operation in operations]
-        users = defaultdict(lambda: defaultdict(list))
-        ordinals = defaultdict(dict)
-        reads = []
-        resident = {}
-        previous_output = {}
-        compute_predecessor = {}
-        requirements = defaultdict(list)
-        wrap_edges = set()
-        hard_edges = set()
-
-        def add_edge(source, target, *, wrap=False):
-            if source != target:
-                edges[source].add(target)
-                if wrap:
-                    wrap_edges.add((source, target))
-                else:
-                    hard_edges.add((source, target))
-
-        for index, operation in enumerate(operations):
-            if isinstance(operation, Compute):
-                for tile in operation.reads:
-                    descriptor = self.theta.op(tile.operand.name)
-                    if descriptor.fragment is None:
-                        continue
-                    key, value, ordinal = self._register_occurrence(tile)
-                    users[key][value].append(index)
-                    requirements[index].append((key, value))
-                    ordinals[key][value] = ordinal
-                    resident.setdefault(key, value)
-                output = operation.writes[0] if operation.writes else None
-                if output is not None:
-                    coordinate = self._tile_coordinate(output)
-                    output_key = tuple(sorted(coordinate.items()))
-                    if output_key in previous_output:
-                        add_edge(previous_output[output_key], index)
-                        compute_predecessor[index] = previous_output[output_key]
-                    previous_output[output_key] = index
-            elif isinstance(operation, Movement) and operation.op is DS_LOAD:
-                definitions = []
-                for transfer in operation.transfers:
-                    descriptor = self.operation_operand[operation._identity]
-                    groups = self.operation_groups.get(operation._identity)
-                    wanted = self.schedule.want(descriptor)
-                    depth = min(
-                        self.schedule.steps(descriptor, group, wanted)
-                        for group in (groups or descriptor.fragment.groups())
-                    )
-                    key, value, ordinal = self._register_occurrence(
-                        transfer.local_tile,
-                        placement_environment=environments[index],
-                        prefetch_steps=depth,
-                        groups=groups,
-                    )
-                    definitions.append((key, value, ordinal, resident.get(key)))
-                    ordinals[key][value] = ordinal
-                    resident[key] = value
-                reads.append((index, tuple(definitions)))
-
-        # A VALUE CARRIED INTO THE BLOCK is already live when the block starts, so no read here
-        # defines it and the WAR edge against its users is not found by comparing a read with
-        # the value it replaces.  Its users must still precede that key's first refill.
-        first_read, defined = {}, defaultdict(set)
-        for read_index, definitions in reads:
-            for key, value, _ordinal, _old_value in definitions:
-                first_read.setdefault(key, read_index)
-                defined[key].add(value)
-        carried = [
-            (user, first_read[key])
-            for key, values in users.items() if key in first_read
-            for value, positions in values.items() if value not in defined[key]
-            for user in positions if user > first_read[key]
-        ]
-
-        # A REFILL OVERWRITES THE WHOLE REGISTER, so what it may not land between is the first
-        # and last user of the KEY.  Asking per value lets a folded read -- one fill delivering
-        # several tiles -- slip between two of its own tiles, each of which brackets it on only
-        # one side.
-        span_of = {key: [min(flat), max(flat)]
-                   for key, values in users.items()
-                   for flat in [[position for positions in values.values()
-                                 for position in positions]]
-                   if flat}
-        program_order_has_no_apparent_hazard = not carried and not any(
-            span[0] < read_index < span[1]
-            for read_index, definitions in reads
-            for key, _value, _ordinal, _old_value in definitions
-            for span in [span_of.get(key)]
-            if span
-        )
-
-        for user, read_index in carried:
-            add_edge(user, read_index)
-
-        define_index = {}
-        for read_index, definitions in reads:
-            for key, value, _ordinal, _old_value in definitions:
-                define_index.setdefault((key, value), read_index)
-
-        reads_by_key = defaultdict(list)
-        for read_index, definitions in reads:
-            for key, value, ordinal, old_value in definitions:
-                reads_by_key[key].append((read_index, value))
-                for user in users[key].get(value, ()):
-                    add_edge(read_index, user)
-                # AND IT OVERWRITES THE WHOLE REGISTER, so every other value still held must be
-                # read out first -- unless a later read is the one that supplies it.
-                for other, positions in users[key].items():
-                    if other == value or define_index.get((key, other), read_index) > read_index:
-                        continue
-                    for user in positions:
-                        if user > read_index:
-                            add_edge(user, read_index)
-                if old_value is not None and old_value != value:
-                    for user in users[key].get(old_value, ()):
-                        add_edge(user, read_index)
-                candidates = [
-                    (candidate_ordinal, candidate)
-                    for candidate, candidate_ordinal in ordinals[key].items()
-                    if candidate != value and users[key].get(candidate)
-                ]
-                if candidates:
-                    lower = [item for item in candidates if item[0] < ordinal]
-                    _previous_ordinal, previous = max(
-                        lower or candidates, key=lambda item: item[0])
-                    for user in users[key].get(previous, ()):
-                        add_edge(user, read_index, wrap=not lower)
-
-        for key_reads in reads_by_key.values():
-            for (left, _left_value), (right, _right_value) in zip(
-                    key_reads, key_reads[1:]):
-                add_edge(left, right)
-
-        read_definitions = dict(reads)
-        requirements = {
-            index: tuple(dict.fromkeys(values))
-            for index, values in requirements.items()
-        }
-        read_writes = {}
-        for read_index, definitions in reads:
-            writes = defaultdict(set)
-            for key, value, _ordinal, _old_value in definitions:
-                writes[key].add(value)
-            read_writes[read_index] = {
-                key: frozenset(values) for key, values in writes.items()
-            }
-
-        def entry_state():
-            state = {}
-            for key, values in users.items():
-                entering = []
-                for value, value_users in values.items():
-                    if not value_users:
-                        continue
-                    first_user = min(value_users)
-                    defining_read = define_index.get((key, value))
-                    if defining_read is None or defining_read > first_user:
-                        entering.append((first_user, value))
-                if not entering:
-                    continue
-                _first, seed = min(entering, key=lambda item: item[0])
-                descriptor = self.theta.op(key[0])
-                coverage = descriptor.trajectory.fragment_fill.coverage
-                if coverage is None:
-                    state[key] = frozenset((seed,))
-                    continue
-                seed_trip, seed_coord = seed
-                seed_carrier = geometry.coverage_carrier_of(
-                    self.theta, descriptor, coverage, dict(seed_coord))
-                state[key] = frozenset(
-                    value for _position, value in entering
-                    if value[0] == seed_trip
-                    and geometry.coverage_carrier_of(
-                        self.theta, descriptor, coverage, dict(value[1]))
-                    == seed_carrier
-                )
-            return state
-
-        def order_reads_own_values(order):
-            state = entry_state()
-            for index in order:
-                if index in read_writes:
-                    state.update(read_writes[index])
-                elif isinstance(operations[index], Compute):
-                    if any(
-                        value not in state.get(key, ())
-                        for key, value in requirements[index]
-                    ):
-                        return False
-            return True
-
-        if (
-            program_order_has_no_apparent_hazard
-            and order_reads_own_values(range(len(operations)))
-        ):
-            return None
-
-        def stateful_order():
-            """Find a value-safe order one register-fill transition at a time."""
-            all_computes = frozenset(
-                index for index, operation in enumerate(operations)
-                if isinstance(operation, Compute)
-            )
-
-            producers = defaultdict(list)
-            for read_index, writes in read_writes.items():
-                for key, values in writes.items():
-                    for value in values:
-                        producers[(key, value)].append(read_index)
-
-            def freeze(state):
-                return tuple(sorted(
-                    (key, tuple(sorted(values))) for key, values in state.items()
-                ))
-
-            def thaw(frozen):
-                return {key: frozenset(values) for key, values in frozen}
-
-            @lru_cache(maxsize=None)
-            def search(pending_reads, pending_computes, frozen_state):
-                pending_reads = frozenset(pending_reads)
-                pending_computes = frozenset(pending_computes)
-                state = thaw(frozen_state)
-                emitted = all_computes - pending_computes
-
-                prefix = []
-                while True:
-                    ready = [
-                        index for index in pending_computes
-                        if compute_predecessor.get(index) in emitted
-                        or index not in compute_predecessor
-                        if all(value in state.get(key, ())
-                               for key, value in requirements[index])
-                    ]
-                    if not ready:
-                        break
-                    index = min(ready)
-                    prefix.append(index)
-                    emitted = emitted | {index}
-                    pending_computes = pending_computes - {index}
-
-                if not pending_computes:
-                    return tuple(prefix) + tuple(sorted(pending_reads))
-
-                consumers = sorted(
-                    index for index in pending_computes
-                    if compute_predecessor.get(index) in emitted
-                    or index not in compute_predecessor
-                )
-                missing = {
-                    need
-                    for consumer in consumers
-                    for need in requirements[consumer]
-                    if need[1] not in state.get(need[0], ())
-                }
-                candidates = {
-                    read_index
-                    for need in missing
-                    for read_index in producers.get(need, ())
-                    if read_index in pending_reads
-                }
-                # Reads with identical physical writes are interchangeable in this state model.
-                # Retain one representative so restoring copies do not multiply the search.
-                by_signature = {}
-                for read_index in sorted(candidates):
-                    signature = tuple(sorted(read_writes[read_index].items()))
-                    by_signature.setdefault(signature, read_index)
-
-                branches = {}
-                for read_index in by_signature.values():
-                    trial = dict(state)
-                    clobbered = set()
-                    for key, values in read_writes[read_index].items():
-                        held = trial.get(key, frozenset())
-                        clobbered.update((key, value) for value in held - values)
-                        trial[key] = values
-
-                    restorable = 0
-                    legal = True
-                    for key, value in clobbered:
-                        if not any(index in pending_computes
-                                   for index in users[key].get(value, ())):
-                            continue
-                        restores = [
-                            index for index in producers.get((key, value), ())
-                            if index in pending_reads and index != read_index
-                        ]
-                        if not restores:
-                            legal = False
-                            break
-                        restorable += 1
-                    if not legal:
-                        continue
-
-                    newly_ready = sum(
-                        1 for index in consumers
-                        if all(value in trial.get(key, ())
-                               for key, value in requirements[index])
-                    )
-                    score = (
-                        restorable,
-                        -newly_ready,
-                        len(read_writes[read_index]),
-                        read_index,
-                    )
-                    branches.setdefault(
-                        (read_index, freeze(trial)),
-                        score,
-                    )
-
-                for (read_index, trial), _score in sorted(
-                    branches.items(), key=lambda item: item[1]
-                ):
-                    suffix = search(
-                        pending_reads - {read_index},
-                        pending_computes,
-                        trial,
-                    )
-                    if suffix is not None:
-                        return tuple(prefix) + (read_index,) + suffix
-                return None
-
-            return search(
-                frozenset(read_definitions),
-                all_computes,
-                freeze(entry_state()),
-            )
-
-        indegree = [0] * len(operations)
-        for source in range(len(operations)):
-            for target in edges[source]:
-                indegree[target] += 1
-        ready = []
-        for index, degree in enumerate(indegree):
-            if degree == 0:
-                priority = 0 if isinstance(operations[index], Movement) else 1
-                heapq.heappush(ready, (priority, index))
-        ordered = []
-        while ready:
-            _priority, index = heapq.heappop(ready)
-            ordered.append(index)
-            for target in sorted(edges[index]):
-                indegree[target] -= 1
-                if indegree[target] == 0:
-                    priority = 0 if isinstance(operations[target], Movement) else 1
-                    heapq.heappush(ready, (priority, target))
-        if len(ordered) != len(operations) and wrap_edges:
-            for source, target in wrap_edges - hard_edges:
-                edges[source].discard(target)
-            indegree = [0] * len(operations)
-            for source in range(len(operations)):
-                for target in edges[source]:
-                    indegree[target] += 1
-            ready = []
-            for index, degree in enumerate(indegree):
-                if degree == 0:
-                    priority = 0 if isinstance(operations[index], Movement) else 1
-                    heapq.heappush(ready, (priority, index))
-            ordered = []
-            while ready:
-                _priority, index = heapq.heappop(ready)
-                ordered.append(index)
-                for target in sorted(edges[index]):
-                    indegree[target] -= 1
-                    if indegree[target] == 0:
-                        priority = 0 if isinstance(operations[target], Movement) else 1
-                        heapq.heappush(ready, (priority, target))
-        if len(ordered) != len(operations):
-            ordered = list(range(len(units)))
-            while True:
-                positions = {
-                    operation_index: position
-                    for position, operation_index in enumerate(ordered)
-                }
-                deferred = False
-                for read_index, definitions in reads:
-                    read_position = positions[read_index]
-                    last_use = max(
-                        (
-                            max(positions[user] for user in value_users)
-                            for key, _value, _ordinal, _old_value in definitions
-                            for value_users in users[key].values()
-                            if value_users
-                            and min(positions[user] for user in value_users)
-                            < read_position
-                            < max(positions[user] for user in value_users)
-                        ),
-                        default=read_position,
-                    )
-                    if last_use <= read_position:
-                        continue
-                    ordered.pop(read_position)
-                    ordered.insert(last_use, read_index)
-                    deferred = True
-                    break
-                if not deferred:
-                    break
-        if not order_reads_own_values(ordered):
-            repaired = stateful_order()
-            if repaired is None:
-                raise RuntimeError(
-                    "no value-safe refill schedule for this LoopOrder and register-ring shape"
-                )
-            ordered = list(repaired)
-        return (
-            None
-            if ordered == list(range(len(units)))
-            else tuple(units[index] for index in ordered)
-        )
-
-    def build(self, *, verify=True):
-        if not isinstance(verify, bool):
-            raise TypeError("decode verification flag must be a bool")
-        iteration_tree = self._iteration_tree()
-        seed = Program(
-            tuple(self.params),
-            tuple(self.axes),
-            tuple(self.operands.values()),
-            (),
-            self.agents,
-        )
-
-        def insert_steady(program):
-            return append(program, iteration_tree)
-
-        program = compose(
-            insert_steady,
-            self._apply_inner_shifts,
-            self._apply_pipelines,
-        )(seed)
-        if self.theta.suppress_no_load_loop:
-            program = _drop_drain(program)
-        shifted = {
-            operation._identity: operation
-            for operation in operations(program)
-            if isinstance(operation, Movement)
-            and operation.op is DS_LOAD
+        retiming = {
+            operation._identity: self._retime_read(operation)
+            for operation in read_operations
         }
         suppressed = {
-            identity: self._suppressed_read(operation)
-            for identity, operation in shifted.items()
-            if self._operation_runs_ahead(operation)
+            operation._identity: self._emit_suppressed_read(operation)
+            for operation in read_operations
+            if self._runs_ahead(operation)
         }
-        if suppressed:
-            program = self._rewrite_last_drain(
-                program,
-                suppressed,
-            )
-        program = _rewrite_region(
-            program,
-            SHORT,
-            {
-                operation._identity: operation
-                for operations_for_operand in self._read_cache.values()
-                for operation in operations_for_operand
+        self._emission = ThetaOperationBundle(
+            theta=self.theta,
+            quantities=self.quantities,
+            params=tuple(self.params),
+            axes=tuple(self.axes),
+            operands=tuple(self.operands.values()),
+            agents=self.agents,
+            body=body,
+            axis_by_name=dict(self.axis_by_name),
+            operation_offsets={
+                identity: dict(offsets)
+                for identity, offsets in self.operation_offsets.items()
             },
-        )
-        program = self._simplify_short_guards(
-            program,
-            tuple(
-                operation
-                for operations_for_operand in self._read_cache.values()
-                for operation in operations_for_operand
+            operation_descriptors=dict(self.operation_operand),
+            operation_groups=dict(self.operation_groups),
+            read_operations=read_operations,
+            read_operands=tuple(self.read_operands),
+            copy_rank=dict(self.copy_rank),
+            operand_order=dict(self._operand_order),
+            copy_first=self.copy_first,
+            needs_refill_schedule=self._needs_refill_schedule,
+            read_retiming=retiming,
+            fill_reads=self._emit_fill_reads(),
+            suppressed_reads=suppressed,
+            register_inplace=frozenset(
+                operand for operand, _group in self._register_inplace
             ),
+            shared_inplace=self._shared_inplace,
         )
-        program = _hoist_region(
-            program,
-            regions=SHORT,
-            operations=tuple(
-                operation
-                for operations_for_operand in self._read_cache.values()
-                for operation in operations_for_operand
-            ),
-        )
-        program = _hoist_region(
-            program,
-            regions=SHORT,
-            operations=tuple(
-                operation for operation in operations(program)
-                if isinstance(operation, Movement)
-                and operation.op is TENSOR_LOAD
-            ),
-        )
-        fills = self._fill_reads()
-        if fills:
-            program = _append_region(program, PROLOGUE, fills)
-        program = _unroll_region(
-            program,
-            region=PROLOGUE,
-            selector=lambda operation: (
-                isinstance(operation, Movement)
-                and operation.op is DS_LOAD
-            ),
-            key=self._prefetch_order_key,
-        )
-        program = _defer_loops(
-            program,
-            regions=STEADY,
-            operations=tuple(
-                operation for operation in operations(program)
-                if isinstance(operation, Movement)
-                and operation.op is TENSOR_LOAD
-                and not any(
-                    transfer.local_tile.operand.name in self.copy_first
-                    for transfer in operation.transfers
-                )
-            ),
-        )
-        program = _unroll_runs(
-            program,
-            regions=(PROLOGUE, STEADY, DRAIN, SHORT),
-            selector=lambda operation: (
-                isinstance(operation, Movement)
-                and operation.op is TENSOR_LOAD
-            ),
-            key=self._copy_order_key,
-        )
-        steady_copies = max(1, int(geometry.ring_trip_copies(
-            self.theta,
-            self.depths,
-        )))
-        program = _repeat_steady(
-            program,
-            steady_copies,
-        )
-        program = self._unroll_half_plr_shape(program, steady_copies)
-        if self._needs_refill_schedule:
-            program = _schedule_runs(
-                program,
-                regions=(STEADY, DRAIN),
-                selector=lambda operation: (
-                    isinstance(operation, Compute)
-                    or (
-                        isinstance(operation, Movement)
-                        and operation.op is DS_LOAD
-                    )
-                ),
-                schedule=self._schedule_refill_run,
-            )
-        if not any(isinstance(node, Region) for node in walk(program)):
-            program = program.with_body(
-                (Region(STEADY), *program.body),
-                check=False,
-            )
-        if verify:
-            program.check()
-        final_reads = tuple(
-            operation for operation in operations(program)
-            if isinstance(operation, Movement)
-            and operation.op is DS_LOAD
-        )
-        read_prefetch = {
-            operation._identity: int(
-                self.schedule.want(
-                    self.operation_operand[operation._identity]
-                ) or 0
-            )
-            for operation in final_reads
-        }
-        read_advances = {
-            operation._identity: int(self._read_retiming(operation)[0])
-            for operation in final_reads
-        }
-        read_issue_bindings = {}
-        for operation in final_reads:
-            descriptor = self.operation_operand[operation._identity]
-            replacements = self._read_retiming(operation)[3]
-            read_issue_bindings[operation._identity] = tuple(
-                (
-                    self.axis_by_name[name],
-                    replacements.get(
-                        self.axis_by_name[name],
-                        Expr.axis_value(self.axis_by_name[name]),
-                    ),
-                )
-                for name in self._refill_split_axes(descriptor)
-            )
-        read_signatures = {}
-        for operation in final_reads:
-            read_signatures.setdefault(
-                operation._identity,
-                set(),
-            ).add(ThetaTargetProfile._read_signature(operation))
-        return DecodedSchedule(
-            program,
-            ThetaTargetProfile(
-                self.theta,
-                self.depths,
-                self.schedule,
-                read_prefetch,
-                read_advances,
-                read_issue_bindings,
-                {
-                    identity: frozenset(signatures)
-                    for identity, signatures in read_signatures.items()
-                },
-                frozenset(
-                    operand
-                    for operand, _group in self._register_inplace
-                ),
-                self._shared_inplace,
-                self.copy_first,
-            ),
-        )
-
+        return self._emission
 
 def decode_theta(theta, *, verify=True) -> DecodedSchedule:
     """Build a schedule, checking its Program unless the caller already did."""
 
-    return _Decoder(theta).build(verify=verify)
+    from .skeleton import LoopSkeleton
+
+    return LoopSkeleton(theta).build(verify=verify)

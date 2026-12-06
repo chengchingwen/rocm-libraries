@@ -29308,15 +29308,27 @@ class KernelWriterAssembly(KernelWriter):
     # Under wave separation B rides A's descriptor, so only the owner rewinds.
     if not self.tdmIssuesOwnLoad(kernel, tc):
       return mod
-    _meta = loopModelGirProgram(self, kernel).meta or {}
-    peel = int(_meta.get("peel_depth") or 0)
+    from .Lowering.gir.nodes import BlockRoleKind
+    prog = loopModelGirProgram(self, kernel)
+    prologue = next(
+      (
+        block for block in prog.blocks.values()
+        if block.block_role.kind is BlockRoleKind.PROLOGUE
+      ),
+      None,
+    )
+    peel = 0 if prologue is None else int(prologue.block_role.count)
     du = int(kernel["DepthU"])
     if peel < 1 or du & (du - 1):
       return mod
     # The loop runs `T - drain` trips and the prologue advanced `M`, so the descriptor sits
     # `M - drain` chunks past T whenever the drain does not absorb the whole lead -- which is the
     # whole lead when the no-load loop is suppressed. `M - T` still covers a loop cut short.
-    floor = peel - int(_meta.get("drain_steps", peel))
+    drain_steps = sum(
+      block.block_role.kind is BlockRoleKind.DRAIN
+      for block in prog.blocks.values()
+    )
+    floor = peel - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
       mod.add(SLShiftRightB32(sgpr(t.idx), hex(int(log2(du))), sgpr("SizeL"), "T = SizeL / DepthU"))

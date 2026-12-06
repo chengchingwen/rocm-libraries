@@ -68,7 +68,7 @@ def _kernel(**over):
         "numSubTiles": 2,
     }
     kernel.update(over)
-    # `_HalfPLR` is what Emit branches on; off UseLoopModel it is the request.
+    # Keep the legacy field realistic; LoopModel Emit must not consult it.
     kernel.setdefault("_HalfPLR", 0 if kernel["UseLoopModel"] else kernel["HalfPLR"])
     return kernel
 
@@ -86,10 +86,60 @@ def seam(monkeypatch):
     return emitted
 
 
-def _program(monkeypatch, meta=None, chain=("steady",)):
-    prog = type("P", (), {"meta": meta or {}})()
+def _program(
+    monkeypatch,
+    meta=None,
+    chain=("steady",),
+    *,
+    prologue="prologue",
+    drains=("drain0", "drain1"),
+    peel_depth=2,
+):
+    from tensilelite.Lowering.gir.nodes import (
+        Block,
+        BlockRole,
+        Program,
+        Return,
+    )
+
+    prog = Program(entry=prologue)
+    prog.add_block(Block(
+        prologue,
+        term=Return(),
+        block_role=BlockRole.prologue(peel_depth),
+    ))
+    for index, label in enumerate(chain):
+        prog.add_block(Block(
+            label,
+            term=Return(),
+            block_role=BlockRole.steady_copy(index, len(chain)),
+        ))
+    for index, label in enumerate(drains):
+        prog.add_block(Block(
+            label,
+            term=Return(),
+            block_role=BlockRole.drain(index),
+        ))
+    guard = (meta or {}).get("prefetch_guard")
+    if guard:
+        generation = int(guard["gen"])
+        prog.add_block(Block(
+            guard["block"],
+            term=Return(),
+            block_role=BlockRole.prefetch_peel(generation),
+        ))
+        if guard.get("skip"):
+            prog.add_block(Block(
+                guard["skip"],
+                term=Return(),
+                block_role=BlockRole.prefetch_skip(generation),
+            ))
+        prog.add_block(Block(
+            guard["join"],
+            term=Return(),
+            block_role=BlockRole.join(generation),
+        ))
     monkeypatch.setattr(Emit, "loopModelGirProgram", lambda writer, kernel: prog)
-    monkeypatch.setattr(Emit, "steady_chain", lambda p: list(chain))
     return prog
 
 
@@ -101,9 +151,10 @@ def test_steady_blocks_is_the_programs_chain(monkeypatch):
     assert Emit.loopModelSteadyBlocks(_Writer(), _kernel()) == ["a", "b"]
 
 
-def test_steady_phase_falls_back_to_steady_on_an_empty_chain(monkeypatch):
+def test_steady_phase_rejects_a_program_without_a_steady_role(monkeypatch):
     _program(monkeypatch, chain=())
-    assert Emit.loopModelSteadyPhase(_Writer(), _kernel(), 0) == "steady"
+    with pytest.raises(RuntimeError, match="no STEADY_COPY block"):
+        Emit.loopModelSteadyPhase(_Writer(), _kernel(), 0)
 
 
 @pytest.mark.parametrize("loopCopy", [0, 1, 7])
@@ -126,6 +177,31 @@ def test_steady_phase_rejects_a_copy_the_chain_has_no_block_for(monkeypatch, loo
         Emit.loopModelSteadyPhase(_Writer(), _kernel(), loopCopy)
 
 
+def test_scaffold_stage_routing_uses_roles_with_opaque_block_ids(monkeypatch, seam):
+    _program(
+        monkeypatch,
+        chain=("node_s",),
+        prologue="node_p",
+        drains=("node_d0", "node_d1"),
+    )
+    writer = _Writer(numItersPLR=0)
+
+    Emit.loopModelPrologue(
+        writer, _kernel(), None, None, _Module(), {}, {})
+    Emit.loopModelSteadyIter(
+        writer, _kernel(LoopIters=1), None, None, _Module(), _Module(),
+        0, "w", "s")
+    Emit.loopModelDrainIter(
+        writer, _kernel(LoopIters=1, PrefetchGlobalRead=9),
+        None, None, _Module(), _Module(), 0, "w", "s", 0)
+
+    assert [phase for phase, _kinds, _swap in seam] == [
+        "node_p",
+        "node_s",
+        "node_d1",
+    ]
+
+
 # --- _prologueGuardLadder -------------------------------------------------
 
 
@@ -141,10 +217,11 @@ def test_guard_ladder_brackets_the_block_and_joins_after_every_close(monkeypatch
     writer = _Writer()
     module = _Module()
 
-    Emit._prologueGuardLadder(writer, _kernel(PrefetchGlobalRead=2), None, None, module)
+    Emit._prologueGuardLadder(
+        writer, _kernel(PrefetchGlobalRead=9), None, None, module)
 
     assert [p for p, _k, _s in seam] == ["g", "j"]
-    # One open, then one close per prefetch index 0..PGR inclusive.
+    # The PROLOGUE role owns peel depth 2; the legacy kernel PGR value is ignored.
     assert writer.calls == [("open", 1), ("close", 0), ("close", 1), ("close", 2)]
     assert module.added == ["open1", "emit:g", "close0", "close1", "close2", "emit:j"]
 
@@ -158,33 +235,6 @@ def test_guard_ladder_emits_the_skip_block_after_the_single_trip_close(monkeypat
 
     assert [p for p, _k, _s in seam] == ["g", "sk", "j"]
     assert module.added.index("emit:sk") == module.added.index("close1") + 1
-
-
-# --- loopModelPrologueCopies ----------------------------------------------
-
-
-def test_prologue_copies_moves_only_the_global_fill_under_half_plr(monkeypatch, seam):
-    _program(monkeypatch, meta={})
-    module = _Module()
-
-    Emit.loopModelPrologueCopies(_Writer(), _kernel(_HalfPLR=1), None, None, module)
-
-    assert seam == [("prologue", Emit.PROLOGUE_MOVEMENT, False)]
-
-
-@pytest.mark.parametrize(
-    "kernel",
-    [
-        _kernel(HalfPLR=0),                       # every other shape keeps one site
-        _kernel(HalfPLR=1, UseLoopModel=False),   # legacy path is untouched
-        _kernel(HalfPLR=1),                       # asked for under ULM: spent on the dials
-    ],
-)
-def test_prologue_copies_is_inert_off_the_half_plr_path(monkeypatch, seam, kernel):
-    _program(monkeypatch, meta={})
-    module = _Module()
-    Emit.loopModelPrologueCopies(_Writer(), kernel, None, None, module)
-    assert seam == [] and module.added == []
 
 
 # --- loopModelPrologue ----------------------------------------------------
@@ -203,13 +253,14 @@ def test_prologue_emits_the_whole_block_and_the_ladder_without_half_plr(monkeypa
     assert all(m.count() == 0 for m in pack.values())
 
 
-def test_prologue_emits_only_the_fill_when_half_plr_took_the_copies_early(monkeypatch, seam):
+def test_prologue_routing_does_not_read_legacy_half_plr_state(monkeypatch, seam):
     _program(monkeypatch, meta={"prefetch_guard": {"gen": 1, "block": "g", "join": "j"}})
     module, pack, packPre = _Module(), {}, {}
 
     Emit.loopModelPrologue(_Writer(), _kernel(_HalfPLR=1), None, None, module, pack, packPre)
 
-    assert seam == [("prologue", Emit.PROLOGUE_FILL, False)], "the ladder went with the copies"
+    assert [phase for phase, _kinds, _swap in seam] == ["prologue", "g", "j"]
+    assert seam[0][1] is None
 
 
 def test_prologue_advances_the_subtile_index_modulo_the_count(monkeypatch, seam):

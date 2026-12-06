@@ -6,23 +6,22 @@ EarlyExitPass (G1/G3) -- give the CFG the `T < M` entries the scaffold actually 
 
 from __future__ import annotations
 
-from ..nodes import CondGoto, CondChain, Pred, Bound
-from ..nodes import terminator_targets
+from dataclasses import replace
+
+from ..nodes import BlockRoleKind, CondGoto, CondChain, Pred, Bound, blocks_for_role
 from .base import Pass
 
 
 def _drain_chain(prog):
     """The drain block LABELS in step order, or () when there is no chain to enter partway into.
 
-    Keyed on `Block.phase`, the structural fact, never on the label: a Program may label its blocks
-    anything (the hand-built test fixtures use `d0`/`d1`), and the phase is what says "this is drain
-    step k" -- the same rule the rest of this package follows for the tail region."""
-    steps = {}
-    for lab, blk in prog.blocks.items():
-        ph = getattr(blk, "phase", "") or ""
-        if ph.startswith("drain") and ph[5:].isdigit():
-            steps[int(ph[5:])] = lab
-    return tuple(steps[k] for k in sorted(steps))
+    A Program may label its blocks anything (hand-built fixtures use
+    ``d0``/``d1``); ``BlockRole(DRAIN, index)`` owns the ordering.
+    """
+    return tuple(
+        block.label
+        for block in blocks_for_role(prog, BlockRoleKind.DRAIN)
+    )
 
 
 class EarlyExitPass(Pass):
@@ -45,31 +44,21 @@ class EarlyExitPass(Pass):
             arms = tuple((Pred(lhs=t.pred.lhs, op="==", rhs=Bound(const=k)), drains[M - k])
                          for k in range(1, M))
             arms += ((t.pred, t.t_target),)
+            drain_meaning = prog.edge_semantics.get((lab, drains[0]))
+            if drain_meaning is None:
+                raise RuntimeError(
+                    f"early exit: missing semantics for {lab}->{drains[0]}"
+                )
+            for predicate, target in arms[:-1]:
+                prog.edge_semantics[(lab, target)] = replace(
+                    drain_meaning,
+                    pred=predicate,
+                )
             blk.term = CondChain(arms=arms, default=drains[0])
-            blk.succs = tuple(tgt for _p, tgt in arms) + (drains[0],)
-            # ONE RULE, STATED BY THE FOLD: every edge from this guard lands in the arm's frame.
-            head = prog.blocks[drains[0]]
-            base = head.path_chunk_base.get(lab, head.chunk_base)
-            # A unit the peel left behind is behind it on EVERY arm out of this guard, so its
-            # skew travels with the base; giving the arms different skews would make them
-            # disagree about the one value the guard may leave.
-            skew = head.path_unit_skew.get(lab, {})
-            for k in range(1, M):
-                prog.blocks[drains[M - k]].path_chunk_base[lab] = base
-                if skew:
-                    prog.blocks[drains[M - k]].path_unit_skew[lab] = dict(skew)
             changed = True
         if not changed:
             return
-        # preds are a DECLARED fact (G-TERM): recompute from the rewritten terminators.
-        computed = {l: set() for l in prog.blocks}
-        for l, b in prog.blocks.items():
-            for tgt in terminator_targets(b.term):
-                if tgt in prog.blocks:
-                    computed[tgt].add(l)
-        for l, b in prog.blocks.items():
-            if b.preds or computed[l]:
-                b.preds = tuple(sorted(computed[l]))
-        prog.bump()
+        from ..edge_state import rederive_edge_state
+        rederive_edge_state(prog)
 
 

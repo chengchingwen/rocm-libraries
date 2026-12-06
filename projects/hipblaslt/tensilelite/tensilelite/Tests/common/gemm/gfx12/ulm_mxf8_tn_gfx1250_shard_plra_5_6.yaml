@@ -1,0 +1,108 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+#
+# SHARD plra_5_6 of ulm_mxf8_tn_gfx1250.yaml (PrefetchLocalReadA=[5, 6]).
+# The mxf8 TN block of ulm_gfx1250.yaml with the eleven per-operand dials swept.
+#
+# ONE block, so the ForkParameters below are a CROSS PRODUCT: every combination of
+# PrefetchLocalRead{A,B}, VgprGroup{A,B}, VgprAlloc{A,B}, WmmaInnerOrder, WmmaOuterOrder and
+# WmmaFactor{M,N,K}, TDMSplit{A,B} and TDMFuse is enumerated together, not one family at a
+# time.
+# The runtime gate also fixes WmmaOuterOrder to materialize exact 38,880-candidate units;
+# the characterization test certifies their exhaustive partition.
+# scripts/ulm_mxf8_gate.py materializes any unit by stable numeric index.
+#
+# The register dials are STATED, not left at -1: an explicit VgprAlloc turns off the adapter's
+# ring clamp and displaces the ClusterLocalRead derivation, so a shape that is clean when derived
+# need not be clean when asked for.  -1 is in each list so the derived path is covered too.
+#
+# The only outcomes allowed are a kernel, a rejection that names its reason, or a VgprAlloc
+# under/over-allocation.  Anything else is a defect.
+TestParameters:
+  marks: [skip-gfx900, skip-gfx906, skip-gfx908, skip-gfx90a, skip-gfx940, skip-gfx941, skip-gfx942, skip-gfx950, skip-gfx1010, skip-gfx1011, skip-gfx1012, skip-gfx1030, skip-gfx1100, skip-gfx1101, skip-gfx1102, skip-gfx1200, skip-gfx1201] # not supported by arch
+GlobalParameters:
+  PrintSolutionRejectionReason: True
+  SyncsPerBenchmark: 0
+  NumElementsToValidate: -1
+  KernelTime: False
+  BoundsCheck: 0
+  ValidationMaxToPrint: 4
+  ValidationPrintValids: False
+  PruneSparseMode: 0
+  DataInitTypeA: 3
+  DataInitTypeB: 3
+  DataInitTypeD: 2
+  DataInitTypeAlpha: 1
+  DataInitTypeBeta: 0
+  NumWarmups: 0
+  EnqueuesPerSync: 1
+  PrintWinnersOnly: False
+  Architecture: gfx1250
+  KeepBuildTmp: False
+  PrintLevel: 2
+  CodeObjectVersion: "4"
+  LoopModelIRVerify: True
+
+BenchmarkProblems:
+
+  # mxf8 TN
+  -
+    -
+      OperationType: GEMM
+      DataType: F8
+      DestDataType: s
+      ComputeDataType: s
+      HighPrecisionAccumulate: True
+      MXBlockA: 32
+      MXBlockB: 32
+      DataTypeMXSA: e8
+      DataTypeMXSB: e8
+      TransposeA: True
+      TransposeB: False
+      UseBeta: True
+      Batched: True
+
+    - InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 128, 1,  1,  4, 4,  2, 2]
+        - DepthU: [256]
+        - WavefrontSize: [32]
+        - UseLoopModel: [true]
+        - UseSubtileImpl: [false]
+        - TDMInst: [3]
+        - TDMIterateMode: [-1]
+        - LDSTrInst: [false]
+        - LDSSegmentInterleave: [0]
+        - SourceSwap: [false]
+        - ExpandPointerSwap: [false]
+        - StaggerU: [0]
+        - PrefetchGlobalRead: [2]
+        - PrefetchLocalRead: [1]
+        - ScheduleIterAlg: [0, 4]
+        - VectorWidthA: [-1]
+        - VectorWidthB: [-1]
+        - TDMSplitA: [0, 1, 2]
+        - TDMSplitB: [0, 1, 2]
+        - TDMFuse: [0, 1, 2, 3, 4]
+        # --- the dials, crossed ---
+        - PrefetchLocalReadA: [5, 6]
+        - PrefetchLocalReadB: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        - VgprGroupA: [-1, 1, 2, 4]
+        - VgprGroupB: [-1, 1, 2, 4]
+        - VgprAllocA: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        - VgprAllocB: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaOuterOrder: [-1, 0, 1, 2, 3]
+        - WmmaFactorM: [-1, 2, 4]
+        - WmmaFactorN: [-1, 2, 4]
+        - WmmaFactorK: [-1, 2, 4]
+      BenchmarkForkParameters:
+      JoinParameters:
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: [256, 256, 1, 1024]
+          - Exact: [257, 129, 1, 416]

@@ -3,5 +3,6 @@
 """GEMM dataflow IR."""
 
 from .verify_dataflow import check_plan
+from .edge_state import rederive_edge_state
 
-__all__ = ["check_plan"]
+__all__ = ["check_plan", "rederive_edge_state"]

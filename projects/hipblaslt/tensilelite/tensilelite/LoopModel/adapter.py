@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from itertools import product as _product
 from math import gcd as _gcd
 
-from . import traversal as geometry
+from . import geometry
 from .loopir import DS_LOAD, REGISTER, SHARED, Axis, Effect, Expr
 from .theta import (AgentAssignment, AgentAxisAssignment, Fragment, Global,
                     RegionLayout, Shared, Trajectory, Operand, Theta, group_labels)
-from .traversal import readahead_level
+from .geometry import readahead_level
 from ..Components import TDMSplit as _tdm_split
 from ..Components.LoopModel import Order
 from ..Components.TDMFuse import liveGroups, tdmWavePartition, tdmWaveSeparated
