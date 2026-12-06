@@ -63,6 +63,8 @@ def _gen_name(prog, gen):
 def _predicate_text(predicate):
     if predicate is None:
         return "-"
+    if isinstance(predicate, tuple):
+        return " and ".join(_predicate_text(term) for term in predicate)
     render = getattr(predicate, "render", None)
     return render() if callable(render) else repr(predicate)
 
@@ -107,13 +109,8 @@ def _edge_state_lines(prog):
             f"axes={axes or '-'} flags={flags or '-'}"
         )
         attrs = prog.edge_attrs[edge]
-        for key, gen in sorted(
-            prog.gens.items(), key=lambda item: item[1].id
-        ):
-            binding = meaning.phase_bind.get(
-                gen,
-                meaning.phase_bind.get(key),
-            )
+        for gen in sorted(prog.gens.values(), key=lambda gen: gen.id):
+            binding = meaning.phase_bind.get(gen)
             lines.append(
                 f"    {_gen_name(prog, gen)}: "
                 f"semantic={_binding_text(binding)} "

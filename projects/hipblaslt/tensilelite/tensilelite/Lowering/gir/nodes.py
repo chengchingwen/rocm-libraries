@@ -244,6 +244,15 @@ class Pred:
     def render(self) -> str:
         return f"{self.lhs} {self.op} {self.rhs.render()}"
 
+    def negated(self) -> "Pred":
+        """The complement predicate (the fall-through arm of a branch on ``self``)."""
+        return Pred(self.lhs, _NEGATED_OP[self.op], self.rhs)
+
+
+_NEGATED_OP = {
+    ">=": "<", "<": ">=", ">": "<=", "<=": ">", "==": "!=", "!=": "==",
+}
+
 
 @dataclass(frozen=True)
 class Goto:

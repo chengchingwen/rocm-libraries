@@ -22,17 +22,14 @@ from ..LoopModel.loopir import (
     Let,
     Loop,
     Movement,
-    Not,
     Region,
     TENSOR_LOAD,
     occurrences,
 )
-from .gir.edge_state import (
-    Absolute as _Absolute,
-    EdgeSemantics as _EdgeSemantics,
-    Relative as _Relative,
+from .loopir_to_gir import (
+    BlockBinding as _BlockBinding,
+    CfgBuilder,
     allocate_gens as _allocate_gens,
-    rederive_edge_state as _rederive_edge_state,
 )
 from .gir.nodes import (
     Block,
@@ -47,7 +44,6 @@ from .gir.nodes import (
     Return,
     Trips,
     counted_back_edge,
-    terminator_targets,
 )
 
 
@@ -131,61 +127,21 @@ def _role(tag, index=0, count=1):
     return BlockRole(BlockRoleKind.OTHER)
 
 
-def _bind_all(gens, binding):
-    return {gen: binding for gen in gens.values()}
+def _constant_value(expression):
+    """A LoopIR expression evaluated with every free parameter at zero.
 
-
-def _constant_difference(left, right):
-    difference = left - right
-    environment = {
-        parameter: 0 for parameter in difference.free_params()
-    }
-    value = difference.evaluate(environment)
+    Phase differences between two bodies of one pipeline are parameter
+    independent, so this is exact for them; it is how a ``Let``-bound axis
+    value becomes the integer an edge carries.
+    """
+    value = expression.evaluate(
+        {parameter: 0 for parameter in expression.free_params()}
+    )
     if not isinstance(value, int):
         raise RuntimeError(
-            f"non-integral LoopIR phase difference: {difference.render()}"
+            f"non-integral LoopIR phase value: {expression.render()}"
         )
     return int(value)
-
-
-class CfgBuilder:
-    """Build blocks and complete canonical edge state."""
-
-    def __init__(self, gens):
-        self.program = Program()
-        self.program.gens = dict(gens)
-        self.gens = gens
-        self._semantics = {}
-
-    def add(self, block):
-        if block.block_role is None:
-            block.block_role = BlockRole()
-        self.program.add_block(block)
-        return block
-
-    def edge(self, source, target, semantics=None):
-        key = (source, target)
-        if key in self._semantics:
-            raise RuntimeError(f"duplicate edge semantics for {source}->{target}")
-        self._semantics[key] = semantics or _EdgeSemantics()
-
-    def finish(self):
-        # Body projection may discover profile-less or dynamically indexed
-        # regions through Ref construction.
-        self.program.gens = dict(self.gens)
-        actual = set()
-        for label, block in self.program.blocks.items():
-            targets = tuple(terminator_targets(block.term))
-            for target in targets:
-                actual.add((label, target))
-                self._semantics.setdefault((label, target), _EdgeSemantics())
-        stale = set(self._semantics) - actual
-        if stale:
-            raise RuntimeError(f"edge semantics name non-CFG edges: {sorted(stale)}")
-        self.program.edge_semantics = dict(self._semantics)
-        _rederive_edge_state(self.program)
-
-        return self.program
 
 
 _PATTERN_REGISTRY = []
@@ -292,9 +248,9 @@ def _explicit_pipeline_depth(program):
 
 
 def _term_predicate(parts, variable, sub):
-    # EdgeSemantics retains the authored outer Cond exactly.  The physical
-    # scaffold branch is the counted-loop entrance: equality enters drain
-    # directly, so the taken edge is strictly greater than the peel depth.
+    # The physical scaffold branch for the authored outer Cond is the
+    # counted-loop entrance: equality enters drain directly, so the taken edge
+    # is strictly greater than the peel depth.
     return Pred(variable or "T", ">", Bound(const=int(sub)))
 
 
@@ -605,41 +561,23 @@ class PipelinePhases(CfgPattern):
             )
         else:
             prologue_term = Goto(false_target)
-        builder.add(Block(
-            phase="prologue",
-            block_role=BlockRole.prologue(peel_depth),
-            body=[
-                Mark("phase_boundary", {"phase": "prologue"}),
-                *prologue,
-            ],
-            term=prologue_term,
-        ))
-        if isinstance(prologue_term, CondGoto):
-            builder.edge(
-                "prologue",
-                prologue_term.t_target,
-                _EdgeSemantics(
-                    pred=parts.guard.pred,
-                    phase_bind=_bind_all(gens, _Absolute(0)),
-                ),
-            )
-            builder.edge(
-                "prologue",
-                prologue_term.f_target,
-                _EdgeSemantics(
-                    pred=Not(parts.guard.pred),
-                    phase_bind=_bind_all(gens, _Absolute(0)),
-                    exit=True,
-                ),
-            )
-        else:
-            builder.edge(
-                "prologue",
-                prologue_term.target,
-                _EdgeSemantics(
-                    phase_bind=_bind_all(gens, _Absolute(0))
-                ),
-            )
+        # Each block is stated with the LoopIR binding its body was lowered
+        # under; every edge between them is derived in ``builder.finish()``.
+        builder.add(
+            Block(
+                phase="prologue",
+                block_role=BlockRole.prologue(peel_depth),
+                body=[
+                    Mark("phase_boundary", {"phase": "prologue"}),
+                    *prologue,
+                ],
+                term=prologue_term,
+            ),
+            _BlockBinding(
+                absolute=True,
+                handoff=_constant_value(steady_loop.lo),
+            ),
+        )
 
         for index, (label, body) in enumerate(
             zip(steady_labels, steady_bodies)
@@ -653,59 +591,23 @@ class PipelinePhases(CfgPattern):
                 )
             else:
                 term = Goto(steady_labels[index + 1])
-            builder.add(Block(
-                phase=label,
-                block_role=BlockRole.steady_copy(index, copy_count),
-                body=[
-                    Mark("phase_boundary", {"phase": label}),
-                    *body,
-                ],
-                term=term,
-            ))
-            if last:
-                latch_bind = _bind_all(
-                    gens,
-                    _Relative(steady_loop.axis, copy_count),
-                )
-                builder.edge(
-                    label,
-                    steady_labels[0],
-                    _EdgeSemantics(
-                        pred=steady_loop.hi - steady_loop.lo,
-                        carried_axes=(steady_loop.axis,),
-                        phase_bind=latch_bind,
-                        latch=True,
-                    ),
-                )
-                exit_bind = _bind_all(
-                    gens,
-                    _Relative(
-                        steady_loop.axis,
-                        copy_count,
-                    ),
-                )
-                builder.edge(
-                    label,
-                    exit_target,
-                    _EdgeSemantics(
-                        pred=Not(steady_loop.hi - steady_loop.lo > 0),
-                        carried_axes=(steady_loop.axis,),
-                        phase_bind=exit_bind,
-                        exit=True,
-                    ),
-                )
-            else:
-                builder.edge(
-                    label,
-                    steady_labels[index + 1],
-                    _EdgeSemantics(
-                        carried_axes=(copy_axis,),
-                        phase_bind=_bind_all(
-                            gens,
-                            _Relative(copy_axis, 1),
-                        ),
-                    ),
-                )
+            builder.add(
+                Block(
+                    phase=label,
+                    block_role=BlockRole.steady_copy(index, copy_count),
+                    body=[
+                        Mark("phase_boundary", {"phase": label}),
+                        *body,
+                    ],
+                    term=term,
+                ),
+                _BlockBinding(
+                    axis=copy_axis,
+                    value=copy_bindings[index].get(copy_axis, 0),
+                    loop_axis=steady_loop.axis if last else None,
+                    span=copy_count if last else 0,
+                ),
+            )
 
         for index, (label, body) in enumerate(
             zip(drain_labels, drain_bodies)
@@ -715,36 +617,24 @@ class PipelinePhases(CfgPattern):
                 if index + 1 < len(drain_labels)
                 else "end"
             )
-            builder.add(Block(
-                phase=label,
-                block_role=BlockRole.drain(index),
-                body=[
-                    Mark("phase_boundary", {"phase": label}),
-                    *body,
-                ],
-                term=Goto(target),
-            ))
-            if index + 1 < len(drain_steps):
-                axis = drain_steps[index].axis
-                builder.edge(
-                    label,
-                    target,
-                    _EdgeSemantics(
-                        carried_axes=(axis,),
-                        phase_bind=_bind_all(
-                            gens,
-                            _Relative(
-                                axis,
-                                _constant_difference(
-                                    drain_steps[index + 1].value,
-                                    drain_steps[index].value,
-                                ),
-                            ),
-                        ),
-                    ),
-                )
-            else:
-                builder.edge(label, target, _EdgeSemantics())
+            step = drain_steps[index] if index < len(drain_steps) else None
+            builder.add(
+                Block(
+                    phase=label,
+                    block_role=BlockRole.drain(index),
+                    body=[
+                        Mark("phase_boundary", {"phase": label}),
+                        *body,
+                    ],
+                    term=Goto(target),
+                ),
+                _BlockBinding()
+                if step is None
+                else _BlockBinding(
+                    axis=step.axis,
+                    value=_constant_value(step.value),
+                ),
+            )
 
         for index, (label, body) in enumerate(
             zip(short_labels, short_bodies)
@@ -754,25 +644,20 @@ class PipelinePhases(CfgPattern):
                 if index + 1 < len(short_labels)
                 else "end"
             )
-            builder.add(Block(
-                phase=label,
-                block_role=BlockRole.short(index),
-                body=[
-                    Mark("phase_boundary", {"phase": label}),
-                    *body,
-                ],
-                term=Goto(target),
-                model_only=True,
-            ))
-            builder.edge(
-                label,
-                target,
-                _EdgeSemantics(
-                    phase_bind=_bind_all(
-                        gens,
-                        _Absolute(index + 1),
-                    ),
+            builder.add(
+                Block(
+                    phase=label,
+                    block_role=BlockRole.short(index),
+                    body=[
+                        Mark("phase_boundary", {"phase": label}),
+                        *body,
+                    ],
+                    term=Goto(target),
+                    model_only=True,
                 ),
+                # A SHORT body is the Loop body at a fixed trip: it ends one
+                # chunk past the trip it was lowered at.
+                _BlockBinding(absolute=True, handoff=index + 1),
             )
 
         gir = builder.finish()
@@ -848,45 +733,25 @@ class LinearPhase(CfgPattern):
                 )
             else:
                 term = Goto(next_label) if next_label else Return()
-            builder.add(Block(
-                phase=label,
-                block_role=_role(tag),
-                body=converted,
-                term=term,
-            ))
-            if isinstance(term, CondGoto):
-                bind = _bind_all(
-                    gens,
-                    _Relative(symbolic[0].axis, 1),
-                )
-                builder.edge(
-                    label,
-                    term.t_target,
-                    _EdgeSemantics(
-                        pred=symbolic[0].hi - symbolic[0].lo,
-                        carried_axes=(symbolic[0].axis,),
-                        phase_bind=bind,
-                        latch=True,
-                    ),
-                )
-                builder.edge(
-                    label,
-                    term.f_target,
-                    _EdgeSemantics(
-                        carried_axes=(symbolic[0].axis,),
-                        phase_bind=bind,
-                        exit=True,
-                    ),
-                )
-                if next_label is None:
-                    builder.add(Block(
-                        phase=exit_label,
-                        block_role=BlockRole(),
-                        body=[],
-                        term=Return(),
-                    ))
-            elif isinstance(term, Goto):
-                builder.edge(label, term.target, _EdgeSemantics())
+            builder.add(
+                Block(
+                    phase=label,
+                    block_role=_role(tag),
+                    body=converted,
+                    term=term,
+                ),
+                _BlockBinding(
+                    loop_axis=symbolic[0].axis if symbolic else None,
+                    span=1 if symbolic else 0,
+                ),
+            )
+            if symbolic and next_label is None:
+                builder.add(Block(
+                    phase=exit_label,
+                    block_role=BlockRole(),
+                    body=[],
+                    term=Return(),
+                ))
         gir = builder.finish()
         if profile is not None:
             gir.meta.update(profile.as_meta())

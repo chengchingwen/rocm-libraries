@@ -11,6 +11,7 @@ from __future__ import annotations
 import itertools
 
 from dataclasses import dataclass, replace
+from typing import Mapping, Optional
 
 from ..LoopModel.loopir import (
     DRAIN,
@@ -36,8 +37,15 @@ from ..LoopModel.loopir import (
     operations,
     required_dependences,
 )
+from .gir.edge_state import (
+    Absolute,
+    EdgeSemantics,
+    Relative,
+    rederive_edge_state,
+)
 from .gir.nodes import (
     Block,
+    BlockRole,
     BlockRoleKind,
     Bound,
     CondGoto,
@@ -57,6 +65,7 @@ from .gir.nodes import (
     Tile,
     Trips,
     covered_coords,
+    terminator_targets,
 )
 from .gir.render import gir_counts, render_gir
 
@@ -1278,6 +1287,200 @@ def _convert_body(
             )
         )
     return converted, symbolic
+
+
+# ---------------------------------------------------------------------------
+# CFG construction and LoopIR -> GIR edge projection
+#
+# The only place that knows how a LoopIR ``Let``/``Loop`` body turns into the
+# phase a GIR edge carries.  A pattern records, per block it emits, the
+# BlockBinding that body was lowered under; ``CfgBuilder.finish`` projects
+# every CFG edge of the finished program into an ``EdgeSemantics`` phase bind.
+# Nothing here is stored on the GIR: it keeps the projected per-edge state
+# only, and ``gir.cfg_edit`` maintains it when scaffold passes edit the CFG.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BlockBinding:
+    """The LoopIR binding a block body was lowered under.
+
+    Every field is read off the authored ``Let``/``Loop`` that produced the
+    block:
+
+    ``axis`` / ``value``
+        the axis a ``Let`` (a ``_steady_copy`` copy, a drain peel) bound for
+        this body, and its evaluated value.  ``None`` when no axis is bound.
+    ``absolute``
+        the body is a peeled/prologue/short body: its phases are fixed points,
+        not loop-carried.  ``handoff`` is the generation it hands to its
+        successors.
+    ``loop_axis`` / ``span``
+        set only on the last body of a counted ``Loop``: that loop's axis, and
+        how many consecutive bodies one trip covers.  Leaving this body (back
+        to the header or out of the loop) advances the axis by ``span``.
+    """
+
+    axis: object = None
+    value: int = 0
+    absolute: bool = False
+    handoff: int = 0
+    loop_axis: object = None
+    span: int = 0
+
+
+def allocate_gens(program, profile) -> dict:
+    """Allocate one Gen per (operand, region) with a shared ring from profile.
+
+    Pattern-independent; A and B may differ in ``ring`` (decoupled PGR / LDSBuffer).
+    """
+    gens = {}
+    next_id = 0
+    operands = getattr(program, "operands", ()) or ()
+    metadata = (
+        profile.as_meta()
+        if profile is not None and hasattr(profile, "as_meta")
+        else {}
+    )
+    region_counts = metadata.get("operand_regions", {}) or {}
+    for op in operands:
+        name = getattr(op, "name", op)
+        if getattr(op, "is_output", False):
+            continue
+        ring = 0
+        if profile is not None and hasattr(profile, "shared_ring"):
+            try:
+                ring = int(profile.shared_ring(name) or 0)
+            except Exception:
+                ring = 0
+        elif profile is not None and hasattr(profile, "depths"):
+            shared = getattr(profile.depths, "shared", None)
+            if callable(shared):
+                try:
+                    val = shared(name)
+                    if val is not None:
+                        ring = int(val)
+                except Exception:
+                    pass
+        if ring <= 0:
+            continue
+        regions = max(1, int(region_counts.get(name, 1)))
+        for region in range(regions):
+            gens[(name, region)] = Gen(id=next_id, ring=ring)
+            next_id += 1
+    return gens
+
+
+def _same_axis(left, right) -> bool:
+    if left is None or right is None:
+        return False
+    return left is right or getattr(left, "name", left) == getattr(
+        right, "name", right
+    )
+
+
+def project_edge(
+    source: Optional[BlockBinding],
+    target: Optional[BlockBinding],
+    gens: Mapping,
+) -> EdgeSemantics:
+    """Pure projection of one CFG edge from its endpoint LoopIR bindings.
+
+    The phase carried across an edge is decided by the *source* body's
+    structure, never by which edge it is:
+
+    * an absolute (peeled) source hands its ``handoff`` generation over:
+      ``Absolute(handoff)``;
+    * the last body of a counted loop advances the loop axis by its ``span``
+      whether the edge goes back to the header or out of the loop:
+      ``Relative(loop_axis, span)``;
+    * a body followed by another body bound on the *same* axis advances by the
+      difference of the two bound values: ``Relative(axis, Δvalue)``;
+    * anything else (no binding on either side) transfers nothing.
+
+    Every gen is driven by the same LoopIR axis, so one bind is projected per
+    gen from that shared binding.  The structural fields (``pred``, ``latch``,
+    ``exit``) are left for ``rederive_edge_state`` to fill from the CFG.
+    """
+
+    bind = None
+    axes = ()
+    if source is not None:
+        if source.absolute:
+            bind = Absolute(int(source.handoff))
+        elif source.span:
+            bind = Relative(source.loop_axis, int(source.span))
+            axes = (source.loop_axis,)
+        elif (
+            target is not None
+            and _same_axis(source.axis, target.axis)
+        ):
+            bind = Relative(
+                source.axis, int(target.value) - int(source.value)
+            )
+            axes = (source.axis,)
+    return EdgeSemantics(
+        carried_axes=axes,
+        phase_bind={} if bind is None else {gen: bind for gen in gens.values()},
+    )
+
+
+def project_edges(prog, bindings: Mapping[str, BlockBinding]) -> dict:
+    """``{(src, dst): EdgeSemantics}`` for every CFG edge of ``prog``.
+
+    ``bindings`` maps each block label to the binding its body was lowered
+    under; a block without one (and the implicit ``end`` sink) binds nothing.
+    """
+    gens = getattr(prog, "gens", None) or {}
+    semantics = {}
+    for label, block in prog.blocks.items():
+        for target in terminator_targets(block.term):
+            key = (label, target)
+            if key in semantics:
+                raise RuntimeError(f"duplicate CFG edge {label}->{target}")
+            semantics[key] = project_edge(
+                bindings.get(label), bindings.get(target), gens
+            )
+    return semantics
+
+
+def attach_edge_state(prog, bindings: Mapping[str, BlockBinding]):
+    """Install the projected binds on a freshly lowered ``prog`` and derive
+    the rest of its edge state; the lowering-side entry into ``gir.edge_state``."""
+    prog.edge_semantics = project_edges(prog, bindings)
+    rederive_edge_state(prog)
+    return prog
+
+
+class CfgBuilder:
+    """Build blocks from LoopIR bodies; never state edge semantics.
+
+    A pattern states, per block, the LoopIR binding its body was lowered under
+    (a ``BlockBinding``, kept here on the lowering side) and a terminator built
+    from the authored ``Cond`` / ``Loop``.  :meth:`finish` hands the bindings
+    to :func:`attach_edge_state`, which projects every edge's phase bind from
+    its two endpoint bindings and derives the rest from the CFG.  The GIR
+    never sees a binding.
+    """
+
+    def __init__(self, gens):
+        self.program = Program()
+        self.program.gens = dict(gens)
+        self.gens = gens
+        self._bindings = {}
+
+    def add(self, block, binding=None):
+        if block.block_role is None:
+            block.block_role = BlockRole()
+        self.program.add_block(block)
+        self._bindings[block.phase] = binding or BlockBinding()
+        return block
+
+    def finish(self):
+        # Body projection may discover profile-less or dynamically indexed
+        # regions through Ref construction.
+        self.program.gens = dict(self.gens)
+        return attach_edge_state(self.program, self._bindings)
 
 
 def lower_to_gir(

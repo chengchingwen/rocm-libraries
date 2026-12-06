@@ -1,11 +1,18 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""LoopIR-projected edge semantics and derived per-Gen edge transfers."""
+"""Per-edge GIR state: projected phase binds and derived per-Gen transfers.
+
+The GIR knows nothing of LoopIR.  Lowering (``Lowering.loopir_to_gir``)
+projects each edge's ``phase_bind`` once; ``gir.cfg_edit`` carries those binds
+across CFG edits; and :func:`rederive_edge_state` derives everything else --
+arm predicates, latch and loop-exit flags, per-Gen ``EdgeAttr``, phis -- from
+the CFG and the stored binds.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping, MutableMapping, Optional
+from typing import Any, Mapping, MutableMapping
 
 
 @dataclass(frozen=True)
@@ -30,10 +37,17 @@ class Identity:
 
 @dataclass
 class EdgeSemantics:
-    """LoopIR projection carried on a CFG edge before :func:`derive_edge_attrs`.
+    """The meaning of one CFG edge.
 
-    ``phase_bind`` is **per-Gen** (or per operand key) so decoupled PGRA/B need
-    not stay in lockstep on the same structural edge.
+    ``phase_bind`` is **per-Gen** so decoupled PGRA/B need not stay in lockstep
+    on the same structural edge; it and ``carried_axes`` are the LoopIR
+    projection recorded by lowering.  ``pred`` (the terminator arm predicate; a
+    tuple of negated arm predicates for a ``CondChain`` default), ``latch`` (a
+    dominance back-edge) and ``exit`` (an edge leaving a natural loop) are
+    derived from the CFG by :func:`rederive_edge_state` and never stated.
+
+    Production passes never construct or edit this: they edit the CFG through
+    ``gir.cfg_edit``, which moves or inherits the binds structurally.
     """
 
     pred: Any = None
@@ -41,6 +55,12 @@ class EdgeSemantics:
     phase_bind: MutableMapping = field(default_factory=dict)
     latch: bool = False
     exit: bool = False
+
+    def copy(self) -> "EdgeSemantics":
+        """A fresh edge with the same projected binds and no derived flags."""
+        return EdgeSemantics(
+            carried_axes=self.carried_axes, phase_bind=dict(self.phase_bind)
+        )
 
 
 @dataclass(frozen=True)
@@ -63,103 +83,134 @@ class EdgeAttr:
         return self.transfers.get(gen, default)
 
 
-def allocate_gens(program, profile) -> dict:
-    """Allocate one Gen per (operand, region) with a shared ring from profile.
+def _arms(term):
+    """``(target, predicate)`` for every outgoing arm of a terminator, in order."""
+    from .nodes import CondChain, CondGoto, terminator_targets
 
-    Pattern-independent; A and B may differ in ``ring`` (decoupled PGR / LDSBuffer).
+    if isinstance(term, CondGoto):
+        return ((term.t_target, term.pred), (term.f_target, term.pred.negated()))
+    if isinstance(term, CondChain):
+        return (
+            *((target, predicate) for predicate, target in term.arms),
+            (
+                term.default,
+                tuple(predicate.negated() for predicate, _ in term.arms),
+            ),
+        )
+    return tuple((target, None) for target in terminator_targets(term))
+
+
+def _natural_loops(prog, back_edges):
+    """{header: blocks of the natural loop} for every back-edge."""
+    from .analyses.cfg import predecessors
+
+    preds = predecessors(prog)
+    loops = {}
+    for edge in back_edges:
+        body = loops.setdefault(edge.header, {edge.header})
+        stack = [edge.src]
+        while stack:
+            label = stack.pop()
+            if label in body:
+                continue
+            body.add(label)
+            stack.extend(preds.get(label, ()))
+    return loops
+
+
+def cfg_edges(prog) -> dict:
+    """``{(src, dst): arm predicate}`` for every CFG edge, in terminator order."""
+    edges = {}
+    for label, block in prog.blocks.items():
+        for target, predicate in _arms(block.term):
+            key = (label, target)
+            if key in edges:
+                raise RuntimeError(f"duplicate CFG edge {label}->{target}")
+            edges[key] = predicate
+    return edges
+
+
+def derive_edge_flags(prog) -> dict:
+    """Reconcile ``prog.edge_semantics`` with the CFG and derive its flags.
+
+    The stored edge set must equal the CFG's edge set exactly: a pass that
+    changed control flow without carrying the binds along is incomplete.  On
+    every edge ``pred`` is the terminator arm's predicate, ``latch`` a dominance
+    back-edge, and ``exit`` an edge from inside a natural loop to outside it.
     """
-    gens = {}
-    next_id = 0
-    operands = getattr(program, "operands", ()) or ()
-    metadata = (
-        profile.as_meta()
-        if profile is not None and hasattr(profile, "as_meta")
-        else {}
-    )
-    region_counts = metadata.get("operand_regions", {}) or {}
-    for op in operands:
-        name = getattr(op, "name", op)
-        if getattr(op, "is_output", False):
-            continue
-        ring = 0
-        if profile is not None and hasattr(profile, "shared_ring"):
-            try:
-                ring = int(profile.shared_ring(name) or 0)
-            except Exception:
-                ring = 0
-        elif profile is not None and hasattr(profile, "depths"):
-            shared = getattr(profile.depths, "shared", None)
-            if callable(shared):
-                try:
-                    val = shared(name)
-                    if val is not None:
-                        ring = int(val)
-                except Exception:
-                    pass
-        if ring <= 0:
-            continue
-        regions = max(1, int(region_counts.get(name, 1)))
-        for region in range(regions):
-            from .nodes import Gen
+    from .analysis import AnalysisManager
+    from .analyses.cfg import BackEdges
 
-            gens[(name, region)] = Gen(id=next_id, ring=ring)
-            next_id += 1
-    return gens
+    edges = cfg_edges(prog)
+    stored = prog.edge_semantics
+    if set(stored) != set(edges):
+        raise RuntimeError(
+            "edge semantics disagree with CFG: "
+            f"missing={sorted(set(edges) - set(stored))}, "
+            f"stale={sorted(set(stored) - set(edges))}"
+        )
+    back = AnalysisManager().get(BackEdges(), prog)
+    loops = _natural_loops(prog, back)
+    semantics = {}
+    for (label, target), predicate in edges.items():
+        meaning = stored[(label, target)]
+        meaning.pred = predicate
+        meaning.latch = back.is_back_edge(label, target)
+        meaning.exit = any(
+            label in body and target not in body for body in loops.values()
+        )
+        semantics[(label, target)] = meaning
+    return semantics
 
 
 def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
-    """Pure: EdgeSemantics × gens → EdgeAttr per edge key."""
+    """Pure: EdgeSemantics × gens → complete per-Gen EdgeAttr per edge.
+
+    A bind is keyed by the ``Gen`` it moves.  An absent bind is ``Identity``;
+    any other bind type is a structural error, never a silent identity.
+    """
     out = {}
-    for edge, sem in edge_semantics.items():
+    for edge, semantics in edge_semantics.items():
+        binds = semantics.phase_bind
+        unknown = set(binds) - set(gens.values())
+        if unknown:
+            raise RuntimeError(
+                f"{edge}: phase binds name gens the program does not own"
+            )
         transfers = {}
-        binds = getattr(sem, "phase_bind", {}) or {}
-        for key, gen in gens.items():
-            bind = binds.get(gen, binds.get(key))
+        for gen in gens.values():
+            bind = binds.get(gen)
             if bind is None or isinstance(bind, Identity):
                 transfers[gen] = Identity()
             elif isinstance(bind, Absolute):
-                transfers[gen] = Assign(bind.expr)
+                transfers[gen] = Assign(int(bind.expr))
             elif isinstance(bind, Relative):
                 transfers[gen] = Advance(int(bind.delta))
             else:
-                transfers[gen] = Identity()
+                raise TypeError(
+                    f"{edge}: unknown phase bind {type(bind).__name__}"
+                )
         out[edge] = EdgeAttr(transfers=transfers)
     return out
 
 
-def rederive_edge_state(prog, edge_semantics: Optional[Mapping] = None):
-    """Rebuild complete per-edge transfers and explicit join phis.
+def rederive_edge_state(prog):
+    """Rebuild all derived edge state of ``prog``; the only writer of it.
 
-    A CFG editor must state semantics for every new edge before calling this
-    function. Missing or stale keys are a structural error, never an identity
-    default.
+    Keeps the projected phase binds, re-derives every edge's structural flags
+    (:func:`derive_edge_flags`), per-Gen :class:`EdgeAttr`, and explicit join
+    phis, then forces the transfer graph through the FrameMap fixpoint the
+    contract consumes.
     """
     from .analysis import AnalysisManager
     from .analyses.cfg import predecessors
     from .analyses.frame_map import FrameMap
-    from .nodes import GenPhi, terminator_targets
+    from .nodes import GenPhi
 
     gens = getattr(prog, "gens", None) or {}
-    if not isinstance(gens, dict):
-        gens = {}
-    semantics = edge_semantics
-    if semantics is None:
-        semantics = getattr(prog, "edge_semantics", None) or {}
-    semantics = dict(semantics)
-    actual = {
-        (source, target)
-        for source, block in prog.blocks.items()
-        for target in terminator_targets(block.term)
-    }
-    missing = actual - set(semantics)
-    stale = set(semantics) - actual
-    if missing or stale:
-        raise RuntimeError(
-            "rederive_edge_state: EdgeSemantics/CFG mismatch "
-            f"(missing={sorted(missing)}, stale={sorted(stale)})"
-        )
-    prog.edge_semantics = semantics
+    semantics = derive_edge_flags(prog)
     attrs = derive_edge_attrs(semantics, gens)
+    prog.edge_semantics = semantics
     prog.edge_attrs = attrs
 
     preds = predecessors(prog)
@@ -185,9 +236,6 @@ def rederive_edge_state(prog, edge_semantics: Optional[Mapping] = None):
             phis.append(GenPhi(gen=gen, incomings=tuple(incoming)))
         block.phis = phis
 
-    # Force the canonical transfer graph through the same fixpoint the
-    # contract/analyses consume; this catches non-affine or incomplete edges
-    # at the mutation boundary.
     AnalysisManager().get(FrameMap(), prog)
     prog.bump()
     return attrs

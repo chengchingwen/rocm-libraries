@@ -6,9 +6,8 @@ EarlyExitPass (G1/G3) -- give the CFG the `T < M` entries the scaffold actually 
 
 from __future__ import annotations
 
-from dataclasses import replace
-
-from ..nodes import BlockRoleKind, CondGoto, CondChain, Pred, Bound, blocks_for_role
+from ..cfg_edit import CfgEdit
+from ..nodes import BlockRoleKind, CondGoto, Pred, Bound, blocks_for_role
 from .base import Pass
 
 
@@ -32,33 +31,21 @@ class EarlyExitPass(Pass):
         M = len(drains)
         if M < 2:
             return                          # no partially-drained variant to enter
-        changed = False
-        for lab, blk in list(prog.blocks.items()):
-            t = blk.term
-            # only the peel-validity guard: a two-way branch whose false arm is the chain head and
-            # whose taken arm is the steady loop.  Identified STRUCTURALLY (targets), never by label
-            if not isinstance(t, CondGoto) or t.f_target != drains[0]:
-                continue
-            if t.t_target == lab:
-                continue                    # a back edge, not the entry guard
-            arms = tuple((Pred(lhs=t.pred.lhs, op="==", rhs=Bound(const=k)), drains[M - k])
-                         for k in range(1, M))
-            arms += ((t.pred, t.t_target),)
-            drain_meaning = prog.edge_semantics.get((lab, drains[0]))
-            if drain_meaning is None:
-                raise RuntimeError(
-                    f"early exit: missing semantics for {lab}->{drains[0]}"
-                )
-            for predicate, target in arms[:-1]:
-                prog.edge_semantics[(lab, target)] = replace(
-                    drain_meaning,
-                    pred=predicate,
-                )
-            blk.term = CondChain(arms=arms, default=drains[0])
-            changed = True
-        if not changed:
-            return
-        from ..edge_state import rederive_edge_state
-        rederive_edge_state(prog)
+        with CfgEdit(prog) as cfg:
+            for lab, blk in list(prog.blocks.items()):
+                t = blk.term
+                # only the peel-validity guard: a two-way branch whose false arm is the chain
+                # head and whose taken arm is the steady loop.  Identified STRUCTURALLY
+                # (targets), never by label
+                if not isinstance(t, CondGoto) or t.f_target != drains[0]:
+                    continue
+                if t.t_target == lab:
+                    continue                # a back edge, not the entry guard
+                # T == k (k < M) refines the T <= M fall-through: enter the chain
+                # M-k stages down, skipping the peels the short trip never fills.
+                cfg.refine_arm(lab, drains[0], tuple(
+                    (Pred(lhs=t.pred.lhs, op="==", rhs=Bound(const=k)), drains[M - k])
+                    for k in range(1, M)
+                ))
 
 

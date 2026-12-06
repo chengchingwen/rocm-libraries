@@ -7,8 +7,8 @@ then remove the arm.
 
 from __future__ import annotations
 
+from ..cfg_edit import CfgEdit
 from ..nodes import BlockRoleKind, CondGoto, Goto, Mma, Move
-from ..nodes import terminator_targets
 
 
 def _register_slots(refs):
@@ -142,39 +142,17 @@ class FoldShortPathPass(Pass):
         short = set(v.short_blocks)
         first_drain = v.folded_blocks[1] if len(v.folded_blocks) > 1 else "end"
 
-        # THE FOLDED EDGE INHERITS THE ARM'S FRAME.  Rewiring `-> short0` into `-> drain0`
-        # does not merely change a target: the two land at DIFFERENT positions on the summation
-        def _rewire(src_lab, old_target):
-            meaning = prog.edge_semantics.pop(
-                (src_lab, old_target),
-                None,
-            )
-            if meaning is None:
-                raise RuntimeError(
-                    f"fold short: missing semantics for {src_lab}->{old_target}"
-                )
-            prog.edge_semantics[(src_lab, first_drain)] = meaning
-
-        for lab, blk in prog.blocks.items():
-            if lab in short:
-                continue
-            t = blk.term
-            if isinstance(t, CondGoto) and t.f_target in short:
-                _rewire(lab, t.f_target)
-                blk.term = CondGoto(t.pred, t.t_target, first_drain)
-            elif isinstance(t, Goto) and t.target in short:
-                _rewire(lab, t.target)
-                blk.term = Goto(first_drain)
-
-        for lab in short:
-            del prog.blocks[lab]
-        prog.edge_semantics = {
-            edge: meaning
-            for edge, meaning in prog.edge_semantics.items()
-            if edge[0] not in short and edge[1] not in short
-        }
-
-        from ..edge_state import rederive_edge_state
-        rederive_edge_state(prog)
+        # The folded edge's frame is the source block's: rederivation projects it from the
+        # source's LoopIR binding, whichever block the edge now lands on.
+        with CfgEdit(prog) as cfg:
+            for lab, blk in list(prog.blocks.items()):
+                if lab in short:
+                    continue
+                t = blk.term
+                if isinstance(t, CondGoto) and t.f_target in short:
+                    cfg.retarget(lab, t.f_target, first_drain)
+                elif isinstance(t, Goto) and t.target in short:
+                    cfg.retarget(lab, t.target, first_drain)
+            cfg.remove(short)
 
 

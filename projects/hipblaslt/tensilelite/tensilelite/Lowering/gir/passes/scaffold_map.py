@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ..cfg_edit import CfgEdit
 from ..nodes import CondGoto, CondChain
 from .early_exit import _drain_chain
 from ..analyses.cfg import BackEdges
@@ -34,10 +35,10 @@ _SCAFFOLD_LABEL = {
 }
 
 
-def _label_guard_arms(prog, back_headers):
-    """Give each unlabelled guard arm the scaffold's own name for it; True if any changed."""
-    changed = False
-    for lab, blk in prog.blocks.items():
+def _label_guard_arms(cfg, back_headers):
+    """Give each unlabelled guard arm the scaffold's own name for it."""
+    prog = cfg.prog
+    for lab, blk in list(prog.blocks.items()):
         t = blk.term
         if isinstance(t, CondChain):
             if any(p.label for p, _tgt in t.arms) or t.default_label:
@@ -60,8 +61,7 @@ def _label_guard_arms(prog, back_headers):
             # on the same physical block.
             default_label = (_SCAFFOLD_LABEL["back_edge"]
                              if drains and t.default == drains[0] else "")
-            blk.term = CondChain(tuple(arms), t.default, default_label)
-            changed = True
+            cfg.set_terminator(lab, CondChain(tuple(arms), t.default, default_label))
             continue
         if not isinstance(t, CondGoto) or t.pred.label:
             continue                                # only label a bare (label-free) CondGoto
@@ -74,9 +74,8 @@ def _label_guard_arms(prog, back_headers):
             role = "peel_validity"
         label = _SCAFFOLD_LABEL.get(role)
         if label:
-            blk.term = CondGoto(replace(t.pred, label=label), t.t_target, t.f_target)
-            changed = True
-    return changed
+            cfg.set_terminator(
+                lab, CondGoto(replace(t.pred, label=label), t.t_target, t.f_target))
 
 
 class ScaffoldMapPass(Pass):
@@ -84,18 +83,5 @@ class ScaffoldMapPass(Pass):
     def run(self, prog, am):
         back = am.get(BackEdges(), prog)
         back_headers = {be.src for be in back}          # blocks whose terminator is the back-edge
-        if _label_guard_arms(prog, back_headers):
-            for label, block in prog.blocks.items():
-                term = block.term
-                if isinstance(term, CondGoto):
-                    meaning = prog.edge_semantics.get(
-                        (label, term.t_target)
-                    )
-                    if meaning is not None:
-                        meaning.pred = term.pred
-                elif isinstance(term, CondChain):
-                    for predicate, target in term.arms:
-                        meaning = prog.edge_semantics.get((label, target))
-                        if meaning is not None:
-                            meaning.pred = predicate
-            prog.bump()
+        with CfgEdit(prog) as cfg:
+            _label_guard_arms(cfg, back_headers)

@@ -7,10 +7,9 @@ own block, so the branch point is in the CFG rather than implied.
 
 from __future__ import annotations
 
-from ..nodes import (AbsolutePhase, Block, BlockRole, BlockRoleKind, Bound,
-                     CondGoto, Goto, Mark, Move, Pred, copy_unit,
-                     descriptor_unit, successor_labels)
-from ..edge_state import EdgeSemantics
+from ..cfg_edit import CfgEdit
+from ..nodes import (AbsolutePhase, BlockRole, BlockRoleKind, Bound, Mark, Move,
+                     Pred, copy_unit, descriptor_unit)
 from .base import Pass
 from .fold_short_path import folded
 from .scaffold_map import _SCAFFOLD_LABEL
@@ -18,15 +17,6 @@ from .scaffold_map import _SCAFFOLD_LABEL
 
 #: Only the last peeled generation is guardable; its BlockRole carries the generation.
 _GUARDED_BLOCK, _SKIP_BLOCK, _JOIN_BLOCK = "prefetch_peel", "prefetch_skip", "prologue_join"
-
-
-def _fresh_label(prog, stem):
-    if stem not in prog.blocks:
-        return stem
-    index = 1
-    while f"{stem}_{index}" in prog.blocks:
-        index += 1
-    return f"{stem}_{index}"
 
 
 def peel_generation(inst):
@@ -88,62 +78,24 @@ class SplitPrefetchGuardPass(Pass):
 
         head, rest = head + _pins(), _pins() + rest
 
-        pgr_lab, skip_lab, join_lab = (
-            _fresh_label(prog, stem)
-            for stem in (_GUARDED_BLOCK, _SKIP_BLOCK, _JOIN_BLOCK)
-        )
-        term, succs = entry.term, tuple(successor_labels(entry))
-        old_meanings = {}
-        for target in succs:
-            meaning = prog.edge_semantics.pop(
-                (entry.label, target),
-                None,
-            )
-            if meaning is None:
-                raise RuntimeError(
-                    f"prefetch split: missing semantics for "
-                    f"{entry.label}->{target}"
-                )
-            old_meanings[target] = meaning
-
-        join = Block(
-            phase=join_lab,
-            body=rest,
-            term=term,
-            role=entry.role,
-            block_role=BlockRole.join(gen),
-        )
-        # `role` names WHICH AGENTS run the block, and this guard is the scalar trip count: every
-        # wave takes the same arm.  Narrowing it would read as a path some waves skip.
-        pgr = Block(
-            phase=pgr_lab,
-            body=guarded,
-            term=Goto(join_lab),
-            role=entry.role,
-            block_role=BlockRole.prefetch_peel(gen, len(guarded)),
-        )
-        # The skip arm carries no movement, but it is still a block of its own: an empty body has
-        # no action to name it, so `_anchor_actions` forwards through it and nothing downstream can
-        # say which GIR block a drain placed here belongs to. One anchor mark gives it an identity.
-        skip = Block(phase=skip_lab, body=[Mark("guard_anchor", {})], term=Goto(join_lab),
-                     role=entry.role, block_role=BlockRole.prefetch_skip(gen))
-
         # Taken == the short trip, which skips the generation -- the sense TensileLite's ladder uses.
         pred = Pred("T", "==", Bound(const=gen), _SCAFFOLD_LABEL["prefetch_guard"])
-        entry.body, entry.term = head, CondGoto(pred, skip_lab, pgr_lab)
-        prog.edge_semantics[(entry.label, skip_lab)] = EdgeSemantics(
-            pred=pred,
-        )
-        prog.edge_semantics[(entry.label, pgr_lab)] = EdgeSemantics(
-            pred=("not", pred),
-        )
-        prog.edge_semantics[(skip_lab, join_lab)] = EdgeSemantics()
-        prog.edge_semantics[(pgr_lab, join_lab)] = EdgeSemantics()
-        for target, meaning in old_meanings.items():
-            prog.edge_semantics[(join_lab, target)] = meaning
-
-        prog.add_block(pgr)
-        prog.add_block(skip)
-        prog.add_block(join)
-        from ..edge_state import rederive_edge_state
-        rederive_edge_state(prog)
+        with CfgEdit(prog) as cfg:
+            # The join ends the prologue's LoopIR body: it takes over the terminator and the
+            # prologue's handoff; the entry and both arms are interior to that body.
+            join = cfg.split(entry.label, keep=head, stem=_JOIN_BLOCK, tail_body=rest,
+                             block_role=BlockRole.join(gen))
+            # `role` names WHICH AGENTS run the block, and this guard is the scalar trip count:
+            # every wave takes the same arm.  Narrowing it would read as a path some waves skip.
+            # The skip arm carries no movement, but it is still a block of its own: an empty body
+            # has no action to name it, so `_anchor_actions` forwards through it and nothing
+            # downstream can say which GIR block a drain placed here belongs to. One anchor mark
+            # gives it an identity.
+            cfg.diamond(
+                entry.label, pred,
+                taken=dict(stem=_SKIP_BLOCK, body=[Mark("guard_anchor", {})],
+                           block_role=BlockRole.prefetch_skip(gen)),
+                fall_through=dict(stem=_GUARDED_BLOCK, body=guarded,
+                                  block_role=BlockRole.prefetch_peel(gen, len(guarded))),
+                join=join.label,
+            )

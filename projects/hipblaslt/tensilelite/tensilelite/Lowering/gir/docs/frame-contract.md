@@ -8,9 +8,16 @@ under the key `gir.frame_contract` — it never appears in the emitted assembly.
 ## Layer boundary (LoopIR → GIR → contract)
 
 Frame facts should derive from CFG + per-Gen `EdgeAttr` + TripDomains + shared
-accesses (`Lowering/gir/edge_state.py`). Scaffold CFG edits call
-`rederive_edge_state` after mutating terminators. `BlockRole`, ordinary
-terminators, `EdgeSemantics`, and `EdgeAttr` are the sole authority; no label
+accesses (`Lowering/gir/edge_state.py`). The GIR is LoopIR-free: lowering
+(`Lowering/loopir_to_gir.py`) projects each edge's per-Gen phase bind from
+the LoopIR bindings the pattern lowered its blocks under, and that projection is
+the only LoopIR fact the GIR keeps. Scaffold passes edit the CFG only through
+`Lowering/gir/cfg_edit.py` (`CfgEdit`), which moves or inherits the binds
+structurally; `rederive_edge_state` derives the rest of every `EdgeSemantics`
+(arm predicate, dominance latch, loop exit) and all `EdgeAttr` from the CFG
+and those binds. No pattern or pass writes edge state.
+`BlockRole`, ordinary terminators, `EdgeSemantics`, and `EdgeAttr` are the sole
+authority; no label
 taxonomy, path table, or synthetic steady-copy generation enters the contract.
 GIR keeps complete edge state, while the scheduling contract projects only
 generations live to a shared access, propagating liveness through control-only
