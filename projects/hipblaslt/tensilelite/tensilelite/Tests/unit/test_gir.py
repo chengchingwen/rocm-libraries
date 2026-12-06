@@ -8,7 +8,6 @@ each test starts from is a means; `test_loopmodel.py` owns what the model derive
 """
 
 import inspect
-import itertools
 import pytest
 from test_halfplr_streamk_rejects import _gp_gfx1250  # noqa: F401
 from test_loopmodel import BF16_NT_KMN, calculate_registers, mi_inputs, theta
@@ -20,12 +19,14 @@ from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 from tensilelite.Lowering.gir.passes import pipeline as gir_pipeline
 from tensilelite.Lowering.gir.passes import run_pipeline
 from tensilelite.Lowering.gir.verify_dataflow import check_plan
-from tensilelite.Lowering.gir.analyses.region_increment import walk_violations
 from tensilelite.Lowering.gir.analyses.value_placement import (
     RequiredValue, ValuePlacementSolver, BOTTOM, TOP, meet)
 from tensilelite.Lowering.gir.nodes import BLOCK_ENTRY, BLOCK_EXIT
-from tensilelite.Lowering.gir.nodes import (Program, Block, Mark, Pred, Bound, Goto, CondGoto,
-                                        CondChain)
+from tensilelite.Lowering.gir.nodes import (
+    Program,
+    CondGoto,
+    CondChain,
+)
 from tensilelite.Lowering.gir.analysis import AnalysisManager
 from tensilelite.Lowering.gir.analyses.trip_domains import TripDomains
 from tensilelite.Lowering.gir.emit_plan import plan_program
@@ -231,11 +232,11 @@ def _asymmetric_hilnmx_plr3_theta():
 
 def test_hilnmx_companion_lead_covers_parent_tiles_in_loop_order():
     """Use the fewest HiLnMX positions whose tile coverage reaches the parent's requested lead."""
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths, Schedule
+    from tensilelite.LoopModel import geometry
+    from tensilelite.LoopModel.quantities import BufferDepths, QuantityTable
 
     theta = _asymmetric_hilnmx_plr3_theta()
-    depths = BufferDepths(theta, include_shared=False)
+    depths = BufferDepths(theta)
     parent = theta.op("B")
     operand = theta.op("MXSB")
 
@@ -245,11 +246,11 @@ def test_hilnmx_companion_lead_covers_parent_tiles_in_loop_order():
     assert geometry.group_prefetch_unit_positions(theta, operand) == 1
     assert set(adapter._companion_read_lead_deltas(
         theta, parent, operand, 3)) == {0, 1, 2}
-    assert quantities.group_ring_depth(theta, operand, "g0", depths) == 2
+    assert depths.register_buffers("MXSB", "g0") == 2
     assert quantities.requested_read_ahead(theta, parent, depths) == 3
     assert operand.fragment.read_lead == 2
     assert quantities.requested_read_ahead(theta, operand, depths) == 2
-    assert Schedule(theta, depths).want(operand) == 2
+    assert QuantityTable(theta, depths).selected_lead(operand) == 2
 
     program = build_gir(theta)
     mxsb_loads = [
@@ -294,7 +295,7 @@ def test_uncapped_plr3_mxsb_exposes_its_ring2_prologue_reload(monkeypatch):
     )
     theta = _asymmetric_hilnmx_plr3_theta()
     decoded = decode_theta(theta)
-    assert decoded.profile.schedule.want(theta.op("MXSB")) == 3
+    assert decoded.profile.quantities.selected_lead(theta.op("MXSB")) == 3
 
     program = lower_to_gir(decoded.program, decoded.profile)
     violations = check_plan(program)
@@ -504,14 +505,15 @@ def test_multi_key_reads_are_tried_in_the_value_safe_order():
     }
     bundle = SimpleNamespace(
         needs_refill_schedule=True,
-        depths=None,
         operation_descriptors={
             r0._identity: descriptors["K"],
             r1._identity: descriptors["K"],
         },
         operation_groups={},
-        schedule=SimpleNamespace(want=lambda _operand: 1,
-                                 steps=lambda _operand, _group, _want: 1),
+        quantities=SimpleNamespace(
+            selected_lead=lambda _operand: 1,
+            realized_lead=lambda _operand, _steps: 1,
+        ),
         theta=SimpleNamespace(op=lambda name: descriptors[name]),
         axes=(axis,),
         params=(),
@@ -533,7 +535,6 @@ def test_multi_key_reads_are_tried_in_the_value_safe_order():
 
 def test_f8maf7_wide_parent_unit_remains_an_mxsa_plr2_pipeline():
     """Direction says one carrier, but A's two four-tile units require two MXSA fills."""
-    from tensilelite.LoopModel import traversal as geometry
 
     k = _kernel(
         _mxf8(32),
@@ -703,8 +704,7 @@ def test_loop_copies_are_read_off_the_rings_not_off_a_parameter(vg, va, copies):
 
 
 def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements():
-    from tensilelite.LoopModel.schedule import BufferDepths
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel.quantities import BufferDepths
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
@@ -712,7 +712,7 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
     k["SuppressNoLoadLoop"] = True
     theta = adapter.params_to_theta(kernel_to_params(k))
     copies = quantities.ring_trip_copies(
-        theta, BufferDepths(theta, include_shared=False))
+        theta, BufferDepths(theta))
     prog = build_gir(theta, loop_copies=copies)
     assert [
         prog.blocks[label].block_role.index
@@ -756,8 +756,7 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
     The VA6 and VA12 spellings are the same shape at different VG granularity.  Both need three
     steady copies, no drain join, and a frame contract covering every copy edge.
     """
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths, Schedule
+    from tensilelite.LoopModel.quantities import BufferDepths, QuantityTable
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
@@ -768,12 +767,11 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
              ClusterLocalRead=0, ClusterLocalReadA=1, ClusterLocalReadB=0,
              VgprGroupB=vg, VgprAllocB=va, SuppressNoLoadLoop=True)
     theta = adapter.params_to_theta(kernel_to_params(k))
-    depths = BufferDepths(theta, include_shared=False)
+    depths = BufferDepths(theta)
     operand = theta.op("B")
-    plans = Schedule(theta, depths)
+    table = QuantityTable(theta, depths)
     assert quantities.requested_read_ahead(theta, operand, depths) == plr
-    assert all(plans.plan(operand, group).prefetch_steps == plr
-               for group in operand.fragment.groups())
+    assert table.realized_lead(operand, table.selected_lead(operand)) == plr
 
     copies = quantities.ring_trip_copies(theta, depths)
     assert copies == 3
@@ -850,12 +848,12 @@ def test_halfplr_costs_one_and_a_half_buffers_on_the_named_operand(half_plr, hal
 
     And only for the operand the bitmask names: HalfPLR=1 leaves B alone.
     """
-    from tensilelite.LoopModel.schedule import BufferDepths
-    from tensilelite.LoopModel import traversal as g
+    from tensilelite.LoopModel.quantities import BufferDepths
+    from tensilelite.LoopModel import geometry as g
 
     def regs(k):
         th = adapter.params_to_theta(kernel_to_params(k))
-        d = BufferDepths(th, include_shared=False)
+        d = BufferDepths(th)
         return th, {n: g.operand_emitted_regs(th, th.op(n), d) for n in ("A", "B")}
 
     half_kernel = _half_plr_kernel("KMN", half_plr)
@@ -901,15 +899,15 @@ def test_clr_and_explicit_va_precedence_is_calculated_in_registers():
 
 
 def test_all_inner_forced_clr1_retains_a_large_enough_explicit_va():
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths, Schedule
+    from tensilelite.LoopModel.quantities import BufferDepths, QuantityTable
 
     def assert_prefetch_is_kept(theta):
-        depths = BufferDepths(theta, include_shared=False)
+        depths = BufferDepths(theta)
         operand = theta.op("A")
         requested = quantities.requested_read_ahead(theta, operand, depths)
         assert requested > 0
-        assert Schedule(theta, depths).plan(operand, "g0").prefetch_steps == requested
+        table = QuantityTable(theta, depths)
+        assert table.realized_lead(operand, table.selected_lead(operand)) == requested
 
     k = _half_plr_kernel("NKM", 1)
     # One all-inner buffer is a complete rotation unit; VG2 therefore needs two such halves.
@@ -944,8 +942,8 @@ def test_forced_all_inner_floor_is_the_loop_order_not_cluster_local_read(clr):
 
 def test_vgpr_group_does_not_charge_the_undivided_rotation_depth():
     """VG subdivides the unit, so its depth is the reuse floor, not the ring period."""
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths
+    from tensilelite.LoopModel import geometry
+    from tensilelite.LoopModel.quantities import BufferDepths
 
     def shape(vg, va):
         k = _kernel(_mxf8(), _mi("fp8", (8, 10), (2, 2)),
@@ -959,10 +957,10 @@ def test_vgpr_group_does_not_charge_the_undivided_rotation_depth():
 
     def measure(vg):
         theta = adapter.params_to_theta(shape(vg, 2), validate_register_depths=False)
-        depths = BufferDepths(theta, include_shared=False)
+        depths = BufferDepths(theta)
         operand = theta.op("B")
         group = operand.fragment.groups()[0]
-        return (geometry._ring_period(theta, operand),
+        return (geometry.ring_period(theta, operand),
                 quantities.group_reuse_floor(
                     theta, operand, group, charge_lead=False, lead=0))
 
@@ -976,8 +974,8 @@ def test_vgpr_group_does_not_charge_the_undivided_rotation_depth():
 
 def test_f8maf2_clra_allocates_the_complete_resident_set():
     """CLR1 A needs four prefetch-unit buffers, not two region slots."""
-    from tensilelite.LoopModel import traversal as geometry
-    from tensilelite.LoopModel.schedule import BufferDepths
+    from tensilelite.LoopModel import geometry
+    from tensilelite.LoopModel.quantities import BufferDepths
 
     k = _kernel(_mxf8(), _mi("fp8", (8, 8), (2, 2)),
                 2, 4, loopOrder(6, 2, 1, 1), 1, 1, 4)
@@ -990,7 +988,7 @@ def test_f8maf2_clra_allocates_the_complete_resident_set():
 
     params = kernel_to_params(k)
     theta = adapter.params_to_theta(params)
-    depths = BufferDepths(theta, include_shared=False)
+    depths = BufferDepths(theta)
 
     assert (params["VgprAllocA"], params["VgprAllocB"]) == (4, 6)
     assert geometry.register_layout(theta, depths)["A"]["total"] == 256
@@ -1101,16 +1099,15 @@ def _split_half_plr_theta(order, half_plr, sa, sb, wt=(2, 2), clr=0, pgr=2):
 
 def test_the_shallow_half_keeps_a_ring_digit_when_the_region_leads():
     """A TDMSplit-provided half is VG1/VA3 and still retains a physical ring digit."""
-    from tensilelite.LoopModel import traversal as g
-    from tensilelite.LoopModel.schedule import BufferDepths
+    from tensilelite.LoopModel import geometry as g
+    from tensilelite.LoopModel.quantities import BufferDepths
 
     th = _split_half_plr_theta(loopOrder(1, 1, 1, 0), 1, sa=1, sb=0)
-    op, depths = th.op("A"), BufferDepths(th, include_shared=False)
+    op, depths = th.op("A"), BufferDepths(th)
     assert op.fragment.vgpr_group == 1
     assert op.fragment.ring_depths == {"g0": 3}
     assert g.split_unit_divisor(th, op) == 2
-    slot = g.ring_slot(
-        th, op, "g0", quantities.group_ring_depth(th, op, "g0", depths))
+    slot = g.ring_slot(th, op, "g0", depths.register_buffers("A", "g0"))
     assert slot is not None
     assert "Mo" in {axis.name for axis in slot.free_axes()}
 
@@ -1123,8 +1120,8 @@ def test_tdmsplit_consuming_vg_still_builds_the_three_copy_ring(wio, half_plr):
     The ring must have three copies: one steady block would return to the wrong
     half-buffer.
     """
-    from tensilelite.LoopModel.schedule import BufferDepths
-    from tensilelite.LoopModel import traversal as geometry
+    from tensilelite.LoopModel.quantities import BufferDepths
+    from tensilelite.LoopModel import geometry
     from tensilelite.Lowering.gir.emit_plan import plan_program
     from tensilelite.Lowering.gir.frame_contract import build_contract
 
@@ -1133,10 +1130,10 @@ def test_tdmsplit_consuming_vg_still_builds_the_three_copy_ring(wio, half_plr):
     assert shaped
     assert all(geometry.vgpr_group(theta, op) == 1 for op in shaped)
     assert all(geometry.split_unit_divisor(theta, op) == 2 for op in shaped)
-    depths = BufferDepths(theta, include_shared=False)
+    depths = BufferDepths(theta)
     assert all(geometry.vgpr_ring_carries(
         theta, op, op.fragment.groups()[0],
-        quantities.group_ring_depth(theta, op, op.fragment.groups()[0], depths))
+        depths.register_buffers(op.name, op.fragment.groups()[0]))
         for op in shaped)
 
     copies = quantities.ring_trip_copies(theta, depths)
@@ -1796,7 +1793,6 @@ def test_cfg_pattern_dispatch_linear_selects_linear_phase():
 
 def test_cfg_pattern_pipeline_gives_same_gir_as_direct():
     """CfgPattern dispatch yields byte-identical GIR to the original path."""
-    from tensilelite.Lowering.gir.render import render_gir
     th = theta({**BF16_NT_KMN, "PrefetchGlobalRead": 2, "PrefetchLocalRead": 1})
     prog = build_gir(th)
     assert "steady" in prog.blocks
@@ -2458,11 +2454,11 @@ def test_edge_state_module_canonical_imports():
     import tensilelite.Lowering.cfg_patterns as cfg_patterns
     from tensilelite.Lowering.gir import check_plan, rederive_edge_state
     from tensilelite.Lowering.gir.edge_state import (
-        Absolute, Advance, Assign, EdgeAttr, EdgeSemantics, Identity,
-        Relative,
+        EdgeSemantics,
     )
     from tensilelite.Lowering.gir.nodes import (
-        BlockRole, BlockRoleKind, is_loop_latch,
+        BlockRoleKind,
+        is_loop_latch,
     )
     assert callable(rederive_edge_state)
     assert callable(check_plan)

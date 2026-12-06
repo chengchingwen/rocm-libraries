@@ -98,11 +98,6 @@ def _test_position(prog, tester):
     return POST if _does_work(prog.blocks[tester]) else PRE
 
 
-def _trips_from_trips(trips):
-    """Linear form of a Trips record."""
-    return Linear(1 if trips.var else 0, -trips.sub, max(1, int(trips.div)))
-
-
 def _trips_from_node(t):
     """Read the counted-loop predicate carried by an ordinary CondGoto."""
     if isinstance(t, CondGoto):

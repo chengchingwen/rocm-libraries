@@ -10,21 +10,27 @@ from __future__ import annotations
 from ..nodes import (
     AbsolutePhase,
     BlockRoleKind,
-    CondGoto,
-    Goto,
     Mark,
     Move,
     RelativePhase,
     chunk_index,
     is_prologue_role,
 )
-from ..nodes import (copy_unit, descriptor_unit, first_shared_ref, read_operand,
-                     read_pointer_unit, Region,
-                     PendingMark, BLOCK_ENTRY, BLOCK_EXIT, EARLIEST, MIDPOINT)
+from ..nodes import (
+    copy_unit,
+    descriptor_unit,
+    first_shared_ref,
+    read_operand,
+    read_pointer_unit,
+    Region,
+    PendingMark,
+    EARLIEST,
+    MIDPOINT,
+)
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors
-from ..edge_state import Advance, Assign
+from ..edge_state import Advance
 
 
 # The pointer value the scaffold establishes before the kernel body runs: both the TDM descriptor
@@ -125,29 +131,6 @@ def _unemitted_edges(prog, headers=None):
             if s in prog.blocks and prog.blocks[s].model_only}
 
 
-def _topo_order_swap(prog, fwd_succs, fwd_preds):
-    """Topological order of the CFG with back edges (and the unmodeled short path) removed.
-
-    Forward propagation needs every predecessor's exit value settled before a block is
-    visited, which a back edge cannot provide.
-    """
-    indeg = {lab: len(fwd_preds[lab]) for lab in prog.blocks}
-    ready = [lab for lab in prog.blocks if indeg[lab] == 0]
-    order, seen = [], set()
-    while ready:
-        lab = ready.pop(0)
-        if lab in seen:
-            continue
-        seen.add(lab)
-        order.append(lab)
-        for s in fwd_succs[lab]:
-            indeg[s] -= 1
-            if indeg[s] <= 0 and s not in seen:
-                ready.append(s)
-    order += [lab for lab in prog.blocks if lab not in seen]
-    return order
-
-
 def _edge_delta(prog, src, dst, back_pairs, unit):
     """Pointer-generation delta from roles, with latch advance from EdgeAttr."""
     if (
@@ -183,18 +166,6 @@ class SwapRegions(Analysis):
         headers = {be.header for be in back}
         back_pairs = {(be.src, be.header) for be in back}
         bypass = _unemitted_edges(prog, headers)
-
-        # forward edges = every CFG edge that is neither a back edge nor an edge into a block
-        # nothing emits (the KEPT short arm; a FOLDED one has no such blocks).
-        fwd_preds = {lab: [] for lab in prog.blocks}
-        fwd_succs = {lab: [] for lab in prog.blocks}
-        for p, ss in succ.items():
-            for s in ss:
-                if (p, s) in bypass or (p, s) in back_pairs:
-                    continue
-                fwd_preds[s].append(p)
-                fwd_succs[p].append(s)
-        order = _topo_order_swap(prog, fwd_succs, fwd_preds)
 
         # The FULL CFG the solver runs over: back edges INCLUDED (a loop-carried rotation is a real
         # edge and its def is the trip-bottom swap), edges into unemitted blocks excluded.

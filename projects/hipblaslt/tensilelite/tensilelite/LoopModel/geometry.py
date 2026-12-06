@@ -9,7 +9,6 @@ from itertools import product as _iproduct
 from math import ceil
 
 from .loopir import REGISTER, TENSOR_LOAD, Axis, Expr
-from .theta import mode_role, readahead_level_of
 
 
 @dataclass(frozen=True)
@@ -568,15 +567,6 @@ def _rotation_block_digits(theta, operand):
     return digits, grouping, group_extent
 
 
-def _issue_order(keys) -> list:
-    """The distinct carrier keys in first-appearance order -- the order the reads issue in."""
-    order = []
-    for key in keys:
-        if key not in order:
-            order.append(key)
-    return order
-
-
 def unit_tile_index(theta, operand, coord) -> int:
     """Dense lifetime-unit index inside this group's rotation block."""
     at = dict(coord)
@@ -698,7 +688,7 @@ def register_unit_modes(theta, operand, *, _base_unit=False):
             operand.fragment.groups()[0], 1)))
     except Exception:
         return unit
-    positions = _ring_period(theta, operand, _base_unit=True)
+    positions = ring_period(theta, operand, _base_unit=True)
     # AND THE RING MUST LAND ON THE SAME PHASE EVERY TRIP.  An uneven period rotates the ring
     # across the trip copies, which separates the collision on its own; an even one starts each
     # trip where the last began, so the two values share that register forever.
@@ -742,16 +732,6 @@ def reloads_whole_set(theta, operand) -> bool:
     return theta.geometry(operand).reloads_whole_set
 
 
-def group_unit_tile_count(theta, operand) -> int:
-    """Tiles in one region of one group's rotation unit."""
-    return group_rotation_unit_tiles(theta, operand)
-
-
-def group_unit_tiles(theta, operand, group) -> int:
-    """Tiles in one rotation unit of this group."""
-    return group_unit_tile_count(theta, operand)
-
-
 def group_fan_reloads(theta, operand, group) -> int:
     """Distinct rotation units this group visits in one chunk."""
     if reloads_whole_set(theta, operand):
@@ -760,11 +740,6 @@ def group_fan_reloads(theta, operand, group) -> int:
     if reduction_ring:
         return product(extent for _name, extent in reduction_ring)
     return product(extent for _name, extent in unit_enumerator_modes(theta, operand))
-
-
-def group_ring_size(theta, operand, group) -> int:
-    """Rotation units this group visits in one chunk."""
-    return group_fan_reloads(theta, operand, group)
 
 
 # ---  ------------------------------------------------------------------------------------------------
@@ -778,8 +753,8 @@ class MmaShape:
         return self.m_tiles * self.n_tiles * self.k_tiles
 
 
-def group_register_slots(theta, operand) -> int:
-    """PHYSICAL registers one ``(group, ring slot)`` occupies.
+def group_physical_registers(theta, operand) -> int:
+    """Physical registers one group's ring buffer occupies.
 
     A sub-agent SHARES the register rather than getting one of its own: the MX half-wave
     partner is block 2g+1 of the SAME VGPR, reached by the `matrix_*_scale:N` selector. It
@@ -821,7 +796,7 @@ def group_register_positions(theta, operand, *, _base_unit=False) -> int:
 def ring_slot_widths(theta, operand, group, depths) -> list:
     """Register positions each ring slot of `group` holds, outermost slot first."""
     depth = max(1, int(depths.get(operand.name, group)))
-    positions = group_register_slots(theta, operand)
+    positions = group_physical_registers(theta, operand)
     if not carrier_ring(theta, operand):
         # A SLOT NEVER HOLDS LESS THAN ONE FOLD.  Covering the parent's tiles can shorten the
         # ring -- that is the buffer COUNT, settled in `_set_register_depths` -- but it cannot
@@ -1189,7 +1164,7 @@ def _shifted_coord(theta, axis, shift, strides, _reload_span, extents, fold=None
     return (position // stride) % extent
 
 
-def _ring_period(theta, operand, extra_axes=(), *, _base_unit=False) -> int:
+def ring_period(theta, operand, extra_axes=(), *, _base_unit=False) -> int:
     """PU-sized VA offsets traversed by one chunk.
 
     Every varying axis participates in the flattened position.  Region axes therefore advance
@@ -1232,7 +1207,7 @@ def vgpr_ring_carries(theta, operand, group, buffers, extra_axes=()) -> bool:
     A merged slot carries its trip digit like any other, so the test is the same one: a period
     the depth does not divide leaves each trip starting a phase further on.
     """
-    return _ring_period(theta, operand, extra_axes) % max(1, int(buffers)) != 0
+    return ring_period(theta, operand, extra_axes) % max(1, int(buffers)) != 0
 
 
 def vgpr_group_axis(theta, operand):
@@ -1282,7 +1257,7 @@ def _shifted_ring_slot(theta, operand, group, shift, strides, buffers, fold=None
         # THE TRIP IS A DIGIT OF THE SLOT, as it is for an unmerged ring below: every digit
         # above is taken modulo its own extent, so without this the phase a read-ahead carries
         # into the next trip is discarded and the ring restarts on buffer 0 every trip.
-        return ((position // max(1, walk_span)) * _ring_period(theta, operand)
+        return ((position // max(1, walk_span)) * ring_period(theta, operand)
                 + generation * carrier_walk_slots(theta, operand)
                 + flat // merge // carrier_capacity(theta, operand)) % max(1, buffers)
 
@@ -1319,7 +1294,7 @@ def _shifted_ring_slot(theta, operand, group, shift, strides, buffers, fold=None
     subunit = (unit_value // max(1, unit_width)) % subdivisions
     generation = position // max(1, walk_span)
     return (
-        generation * _ring_period(theta, operand)
+        generation * ring_period(theta, operand)
         + subdivisions * ring_value
         + subunit
     ) % max(1, buffers)

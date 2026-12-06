@@ -9,7 +9,6 @@ from .quantities import (
     QuantityTable,
     lds_buffers,
     prefetch_capacity,
-    prefetch_refusals,
     resident_free_tiles,
 )
 from .geometry import (
@@ -51,7 +50,7 @@ def _geometry_unit_table(lines, theta, quantities):
                 geometry.rotation_unit_tiles(theta, operand),
                 geometry.group_rotation_unit_tiles(theta, operand),
                 lead.selected,
-                prefetch_capacity(theta, operand, depths),
+                prefetch_capacity(operand, depths),
                 realized,
             )
         )
@@ -65,7 +64,6 @@ def _geometry_operand_table(
     allocated=None,
 ):
     depths = quantities.depths
-    plans = quantities.schedule
     lines.append(
         "  operand role   axes               free ktiles fragregs tileB reads "
         "shared_depth register_depths vgpr read_mode"
@@ -98,7 +96,7 @@ def _geometry_operand_table(
         modes = []
         for group in register_depths:
             try:
-                distance = plans.steps(operand, group, requested_steps)
+                distance = quantities.realized_lead(operand, requested_steps)
                 modes.append(
                     f"{group}:{'prefetch' if distance else 'inplace'}({distance})"
                 )
@@ -123,8 +121,8 @@ REFUSAL_TEXT = {
 }
 
 
-def _geometry_ring_table(lines, depths, requested_steps, theta):
-    refusals = prefetch_refusals(theta, depths, requested_steps)
+def _geometry_ring_table(lines, quantities, requested_steps):
+    refusals = quantities.refusals(requested_steps)
     if refusals:
         lines.append(
             f"  prefetch_shortfall: {len(refusals)} group(s), "
@@ -144,7 +142,7 @@ def _geometry_ring_table(lines, depths, requested_steps, theta):
             )
     elif requested_steps:
         lines.append(f"  prefetch: requested depth {requested_steps} is satisfied")
-    lines.append(f"  register_depths: {depths}")
+    lines.append(f"  register_depths: {quantities.depths}")
 
 
 def _region_and_agent_lines(theta):
@@ -196,7 +194,6 @@ def render_geometry(theta, valu=None) -> str:
     standalone theta has and not what a kernel allocates.
     """
     quantities = QuantityTable(theta)
-    depths = quantities.depths
     shape = geometry.mma_shape(theta)
 
     def level(axis):
@@ -232,7 +229,7 @@ def render_geometry(theta, valu=None) -> str:
                 for (operand, operation, axis), depth in rows
             )
         )
-    requested = quantities.schedule.read_ahead_steps
+    requested = quantities.read_ahead_prefetch_units
     lines.append(
         f"  mma_grid={shape.m_tiles}x{shape.n_tiles}x{shape.k_tiles} "
         f"count={shape.count}"
@@ -248,38 +245,9 @@ def render_geometry(theta, valu=None) -> str:
     )
     if valu:
         _valu_alloc_table(lines, valu)
-    _geometry_ring_table(lines, depths, requested, theta)
+    _geometry_ring_table(lines, quantities, requested)
     lines.extend(_region_and_agent_lines(theta))
     return "\n".join(lines)
-
-
-def render_schedule(schedule) -> str:
-    rows = [
-        "operand  grp  bufs  axis          ahead  dist  reload_after      lds  refused",
-        "-------  ---  ----  ------------  -----  ----  ---------------   ---  -------",
-    ]
-    for operand, group in schedule.operands():
-        plan = schedule.plan(operand, group)
-        reason = plan.prefetch_refused.reason if plan.prefetch_refused else "-"
-        where = ",".join(
-            "%s=%s" % item
-            for item in sorted(plan.reload_after.items())
-        ) or "-"
-        rows.append(
-            "%-7s  %-3s  %4d  %-12s  %5d  %4d  %-15s   %3d  %s"
-            % (
-                operand.name,
-                group,
-                plan.register_buffers,
-                plan.prefetch_axis or "-",
-                plan.prefetch_steps,
-                plan.prefetch_distance,
-                where,
-                plan.lds_buffers,
-                reason,
-            )
-        )
-    return "\n".join(rows)
 
 
 def render_operand_facts(theta) -> str:
@@ -317,5 +285,4 @@ def render_operand_facts(theta) -> str:
 __all__ = [
     "render_geometry",
     "render_operand_facts",
-    "render_schedule",
 ]

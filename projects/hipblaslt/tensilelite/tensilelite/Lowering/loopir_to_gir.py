@@ -14,13 +14,9 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional
 
 from ..LoopModel.loopir import (
-    DRAIN,
     DS_LOAD,
     IMMEDIATE,
-    PROLOGUE,
     REGISTER,
-    SHORT,
-    STEADY,
     TENSOR_LOAD,
     Compute,
     Cond,
@@ -44,26 +40,15 @@ from .gir.edge_state import (
     rederive_edge_state,
 )
 from .gir.nodes import (
-    Block,
     BlockRole,
-    BlockRoleKind,
-    Bound,
-    CondGoto,
     Gen,
-    GenPhi,
-    Goto,
-    Mark,
-    counted_back_edge,
     Mma,
     Move,
     AbsolutePhase,
     Program,
-    Pred,
     Ref,
     RelativePhase,
-    Return,
     Tile,
-    Trips,
     covered_coords,
     terminator_targets,
 )
@@ -74,6 +59,7 @@ from .gir.render import gir_counts, render_gir
 class _FlatOperation:
     operation: Movement | Compute
     environment: tuple
+    loop_carried: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,18 +89,20 @@ def _evaluate(expression, environment):
         return None
 
 
-def _flatten(nodes, environment, output, symbolic_loops):
+def _flatten(nodes, environment, output, symbolic_loops, loop_carried=False):
     for node in nodes:
         if isinstance(node, Region):
             continue
         if isinstance(node, (Movement, Compute)):
-            output.append(_FlatOperation(node, tuple(environment.items())))
+            output.append(_FlatOperation(
+                node, tuple(environment.items()), loop_carried,
+            ))
             continue
         if isinstance(node, Let):
             value = _evaluate(node.value, environment)
             nested = dict(environment)
             nested[node.axis] = 0 if value is None else value
-            _flatten(node.body, nested, output, symbolic_loops)
+            _flatten(node.body, nested, output, symbolic_loops, loop_carried)
             continue
         if isinstance(node, Loop):
             lower = _evaluate(node.lo, environment)
@@ -123,12 +111,14 @@ def _flatten(nodes, environment, output, symbolic_loops):
                 for value in range(lower, upper):
                     nested = dict(environment)
                     nested[node.axis] = value
-                    _flatten(node.body, nested, output, symbolic_loops)
+                    _flatten(
+                        node.body, nested, output, symbolic_loops, loop_carried,
+                    )
             else:
                 symbolic_loops.append(node)
                 nested = dict(environment)
                 nested[node.axis] = 0
-                _flatten(node.body, nested, output, symbolic_loops)
+                _flatten(node.body, nested, output, symbolic_loops, True)
             continue
         if isinstance(node, Cond):
             verdict = node.pred.evaluate(environment)
@@ -142,6 +132,7 @@ def _flatten(nodes, environment, output, symbolic_loops):
                 dict(environment),
                 output,
                 symbolic_loops,
+                loop_carried,
             )
             continue
         if isinstance(node, Switch):
@@ -155,6 +146,7 @@ def _flatten(nodes, environment, output, symbolic_loops):
                 dict(environment),
                 output,
                 symbolic_loops,
+                loop_carried,
             )
             continue
         raise TypeError(f"unsupported LoopIR node {type(node).__name__}")
@@ -1044,10 +1036,20 @@ def _convert(
     destination_delta=0,
     absolute=None,
     profile=None,
-    role_kind=BlockRoleKind.OTHER,
+    carried=False,
+    before_loop=False,
     issue_axes=(),
     source_issue_axes=None,
 ):
+    """Project one LoopIR operation.
+
+    ``carried`` is set for a body the pattern lowered as part of a counted
+    loop (its steady body, or a drain peel of that loop) and for anything
+    nested in a symbolic ``Loop``. Those reads take the profile's prefetch
+    lead. ``before_loop`` is the pipeline prologue: it runs before any trip,
+    so it keeps only the dependences that do not wait on a previous trip.
+    Neither decision reads the GIR block role.
+    """
     if isinstance(operation, Movement):
         tensor_load = operation.op is TENSOR_LOAD
         local_read = operation.op is DS_LOAD
@@ -1057,12 +1059,7 @@ def _convert(
         )
         prefetch_steps = (
             profile.read_prefetch_steps(operation)
-            if local_read
-            and role_kind in {
-                BlockRoleKind.STEADY_COPY,
-                BlockRoleKind.DRAIN,
-            }
-            and profile is not None
+            if local_read and carried and profile is not None
             else 0
         )
         issue_axis_names = tuple(axis.name for axis in issue_axes)
@@ -1160,12 +1157,12 @@ def _convert(
             operation,
             environment,
         )
-        if role_kind is BlockRoleKind.PROLOGUE and operation.op is TENSOR_LOAD:
+        if before_loop and operation.op is TENSOR_LOAD:
             operation_deps = tuple(
                 item for item in operation_deps
                 if item[2] == "crossing-RAW"
             )
-        elif role_kind is BlockRoleKind.PROLOGUE:
+        elif before_loop:
             operation_deps = tuple(
                 item for item in operation_deps
                 if item[2] == "RAW-residency"
@@ -1187,11 +1184,7 @@ def _convert(
             advance=advance,
             issue=(
                 profile.read_issue(operation, environment)
-                if profile is not None
-                and role_kind in {
-                    BlockRoleKind.STEADY_COPY,
-                    BlockRoleKind.DRAIN,
-                }
+                if profile is not None and carried
                 else tuple(
                     (axis.name, int(environment.get(axis, 0)))
                     for axis in issue_axes
@@ -1259,7 +1252,8 @@ def _convert_body(
     destination_delta=0,
     absolute=None,
     profile=None,
-    role_kind=BlockRoleKind.OTHER,
+    carried=False,
+    before_loop=False,
     issue_axes=None,
     source_issue_axes=None,
 ):
@@ -1278,7 +1272,8 @@ def _convert_body(
                 destination_delta=destination_delta,
                 absolute=absolute,
                 profile=profile,
-                role_kind=role_kind,
+                carried=carried or item.loop_carried,
+                before_loop=before_loop and not item.loop_carried,
                 issue_axes=(issue_axes or {}).get(
                     item.operation._identity,
                     (),
@@ -1358,7 +1353,7 @@ def allocate_gens(program, profile) -> dict:
             except Exception:
                 ring = 0
         elif profile is not None and hasattr(profile, "depths"):
-            shared = getattr(profile.depths, "shared", None)
+            shared = getattr(profile.quantities.depths, "shared", None)
             if callable(shared):
                 try:
                     val = shared(name)

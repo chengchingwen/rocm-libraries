@@ -19,7 +19,7 @@ import pytest
 from tensilelite.LoopModel import adapter
 from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.loopir import Axis
-from tensilelite.LoopModel.traversal import TransferCoverage
+from tensilelite.LoopModel.geometry import TransferCoverage
 
 #: MT64x64x256, MI 16x16x128, MXBlock 32 -- the mxf8 triage shape, whose scale read folds 2 tiles.
 _KERNEL = {

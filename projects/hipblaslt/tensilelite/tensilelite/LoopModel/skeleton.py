@@ -53,12 +53,7 @@ from .decoder import (
     ThetaOperationBundle,
     ThetaProfileFactory,
 )
-from .quantities import (
-    QuantityTable,
-    _read_placement,
-    group_ring_depth,
-    ring_positions,
-)
+from .quantities import ring_positions
 
 
 class RefillOrder:
@@ -81,12 +76,8 @@ class RefillOrder:
         return self.bundle.params
 
     @property
-    def depths(self):
-        return self.bundle.depths
-
-    @property
-    def schedule_plan(self):
-        return self.bundle.schedule
+    def quantities(self):
+        return self.bundle.quantities
 
     @property
     def operation_descriptors(self):
@@ -139,17 +130,12 @@ class RefillOrder:
         )
         group_number = min(max(0, int(group_number)), len(labels) - 1)
         group = labels[group_number]
-        buffers = group_ring_depth(
-            self.theta, descriptor, group, self.depths
-        )
+        buffers = self.quantities.register_buffers(descriptor, group)
         if prefetch_steps:
-            slots, _source = _read_placement(
-                self.theta,
+            slots, _source = self.quantities.read_placement(
                 descriptor,
-                self.depths,
-                prefetch_steps=prefetch_steps,
+                prefetch_steps,
                 groups=groups or (group,),
-                plans=self.schedule_plan,
             )
             expression = slots[0][1]
             for axis in expression.free_axes():
@@ -261,14 +247,9 @@ class RefillOrder:
                         operation._identity
                     ]
                     groups = self.operation_groups.get(operation._identity)
-                    wanted = self.schedule_plan.want(descriptor)
-                    depth = min(
-                        self.schedule_plan.steps(
-                            descriptor, group, wanted
-                        )
-                        for group in (
-                            groups or descriptor.fragment.groups()
-                        )
+                    depth = self.quantities.realized_lead(
+                        descriptor,
+                        self.quantities.selected_lead(descriptor),
                     )
                     key, value, ordinal = self.register_occurrence(
                         transfer.local_tile,
@@ -1408,19 +1389,10 @@ class PhaseBuilder:
                 self.bundle.theta, operand
             ):
                 continue
+            positions = ring_positions(self.bundle.theta, operand)
             for group in operand.fragment.groups():
-                buffers = group_ring_depth(
-                    self.bundle.theta,
-                    operand,
-                    group,
-                    self.bundle.depths,
-                )
-                positions = ring_positions(
-                    self.bundle.theta,
-                    operand,
-                    group,
-                    buffers,
-                )
+                buffers = self.bundle.quantities.register_buffers(
+                    operand, group)
                 turns = max(
                     1,
                     buffers // gcd(buffers, max(1, positions)),
@@ -1739,7 +1711,6 @@ class LoopSkeleton:
         self,
         theta,
         quantities=None,
-        schedule=None,
         emitter=None,
         operation_bundle=None,
     ):
@@ -1748,23 +1719,13 @@ class LoopSkeleton:
                 raise TypeError(
                     "operation_bundle must be a ThetaOperationBundle"
                 )
-            if emitter is not None or quantities is not None \
-                    or schedule is not None:
+            if emitter is not None or quantities is not None:
                 raise TypeError(
                     "operation_bundle cannot be combined with emitter "
                     "or quantity overrides"
                 )
             bundle = operation_bundle
         else:
-            if quantities is None:
-                quantities = QuantityTable(theta, plans=schedule)
-            elif schedule is not None \
-                    and quantities.schedule is not schedule:
-                quantities = QuantityTable(
-                    theta,
-                    quantities.depths,
-                    schedule,
-                )
             emitter = emitter or ThetaEmitter(theta, quantities)
             if not isinstance(emitter, ThetaEmitter):
                 raise TypeError("emitter must be a ThetaEmitter")

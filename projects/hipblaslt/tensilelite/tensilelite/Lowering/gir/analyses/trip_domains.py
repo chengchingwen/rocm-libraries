@@ -11,12 +11,17 @@ empty intersection is the exclusion.
 
 The domain is a bounded enumeration of trip counts, matching what StinkyTofu already reasons in,
 so the frame contract ships the answer rather than the condition.
+
+An edge's domain says which trips MAY take it; its LIVE trips say which of those can still
+finish the program.  A trip that a later loop never lets out has no path to the end, so every
+edge on the way in refuses it -- that is how a branch arm is excluded from a loop it can enter
+but never leave.
 """
 
 from __future__ import annotations
 
 from ..analysis import Analysis
-from ..nodes import BlockRoleKind, CondChain, CondGoto, Goto
+from ..nodes import BlockRoleKind, CondChain, CondGoto, Goto, successor_labels
 
 #: Small enough to enumerate, large enough that every peel/drain literal has room above it.
 TRIP_FLOOR = 4
@@ -46,7 +51,6 @@ def trip_limit(prog):
     """The enumeration bound: every literal a terminator tests, plus headroom."""
     limit = TRIP_FLOOR
     for blk in prog.blocks.values():
-        term = blk.term
         for pred, _t in _preds_of(blk)[0]:
             if not pred.rhs.var:
                 limit = max(limit, int(pred.rhs.const) + TRIP_HEADROOM)
@@ -67,13 +71,18 @@ def _holds(pred, symbol, trip):
 class TripDomainSet:
     """`{(src, dst): frozenset(trips)}`, plus the universe every domain is a subset of."""
 
-    def __init__(self, universe, edges):
+    def __init__(self, universe, edges, live=None):
         self.universe = frozenset(universe)
         self._edges = dict(edges)
+        self._live = dict(live or {})
 
     def admits(self, src, dst):
         """The trips that can take this edge; the universe when nothing narrows it."""
         return self._edges.get((src, dst), self.universe)
+
+    def live(self, src, dst):
+        """The admitted trips that can still reach the end of the program through this edge."""
+        return self._live.get((src, dst), self.admits(src, dst))
 
 
 class TripDomains(Analysis):
@@ -149,7 +158,7 @@ class TripDomains(Analysis):
                 _narrow(edges, lab, default, unmatched)
             elif isinstance(blk.term, CondGoto):
                 _narrow(edges, lab, blk.term.f_target, unmatched)
-        return TripDomainSet(universe, edges)
+        return TripDomainSet(universe, edges, _live_trips(prog, universe, edges))
 
 
 def _narrow(edges, src, dst, domain):
@@ -158,3 +167,41 @@ def _narrow(edges, src, dst, domain):
         return
     key = (src, dst)
     edges[key] = frozenset(domain) | edges.get(key, frozenset())
+
+
+def _reach(seeds, steps):
+    """Every node reachable from `seeds` along `steps`, a `{node: [node]}` map."""
+    seen, pending = set(seeds), list(seeds)
+    while pending:
+        for nxt in steps.get(pending.pop(), ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                pending.append(nxt)
+    return seen
+
+
+def _live_trips(prog, universe, admitted):
+    """`{(src, dst): trips}` that take the edge on some path from the entry to the end.
+
+    A trip count is one fixed number here, and a loop's exit edges admit only the counts the loop
+    can finish on, so a count no exit admits cannot leave the loop it entered.  Edges leaving the
+    block table are the program's exits; a program with none keeps its plain domains.
+    """
+    edges = [(src, dst) for src, blk in prog.blocks.items()
+             for dst in dict.fromkeys(successor_labels(blk))]
+    ends = {dst for _src, dst in edges if dst not in prog.blocks}
+    if not ends:
+        return {}
+    live = {}
+    for trip in universe:
+        taken = [edge for edge in edges if trip in admitted.get(edge, universe)]
+        onward, backward = {}, {}
+        for src, dst in taken:
+            onward.setdefault(src, []).append(dst)
+            backward.setdefault(dst, []).append(src)
+        entered = _reach({prog.entry}, onward)
+        finishing = _reach(ends, backward)
+        for src, dst in taken:
+            if src in entered and dst in finishing:
+                live[(src, dst)] = live.get((src, dst), frozenset()) | {trip}
+    return {edge: live.get(edge, frozenset()) for edge in edges}
