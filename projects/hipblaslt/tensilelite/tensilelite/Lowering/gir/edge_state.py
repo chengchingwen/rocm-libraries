@@ -24,7 +24,7 @@ class Absolute:
 
 @dataclass(frozen=True)
 class Relative:
-    """Phase bind: loop-carried advance along an axis (e.g. ``_steady_copy``)."""
+    """Phase bind: loop-carried advance along an axis (a loop or a steady copy)."""
 
     axis: Any
     delta: int = 1

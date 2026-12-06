@@ -9,7 +9,6 @@ from collections.abc import Callable
 from .values import IRTypeError, TransformRefused
 from .expr import (
     And,
-    Axis,
     FALSE,
     Not,
     Or,
@@ -133,64 +132,6 @@ def unroll(program: Program, loop: Loop) -> Program:
         body = _specialize_body(loop.body, {loop.axis: value})
         bodies.append(Let(loop.axis, value, body))
     return replace(program, loop, tuple(bodies))
-
-
-def _repeat_steady(program: Program, copies: int) -> Program:
-    """Materialize the target-derived steady ring period in Program structure."""
-
-    if not isinstance(copies, int) or isinstance(copies, bool) or copies < 1:
-        raise IRTypeError("steady copy count must be a positive integer")
-    if copies == 1:
-        return program
-    copy_axis = Axis("_steady_copy", copies)
-    changed = 0
-
-    def edit_body(body, active=None):
-        nonlocal changed
-        current = active
-        output = []
-        for node in body:
-            if isinstance(node, Region):
-                current = node.tag
-                output.append(node)
-                continue
-            if isinstance(node, Loop):
-                child = edit_body(node.body, current)
-                if current is STEADY and node.hi.free_params():
-                    child = tuple(
-                        Let(copy_axis, index, child)
-                        for index in range(copies)
-                    )
-                    changed += 1
-                node = Loop(node.axis, node.lo, node.hi, child)
-            elif isinstance(node, Cond):
-                node = Cond(
-                    node.pred,
-                    edit_body(node.then_body, current),
-                    edit_body(node.else_body, current),
-                )
-            elif isinstance(node, Let):
-                node = Let(node.axis, node.value, edit_body(node.body, current))
-            elif isinstance(node, Switch):
-                node = Switch(
-                    node.expression,
-                    tuple(
-                        (value, edit_body(case, current))
-                        for value, case in node.cases
-                    ),
-                    edit_body(node.otherwise, current),
-                )
-            output.append(node)
-        return tuple(output)
-
-    body = edit_body(program.body)
-    if changed != 1:
-        raise TransformRefused(
-            f"expected one symbolic steady Loop, found {changed}"
-        )
-    axes = (*program.axes, copy_axis)
-    program.axes = axes
-    return program.with_body(body, check=False)
 
 
 def _replace_predicate(original: Pred, extra: Pred) -> Pred:
@@ -1123,39 +1064,6 @@ def _schedule_runs(
                     else scheduled
                 )
             index = stop
-        return tuple(output)
-
-    return program.with_body(edit_body(program.body), check=False)
-
-
-def _append_region(
-    program: Program,
-    region,
-    nodes: tuple[LoopIR, ...],
-) -> Program:
-    """Append nodes to every matching marker-delimited region in the Program."""
-
-    if not isinstance(nodes, tuple) \
-            or not all(isinstance(node, LoopIR) for node in nodes):
-        raise IRTypeError("append_region.nodes must be LoopIR values")
-
-    def edit_body(body):
-        body = tuple(
-            _rebuild_children(node, edit_body)[0]
-            for node in body
-        )
-        output = []
-        index = 0
-        while index < len(body):
-            marker = body[index]
-            output.append(marker)
-            index += 1
-            if not isinstance(marker, Region) or marker.tag is not region:
-                continue
-            while index < len(body) and not isinstance(body[index], Region):
-                output.append(body[index])
-                index += 1
-            output.extend(nodes)
         return tuple(output)
 
     return program.with_body(edit_body(program.body), check=False)
