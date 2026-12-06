@@ -21,7 +21,7 @@ from tensilelite.Lowering.cfg_patterns import (
 )
 from tensilelite.Lowering.gir import check_plan
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-from tensilelite.Tests.unit.test_loopmodel import (
+from test_loopmodel import (
     BF16_NT_KMN,
     build_gir,
     decode_theta,

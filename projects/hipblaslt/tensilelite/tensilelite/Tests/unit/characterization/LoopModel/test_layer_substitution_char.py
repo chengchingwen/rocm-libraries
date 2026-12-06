@@ -16,7 +16,7 @@ from tensilelite.LoopModel.loopir import (
 from tensilelite.Lowering.cfg_patterns import CfgPattern, LinearPhase
 from tensilelite.Lowering.gir import check_plan
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
-from tensilelite.Tests.unit.test_loopmodel import BF16_NT_KMN, decode_theta, theta
+from test_loopmodel import BF16_NT_KMN, decode_theta, theta
 
 
 def test_rewritten_loopir_relowers_from_the_new_tree():
