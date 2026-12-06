@@ -721,7 +721,7 @@ def residue_stride(buffers: int, period: int) -> int:
     return (-period // gcd(buffers, period)) % copies
 
 
-class AssemblyContext:
+class PhaseBuilder:
     """Own phase construction and post-emission LoopIR transforms."""
 
     def __init__(self, bundle):
@@ -957,8 +957,39 @@ class AssemblyContext:
             )
         return current
 
-    def drain_and_short(self, program):
-        """Normalize the SHORT arm of the directly constructed pipeline."""
+    @staticmethod
+    def _is_tensor_load(operation):
+        return (
+            isinstance(operation, Movement)
+            and operation.op is TENSOR_LOAD
+        )
+
+    def _deferred_copies(self, program):
+        """Tensor loads a steady loop carries at its end, not its copy-first ones."""
+
+        return tuple(
+            operation
+            for operation in operations(program)
+            if (
+                self._is_tensor_load(operation)
+                and not any(
+                    transfer.local_tile.operand.name
+                    in self.bundle.copy_first
+                    for transfer in operation.transfers
+                )
+            )
+        )
+
+    def _unroll_copies(self, program, region):
+        return _unroll_runs(
+            program,
+            regions=region,
+            selector=self._is_tensor_load,
+            key=self._copy_order_key,
+        )
+
+    def normalize_short(self, program):
+        """The SHORT phase: original reads, simplified guards, hoisted loads."""
 
         program = _rewrite_region(
             program,
@@ -983,16 +1014,13 @@ class AssemblyContext:
             operations=tuple(
                 operation
                 for operation in operations(program)
-                if (
-                    isinstance(operation, Movement)
-                    and operation.op is TENSOR_LOAD
-                )
+                if self._is_tensor_load(operation)
             ),
         )
-        return program
+        return self._unroll_copies(program, SHORT)
 
-    def prologue_and_copies(self, program):
-        """Merge fill reads into the prologue and materialize copy runs."""
+    def merge_prologue(self, program):
+        """The prologue phase: pipeline peels and preloaded fills, one region."""
 
         if self.bundle.fill_reads:
             program = _append_region(
@@ -1009,32 +1037,22 @@ class AssemblyContext:
             ),
             key=self._prefetch_order_key,
         )
+        return self._unroll_copies(program, PROLOGUE)
+
+    def finish_steady(self, program):
+        """The steady phase: deferred copies, then materialized copy runs."""
+
         program = _defer_loops(
             program,
             regions=STEADY,
-            operations=tuple(
-                operation
-                for operation in operations(program)
-                if (
-                    isinstance(operation, Movement)
-                    and operation.op is TENSOR_LOAD
-                    and not any(
-                        transfer.local_tile.operand.name
-                        in self.bundle.copy_first
-                        for transfer in operation.transfers
-                    )
-                )
-            ),
+            operations=self._deferred_copies(program),
         )
-        return _unroll_runs(
-            program,
-            regions=(PROLOGUE, STEADY, DRAIN, SHORT),
-            selector=lambda operation: (
-                isinstance(operation, Movement)
-                and operation.op is TENSOR_LOAD
-            ),
-            key=self._copy_order_key,
-        )
+        return self._unroll_copies(program, STEADY)
+
+    def finish_drain(self, program):
+        """The drain phase. Its last step already carries the suppressed reads."""
+
+        return self._unroll_copies(program, DRAIN)
 
     def copy_steady(self, program, copies):
         """Materialize N steady copies and the generic ring residue switch."""
@@ -1157,8 +1175,8 @@ class AssemblyContext:
                 current, loop, ((operation, 1),))
         return current
 
-    def refill_and_steady(self, program):
-        """Apply refill occurrence ordering and ensure a STEADY marker."""
+    def refill(self, program):
+        """Refill ordering, owned by the shape and applied after its phases."""
 
         if (
             self.bundle.needs_refill_schedule
@@ -1428,8 +1446,6 @@ class AssemblyContext:
         return next(iter(strides), None)
 
     def _materialize_ring_residue(self, program, copies):
-        if copies not in (2, 3, 4):
-            return program
         stride = self._ring_residue(copies)
         if stride is None:
             return program
@@ -1528,17 +1544,30 @@ class AssemblyContext:
                 "ring-residue materialization has no reduction shape Loop"
             )
 
+        # The selector sums every inner summation axis. An axis whose loop is
+        # gone and whose extent is 1 can only be 0, so it contributes nothing;
+        # naming it would make the Switch unresolvable. Any other unbound axis
+        # still varies, and one selector cannot say which value a copy is at.
+        bound = {
+            node.axis
+            for node in walk(first_body)
+            if isinstance(node, Loop)
+        }
         loop_iters = 1
         position = Expr.constant(0)
-        stride = 1
+        step = 1
         for axis in reversed(reduction_axes):
-            position = position + stride * axis
-            extent = int(axis.extent.constant_value)
-            stride *= max(1, extent)
-            loop_iters *= max(1, extent)
-        residue = (
-            stride * (copy_axis * loop_iters + position) % copies
-        )
+            extent = max(1, int(axis.extent.constant_value))
+            if axis in bound:
+                position = position + step * axis
+            elif extent != 1:
+                raise RuntimeError(
+                    f"residue axis {axis.name} has extent {extent} "
+                    "but no loop binds it"
+                )
+            step *= extent
+            loop_iters *= extent
+        residue = step * (copy_axis * loop_iters + position) % copies
         dispatch = Switch(
             residue,
             tuple((value, target.body) for value in range(copies)),
@@ -1619,25 +1648,52 @@ class LoopShape(ABC):
         return False
 
     @abstractmethod
-    def assemble(self, program, skeleton):
+    def construct(self, program, phases):
         """Construct one shape and return its LoopIR Program."""
         ...
 
 
 class StandardPipelineShape(LoopShape):
-    """Merged prologue, steady, drain-by-construction, and optional SHORT."""
+    """Build the pipeline by phase, not by a chain of whole-program rewrites.
 
-    def assemble(self, program, skeleton):
-        assembly = skeleton.assembly
-        program = assembly.construct_pipelines(program)
-        program = assembly.drain_and_short(program)
-        program = assembly.prologue_and_copies(program)
-        program = assembly.refill_and_steady(program)
+    ``construct_pipelines`` lays down one prologue, steady, and drain per
+    runtime axis (the last drain step already uses the suppressed reads),
+    and a SHORT arm where the trip is shorter than the peel.  Each phase
+    method then finishes only its own region: SHORT, an optional nested
+    pipeline, the merged prologue, steady, and drain.  Refill ordering is
+    the one pass that runs after the phases.
+    """
+
+    def construct(self, program, phases):
+        program = phases.construct_pipelines(program)
+        program = self.short(program, phases)
+        program = self.nest(program, phases)
+        program = self.prologue(program, phases)
+        program = self.steady(program, phases)
+        program = self.drain(program, phases)
+        return self.refill(program, phases)
+
+    def short(self, program, phases):
+        return phases.normalize_short(program)
+
+    def nest(self, program, phases):
         return program
 
+    def prologue(self, program, phases):
+        return phases.merge_prologue(program)
 
-class CopyLoopShape(LoopShape):
-    """N-copy steady pipeline with generic ring-residue dispatch."""
+    def steady(self, program, phases):
+        return phases.finish_steady(program)
+
+    def drain(self, program, phases):
+        return phases.finish_drain(program)
+
+    def refill(self, program, phases):
+        return phases.refill(program)
+
+
+class CopyLoopShape(StandardPipelineShape):
+    """Steady phase replicated ``copies`` times, with ring-residue dispatch."""
 
     def __init__(self, copies: int):
         self.copies = copies
@@ -1650,21 +1706,13 @@ class CopyLoopShape(LoopShape):
         )
         return cls(copies) if copies > 1 else None
 
-    def assemble(self, program, skeleton):
-        assembly = skeleton.assembly
-        program = assembly.construct_pipelines(program)
-        program = assembly.drain_and_short(program)
-        program = assembly.prologue_and_copies(program)
-        program = assembly.copy_steady(program, self.copies)
-        program = assembly.refill_and_steady(program)
-        return program
+    def steady(self, program, phases):
+        program = super().steady(program, phases)
+        return phases.copy_steady(program, self.copies)
 
 
-class NestedPapShape(LoopShape):
-    """Explicit nested PROLOGUE/STEADY/DRAIN pipeline inside steady."""
-
-    def __init__(self, copies=1):
-        self.copies = max(1, int(copies))
+class NestedPapShape(CopyLoopShape):
+    """Steady phase whose finite movement loop is itself a pipeline."""
 
     @classmethod
     def from_context(cls, context):
@@ -1672,16 +1720,8 @@ class NestedPapShape(LoopShape):
             return None
         return cls(context.bundle.quantities.steady_copy_count())
 
-    def assemble(self, program, skeleton):
-        assembly = skeleton.assembly
-        program = assembly.construct_pipelines(program)
-        program = assembly.drain_and_short(program)
-        program = assembly.nested_pap(program)
-        program = assembly.prologue_and_copies(program)
-        if self.copies > 1:
-            program = assembly.copy_steady(program, self.copies)
-        program = assembly.refill_and_steady(program)
-        return program
+    def nest(self, program, phases):
+        return phases.nested_pap(program)
 
 
 _NESTED_SHAPE_REGISTRATION = LoopShape.register(
@@ -1695,7 +1735,7 @@ _COPY_SHAPE_REGISTRATION = LoopShape.register(
 
 
 class LoopSkeleton:
-    """Own theta emission, shape selection, assembly, and finalization."""
+    """Own theta emission, shape selection, phase construction, and finalization."""
 
     def __init__(
         self,
@@ -1732,14 +1772,14 @@ class LoopSkeleton:
                 raise TypeError("emitter must be a ThetaEmitter")
             bundle = emitter.emit()
         self.operations = bundle
-        self.assembly = AssemblyContext(bundle)
+        self.phases = PhaseBuilder(bundle)
         self.profile_factory = ThetaProfileFactory(bundle)
 
     def build(self, *, verify=True) -> DecodedSchedule:
         """Build a schedule from theta through the selected shape plugin."""
         program = self.operations.seed_program()
-        program = self.assembly.place_and_retime(program)
-        shape = LoopShape.find(self.assembly)
-        program = shape.assemble(program, self)
+        program = self.phases.place_and_retime(program)
+        shape = LoopShape.find(self.phases)
+        program = shape.construct(program, self.phases)
         program.shape = type(shape).__name__
         return self.profile_factory.finalize(program, verify=verify)

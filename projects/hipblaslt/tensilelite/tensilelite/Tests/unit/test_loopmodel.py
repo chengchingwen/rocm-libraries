@@ -3948,7 +3948,7 @@ def test_loop_shape_registry_allows_a_more_specific_plugin():
         def matches(cls, _context):
             return True
 
-        def assemble(self, program, _skeleton):
+        def construct(self, program, _phases):
             return program
 
     token = LoopShape.register(CustomShape, priority=10_000)
@@ -4017,7 +4017,7 @@ def test_standard_shape_does_not_call_the_legacy_pipeline_transform(monkeypatch)
 
 @pytest.mark.parametrize(
     "buffers,period,copies,stride",
-    ((2, 1, 2, 1), (3, 4, 3, 2), (4, 1, 4, 3)),
+    ((2, 1, 2, 1), (3, 4, 3, 2), (4, 1, 4, 3), (5, 1, 5, 4), (5, 2, 5, 3)),
 )
 def test_copy_shape_residue_is_generic(buffers, period, copies, stride):
     from math import gcd
@@ -4027,9 +4027,9 @@ def test_copy_shape_residue_is_generic(buffers, period, copies, stride):
     assert residue_stride(buffers, period) == stride
 
 
-@pytest.mark.parametrize("copies", (2, 3, 4))
+@pytest.mark.parametrize("copies", (2, 3, 4, 5))
 def test_copy_steady_materializes_requested_copy_count(copies):
-    from tensilelite.LoopModel.skeleton import AssemblyContext
+    from tensilelite.LoopModel.skeleton import PhaseBuilder
 
     trips = loopir.Param("T")
     iteration = loopir.Axis("iter", trips)
@@ -4042,8 +4042,8 @@ def test_copy_steady_materializes_requested_copy_count(copies):
             loopir.Loop(iteration, 0, trips, ()),
         ),
     )
-    context = AssemblyContext(SimpleNamespace(read_operands=()))
-    copied = context.copy_steady(program, copies)
+    phases = PhaseBuilder(SimpleNamespace(read_operands=()))
+    copied = phases.copy_steady(program, copies)
     lets = tuple(
         node for node in loopir.walk(copied)
         if isinstance(node, loopir.Let)
@@ -4053,7 +4053,7 @@ def test_copy_steady_materializes_requested_copy_count(copies):
     assert {node.value.constant_value for node in lets} == set(range(copies))
 
 
-def test_five_copy_shape_does_not_invent_an_unlowerable_residue_switch():
+def test_five_copy_shape_materializes_a_resolvable_residue_switch():
     point = theta({
         "MatrixInstruction": [16, 16, 128, 1, 1, 4, 4, 2, 2],
         "MIWaveTile": [4, 4],
@@ -4088,10 +4088,18 @@ def test_five_copy_shape_does_not_invent_an_unlowerable_residue_switch():
         if axis.name == "_steady_copy"
     )
     assert copy_axis.extent.constant_value == 5
-    assert not any(
-        isinstance(node, loopir.Switch)
-        for node in loopir.walk(decoded.program)
+    switches = tuple(
+        node for node in loopir.walk(decoded.program)
+        if isinstance(node, loopir.Switch)
     )
+    assert switches
+    assert {len(node.cases) for node in switches} == {5}
+    # Ki has extent 1 and no loop, so the selector must not name it. Ko and
+    # the steady-copy Let are the bindings lowering can evaluate.
+    assert {axis.name for axis in switches[0].expression.free_axes()} == {
+        "_steady_copy",
+        "Ko",
+    }
     assert lower_to_gir(decoded.program, decoded.profile).blocks
 
 
