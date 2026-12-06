@@ -1,6 +1,12 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""Theta frontend for the address-agnostic LoopIR."""
+"""Theta frontend for the address-agnostic LoopIR.
+
+``ThetaEmitter`` emits theta's phase-free iteration nest and the facts a loop
+shape needs to phase it (a ``ThetaOperationBundle``); ``skeleton`` builds the
+shape.  ``ThetaProfileFactory`` and ``profile_for_program`` finalize the
+target facts lowering reads beside the Program.
+"""
 
 from __future__ import annotations
 
@@ -11,11 +17,9 @@ import itertools
 from . import geometry
 from .loopir import (
     DS_LOAD,
-    GLOBAL,
     IMMEDIATE,
     INPUT,
     OUTPUT,
-    REGISTER,
     SHARED,
     TENSOR_LOAD,
     WAVE,
@@ -494,7 +498,6 @@ class ThetaOperationBundle:
     suppressed_reads: object
     register_inplace: frozenset
     shared_inplace: frozenset
-    shape_hint: str = ""
 
     @property
     def depths(self):
@@ -579,9 +582,6 @@ class ThetaProfileFactory:
         return DecodedSchedule(program, self.profile(program))
 
 
-
-
-
 def profile_for_program(theta, program: Program, quantities=None):
     """Build target facts for hand-authored LoopIR without invoking a shape."""
 
@@ -626,8 +626,26 @@ def profile_for_program(theta, program: Program, quantities=None):
             (ThetaTargetProfile.read_signature(operation),)
         )
 
-    requested_steps = schedule.read_ahead_steps
-    register_inplace = frozenset(
+    return ThetaTargetProfile(
+        theta,
+        depths,
+        schedule,
+        read_prefetch,
+        read_advances,
+        {operation._identity: () for operation in final_reads},
+        read_signatures,
+        register_inplace_operands(theta, quantities),
+        shared_inplace_operands(theta),
+        copy_first_operands(theta, quantities),
+    )
+
+
+def register_inplace_operands(theta, quantities) -> frozenset:
+    """Read operands whose register refill reuses its slot in some group."""
+
+    depths = quantities.depths
+    schedule = quantities.schedule
+    return frozenset(
         operand.name
         for operand in theta.operands
         if operand.trajectory.fragment_fill is not None
@@ -636,7 +654,7 @@ def profile_for_program(theta, program: Program, quantities=None):
             or loads_in_place(
                 theta,
                 operand,
-                requested_steps,
+                schedule.read_ahead_steps,
                 depths,
                 groups=(group,),
                 plans=schedule,
@@ -644,8 +662,13 @@ def profile_for_program(theta, program: Program, quantities=None):
             for group, depth in depths.groups_of(operand.name).items()
         )
     )
+
+
+def shared_inplace_operands(theta) -> frozenset:
+    """Copy operands whose LDS refill overwrites a generation in flight."""
+
     chunk = theta.summation_chunk_name()
-    shared_inplace = frozenset(
+    return frozenset(
         operand.name
         for operand in theta.operands
         if operand.trajectory.shared is not None
@@ -658,23 +681,16 @@ def profile_for_program(theta, program: Program, quantities=None):
             )
         )
     )
-    copy_first = frozenset(
+
+
+def copy_first_operands(theta, quantities) -> frozenset:
+    """Copy operands whose tensor load leads the steady body."""
+
+    return frozenset(
         operand.name
         for operand in theta.operands
         if operand.trajectory.shared is not None
         and quantities.copy_must_lead(operand)
-    )
-    return ThetaTargetProfile(
-        theta,
-        depths,
-        schedule,
-        read_prefetch,
-        read_advances,
-        {operation._identity: () for operation in final_reads},
-        read_signatures,
-        register_inplace,
-        shared_inplace,
-        copy_first,
     )
 
 
@@ -688,7 +704,11 @@ def _coverage_anchor(guard_axes, anchor, advance):
 
 
 class ThetaEmitter:
-    """Emit theta's phase-free operation and iteration nest."""
+    """Emit theta's phase-free operation and iteration nest.
+
+    Construction declares the LoopIR axes and operands and fixes the issue
+    order of copies and reads.  ``emit`` builds the tree and the bundle once.
+    """
 
     def __init__(self, theta, quantities=None):
         self.theta = theta
@@ -701,41 +721,11 @@ class ThetaEmitter:
             if operand.trajectory.fragment_fill is not None
             and not operand.is_output
         )
-        requested_steps = self.schedule.read_ahead_steps
-        self._register_inplace = {
-            (operand.name, group)
-            for operand in theta.operands
-            if operand.trajectory.fragment_fill is not None
-            for group, depth in self.depths.groups_of(operand.name).items()
-            if depth < 2 or loads_in_place(
-                theta,
-                operand,
-                requested_steps,
-                self.depths,
-                groups=(group,),
-                plans=self.schedule,
-            )
-        }
-        chunk = theta.summation_chunk_name()
-        self._shared_inplace = frozenset(
-            operand.name
-            for operand in theta.operands
-            if operand.trajectory.shared is not None
-            and (
-                operand.trajectory.shared.ring_depth < 2
-                or operand.trajectory.shared.ring_depth
-                <= (
-                    theta.off_at(operand, TENSOR_LOAD, chunk)
-                    if chunk is not None else 0
-                )
-            )
-        )
-        self.copy_first = frozenset(
-            operand.name
-            for operand in theta.operands
-            if operand.trajectory.shared is not None
-            and self.quantities.copy_must_lead(operand)
-        )
+        self._register_inplace = register_inplace_operands(
+            theta, self.quantities)
+        self._shared_inplace = shared_inplace_operands(theta)
+        self.copy_first = copy_first_operands(theta, self.quantities)
+
         self.params = []
         self.axes = []
         self.axis_by_name = {}
@@ -747,79 +737,101 @@ class ThetaEmitter:
             self.agents = ((self.wave_axis, WAVE),)
         self.operands = {}
         self._declare_operands()
+
+        # Filled in as operations are created.
         self.operation_offsets = {}
         self.operation_operand = {}
         self.operation_groups = {}
         self.copy_completions = {}
+        self._read_cache = {}
+        self._retime_cache = {}
+        self._emission = None
+
         self._operand_order = {
             operand.name: index for index, operand in enumerate(theta.operands)
         }
-        levels = [
-            axis.name for axis in theta.inner_axes()
-            if axis.name not in theta.wave_served_axes()
-        ]
-        self._level_positions = {name: index for index, name in enumerate(levels)}
-        copy_operands = [
-            operand for operand in theta.operands
-            if operand.trajectory.shared_fill is not None
-        ]
-
-        def copy_priority(operand):
-            unit = next(
-                (
-                    members for _key, members, _regions in theta.movement_units()
-                    if operand in members
-                ),
-                [operand],
-            )
-            return (
-                min(self._read_site(member) for member in unit),
-                sum(
-                    geometry.operand_tile_bytes(theta, member)
-                    // max(1, member.split)
-                    for member in unit
-                ),
-                self._operand_order[operand.name],
-            )
-
-        self.copy_operands = tuple(sorted(copy_operands, key=copy_priority))
-        self.copy_rank = {}
-        for rank, operand in enumerate(self.copy_operands):
-            key = next(
-                (
-                    key for key, members, _regions in theta.movement_units()
-                    if operand in members
-                ),
-                (operand.name,),
-            )
-            for name in key:
-                self.copy_rank.setdefault(name, rank)
-        self.read_operands = tuple(
+        self.inner_levels = tuple(
+            descriptor for descriptor in theta.inner_axes()
+            if descriptor.name not in theta.wave_served_axes()
+        )
+        self._level_positions = {
+            descriptor.name: index
+            for index, descriptor in enumerate(self.inner_levels)
+        }
+        self.copy_operands = self._ordered_copy_operands()
+        self.copy_rank = self._copy_ranks()
+        read_operands = tuple(
             operand for operand in theta.operands
             if operand.trajectory.fragment_fill is not None
             and not operand.is_output
         )
         self.read_level = {
             operand.name: geometry.operand_level(theta, operand, DS_LOAD)
-            for operand in self.read_operands
+            for operand in read_operands
         }
-        self.inner_levels = tuple(
-            descriptor for descriptor in theta.inner_axes()
-            if descriptor.name not in theta.wave_served_axes()
-        )
         self.read_operands = tuple(sorted(
-            self.read_operands,
-            key=self._read_issue_priority_descriptor,
+            read_operands,
+            key=self._read_issue_priority,
         ))
+        self.leaf_axis = self._leaf_axis()
+
+    def _movement_unit(self, operand):
+        """``(key, members)`` of the movement unit that carries ``operand``."""
+
+        return next(
+            (
+                (key, members)
+                for key, members, _regions in self.theta.movement_units()
+                if operand in members
+            ),
+            ((operand.name,), [operand]),
+        )
+
+    def _ordered_copy_operands(self):
+        """Copies in issue order: earlier-read unit, then larger, then theta order."""
+
+        def priority(operand):
+            _key, unit = self._movement_unit(operand)
+            return (
+                min(self._read_site(member) for member in unit),
+                sum(
+                    geometry.operand_tile_bytes(self.theta, member)
+                    // max(1, member.split)
+                    for member in unit
+                ),
+                self._operand_order[operand.name],
+            )
+
+        return tuple(sorted(
+            (
+                operand for operand in self.theta.operands
+                if operand.trajectory.shared_fill is not None
+            ),
+            key=priority,
+        ))
+
+    def _copy_ranks(self):
+        """Each operand's copy rank; members of one unit share the first."""
+
+        ranks = {}
+        for rank, operand in enumerate(self.copy_operands):
+            key, _members = self._movement_unit(operand)
+            for name in key:
+                ranks.setdefault(name, rank)
+        return ranks
+
+    def _leaf_axis(self):
+        """The innermost level the WMMA iterates, where compute is placed."""
+
         wmma_axes = (
             {
                 axis
-                for operand in theta.output_operands()
-                for axis in geometry.presence(theta, operand)
+                for operand in self.theta.output_operands()
+                for axis in geometry.presence(self.theta, operand)
             }
-            | set(geometry.summation_names(theta))
+            | set(geometry.summation_names(self.theta))
         )
-        self.leaf_axis = next(
+        return next(
             (
                 descriptor.name
                 for descriptor in reversed(self.inner_levels)
@@ -827,9 +839,8 @@ class ThetaEmitter:
             ),
             self.inner_levels[-1].name if self.inner_levels else None,
         )
-        self._read_cache = {}
-        self._compute_cache = None
-        self._emission = None
+
+    # --- axes, operands and tiles --------------------------------------------
 
     def _declare_axes(self):
         runtime = 0
@@ -888,17 +899,16 @@ class ThetaEmitter:
             return descriptor.effect(tile, self.wave_axis, region)
         return Effect(tile)
 
-    def _read_tiles(self, descriptor):
-        """The tiles ONE read of `descriptor` fills -- theta's merge, as the expression it is."""
-        tile = self._tile(descriptor)
-        movement = descriptor.trajectory.fragment_fill
-        coverage = movement.coverage if movement is not None else None
-        return tuple(
-            tile.operand[indices]
-            for indices in geometry.coverage_tile_group(
-                self.theta, descriptor, coverage, tile
-            )
-        )
+    def _nested(self, node, axis_names):
+        body = (node,)
+        for descriptor in reversed(self.theta.inner_axes()):
+            if descriptor.name not in axis_names:
+                continue
+            axis = self.axis_by_name[descriptor.name]
+            body = (Loop(axis, 0, axis.extent, body),)
+        return body
+
+    # --- movements and the global-to-shared copy nest ------------------------
 
     def _movement(self, descriptor, movement):
         op = movement.op
@@ -930,6 +940,39 @@ class ThetaEmitter:
         self.operation_operand[operation._identity] = descriptor
         return operation
 
+    def _movement_axes(self, descriptor, movement):
+        if movement.op is TENSOR_LOAD:
+            return set(descriptor.region_axes)
+        try:
+            return {
+                axis.name
+                for axis in geometry.presence_axes(
+                    self.theta,
+                    descriptor,
+                    hop=movement,
+                )
+            }
+        except Exception:
+            return set(self._operand_axis_names(descriptor))
+
+    def _copy_completion(self, unit, region):
+        key = (
+            tuple(unit),
+            int(region) if self.theta.per_region_completion else None,
+        )
+        return self.copy_completions.setdefault(
+            key,
+            CompletionClass("tensor", WAVE),
+        )
+
+    def _read_site(self, descriptor):
+        """Where this operand's LDS read sits in the nest; -1 is outside every level.
+
+        Smaller is earlier: an operand read at an outer level is reached before one read inside it.
+        """
+        return self._level_positions.get(
+            geometry.operand_level(self.theta, descriptor, DS_LOAD), -1)
+
     def copy_steps(self, key, members, region_count):
         """`(region, members moving together)` in issue order, one entry per tensor_load.
 
@@ -958,166 +1001,113 @@ class ThetaEmitter:
                 moved[member.name] = region + 1
         return steps
 
-    def _read_site(self, descriptor):
-        """Where this operand's LDS read sits in the nest; -1 is outside every level.
+    def _region_values(self, member, region):
+        """Each region axis of ``member`` at flat ``region`` of its walk."""
 
-        Smaller is earlier: an operand read at an outer level is reached before one read inside it.
+        result = {}
+        value = int(region)
+        for name in reversed(tuple(member.region_axes)):
+            axis = self.axis_by_name[name]
+            span = max(1, int(member.region_span.get(name, 1)))
+            radix = max(1, int(axis.extent.constant_value) // span)
+            result[axis] = (value % radix) * span
+            value //= radix
+        return result
+
+    @staticmethod
+    def _pin(tile, values):
+        """``tile`` with the axes in ``values`` (keyed by ``id``) made constant."""
+
+        if not values:
+            return tile
+        return tile.operand[tuple(
+            Expr.constant(values[id(axis)]) if id(axis) in values
+            else expression
+            for axis, expression in zip(tile.operand.axes, tile.indices)
+        )]
+
+    def _copy_transfers(self, member, region, active):
+        """``member``'s transfers in one copy step: one per covered tile.
+
+        An axis the unit's driver walks but ``member`` does not is covered
+        by enumerating it, so one tensor_load moves every tile of it.
         """
-        return self._level_positions.get(
-            geometry.operand_level(self.theta, descriptor, DS_LOAD), -1)
 
-    def _copy_completion(self, unit, region):
-        key = (
-            tuple(unit),
-            int(region) if self.theta.per_region_completion else None,
+        movement = member.trajectory.shared_fill
+        local_tile = self._tile(
+            member,
+            replacements=self._region_values(member, region),
         )
-        return self.copy_completions.setdefault(
-            key,
-            CompletionClass("tensor", WAVE),
+        semantic_tile = self._tile(member)
+        covered = tuple(
+            axis for axis in local_tile.operand.axes
+            if axis.name in active
+            and axis.name not in member.region_axes
+            and axis.extent.constant_value is not None
+            and int(axis.extent.constant_value) > 1
         )
-
-    def _nested(self, node, axis_names):
-        body = (node,)
-        for descriptor in reversed(self.theta.inner_axes()):
-            if descriptor.name not in axis_names:
-                continue
-            axis = self.axis_by_name[descriptor.name]
-            body = (Loop(axis, 0, axis.extent, body),)
-        return body
-
-    def _movement_axes(self, descriptor, movement):
-        if movement.op is TENSOR_LOAD:
-            return set(descriptor.region_axes)
-        try:
-            return {
-                axis.name
-                for axis in geometry.presence_axes(
-                    self.theta,
-                    descriptor,
-                    hop=movement,
-                )
-            }
-        except Exception:
-            return set(self._operand_axis_names(descriptor))
+        transfers = []
+        for values in itertools.product(*(
+            range(int(axis.extent.constant_value)) for axis in covered
+        )):
+            pinned = {id(axis): value for axis, value in zip(covered, values)}
+            tile = self._pin(local_tile, pinned)
+            transfers.append(Transfer(
+                tile,
+                movement.source.space,
+                movement.destination.space,
+                effect=self._effect(
+                    member,
+                    tile,
+                    semantic_tile=self._pin(semantic_tile, pinned),
+                    region=region,
+                ),
+            ))
+        return transfers
 
     def _copy_nodes(self):
-        by_name = {operand.name: operand for operand in self.theta.operands}
+        """One tensor_load per copy step of each unit, then the unfused copies."""
+
         output = []
         handled = set()
-        units = list(self.theta.movement_units())
-        units.sort(key=lambda unit: min(
-            self.copy_rank.get(member.name, len(self.copy_rank))
-            for member in unit[1]
-        ))
-
-        def region_values(member, region):
-            result = {}
-            value = int(region)
-            for name in reversed(tuple(member.region_axes)):
-                axis = self.axis_by_name[name]
-                span = max(1, int(member.region_span.get(name, 1)))
-                radix = max(
-                    1,
-                    int(axis.extent.constant_value) // span,
-                )
-                result[axis] = (value % radix) * span
-                value //= radix
-            return result
-
-        for _key, members, region_count in units:
+        units = sorted(
+            self.theta.movement_units(),
+            key=lambda unit: min(
+                self.copy_rank.get(member.name, len(self.copy_rank))
+                for member in unit[1]
+            ),
+        )
+        for key, members, region_count in units:
             members = [
                 member for member in members
-                if member.name in by_name
-                and member.trajectory.shared_fill is not None
+                if member.trajectory.shared_fill is not None
             ]
             if not members:
                 continue
             driver = max(members, key=lambda member: max(1, member.split))
             active = set(driver.region_axes)
-            for region, moving in self.copy_steps(_key, members, region_count):
-                transfers = []
-                for member in moving:
-                    movement = member.trajectory.shared_fill
-                    local_tile = self._tile(
-                        member,
-                        replacements=region_values(member, region),
-                    )
-                    semantic_tile = self._tile(member)
-                    covered_axes = tuple(
-                        axis for axis in local_tile.operand.axes
-                        if axis.name in active
-                        and axis.name not in member.region_axes
-                        and axis.extent.constant_value is not None
-                        and int(axis.extent.constant_value) > 1
-                    )
-                    covered_values = tuple(
-                        range(int(axis.extent.constant_value))
-                        for axis in covered_axes
-                    )
-                    for values in (
-                        itertools.product(*covered_values)
-                        if covered_values else ((),)
-                    ):
-                        covered_by_id = {
-                            id(axis): value
-                            for axis, value in zip(covered_axes, values)
-                        }
-                        member_tile = (
-                            local_tile.operand[tuple(
-                                (
-                                    Expr.constant(covered_by_id[id(operand_axis)])
-                                    if id(operand_axis) in covered_by_id
-                                    else expression
-                                )
-                                for operand_axis, expression in zip(
-                                    local_tile.operand.axes,
-                                    local_tile.indices,
-                                )
-                            )]
-                            if covered_axes else local_tile
-                        )
-                        semantic_member = (
-                            semantic_tile.operand[tuple(
-                                (
-                                    Expr.constant(covered_by_id[id(operand_axis)])
-                                    if id(operand_axis) in covered_by_id
-                                    else expression
-                                )
-                                for operand_axis, expression in zip(
-                                    semantic_tile.operand.axes,
-                                    semantic_tile.indices,
-                                )
-                            )]
-                            if covered_axes else semantic_tile
-                        )
-                        transfers.append(Transfer(
-                            member_tile,
-                            movement.source.space,
-                            movement.destination.space,
-                            effect=self._effect(
-                                member,
-                                member_tile,
-                                semantic_tile=semantic_member,
-                                region=region,
-                            ),
-                        ))
-                    handled.add(member.name)
-                if transfers:
-                    operation = Movement(
-                        TENSOR_LOAD,
-                        tuple(transfers),
-                        self._copy_completion(
-                            tuple(member.name for member in members),
-                            region,
-                        ),
-                    )
-                    offsets = {}
-                    for member in members:
-                        offsets.update(dict(
-                            member.trajectory.shared_fill.offsets or {}
-                        ))
-                    self.operation_offsets[operation._identity] = offsets
-                    output.append(operation)
+            for region, moving in self.copy_steps(key, members, region_count):
+                transfers = [
+                    transfer
+                    for member in moving
+                    for transfer in self._copy_transfers(member, region, active)
+                ]
+                handled.update(member.name for member in moving)
+                if not transfers:
+                    continue
+                operation = Movement(
+                    TENSOR_LOAD,
+                    tuple(transfers),
+                    self._copy_completion(
+                        tuple(member.name for member in members),
+                        region,
+                    ),
+                )
+                offsets = {}
+                for member in members:
+                    offsets.update(member.trajectory.shared_fill.offsets or {})
+                self.operation_offsets[operation._identity] = offsets
+                output.append(operation)
         for descriptor in self.copy_operands:
             movement = descriptor.trajectory.shared_fill
             if movement is None or descriptor.name in handled:
@@ -1129,57 +1119,64 @@ class ThetaEmitter:
             ))
         return tuple(output)
 
-    def _reads_for_operand(self, descriptor):
-        cached = self._read_cache.get(descriptor.name)
-        if cached is not None:
-            return cached
+    # --- shared-to-register reads: tiles, order, guards and placement --------
+
+    def _read_tiles(self, descriptor):
+        """The tiles ONE read of `descriptor` fills -- theta's merge, as the expression it is."""
+        tile = self._tile(descriptor)
         movement = descriptor.trajectory.fragment_fill
-        groups = tuple(descriptor.fragment.groups()) or ("g0",)
-        values = []
-        for group in groups:
-            operation = self._movement(descriptor, movement)
-            self.operation_groups[operation._identity] = (group,)
-            values.append(operation)
-        values = tuple(values)
-        self._read_cache[descriptor.name] = values
-        return values
-
-    def _compute_node(self):
-        if self._compute_cache is not None:
-            return self._compute_cache
-        reads = []
-        writes = []
-        read_names = {descriptor.name for descriptor in self.read_operands}
-        for descriptor in self.theta.operands:
-            if descriptor.name not in read_names:
-                continue
-            access = self._tile(descriptor)
-            reads.extend(
-                access for _group in (
-                    tuple(descriptor.fragment.groups()) or ("g0",)
-                )
+        coverage = movement.coverage if movement is not None else None
+        return tuple(
+            tile.operand[indices]
+            for indices in geometry.coverage_tile_group(
+                self.theta, descriptor, coverage, tile
             )
-        for descriptor in self.theta.output_operands():
-            if descriptor.fragment is not None:
-                writes.append(self._tile(descriptor))
-        self._compute_cache = Compute(
-            WMMA,
-            tuple(reads),
-            tuple(writes),
-            IMMEDIATE,
         )
-        return self._compute_cache
 
-    def _refill_split_axes(self, descriptor):
-        """Issue-axis duplication is not a refill schedule."""
-        return ()
+    @staticmethod
+    def _groups(descriptor):
+        return tuple(descriptor.fragment.groups()) or ("g0",)
 
-    def _read_issue_priority_descriptor(self, descriptor):
-        groups = tuple(descriptor.fragment.groups()) or ("g0",)
+    def _ring_width(self, descriptor):
+        """The narrowest register ring among the operand's fragment groups."""
+
+        return min(
+            max(1, int(self.depths.get(descriptor.name, group)))
+            for group in self._groups(descriptor)
+        )
+
+    def _read_order_key(self, descriptor, coordinate, depth):
+        """Reads issue by first use, then copy rank, size, depth, ring, theta order."""
+
+        return (
+            coordinate,
+            self.copy_rank.get(descriptor.name, len(self.copy_rank)),
+            geometry.frag_regs(self.theta, descriptor),
+            depth,
+            self._ring_width(descriptor),
+            self._operand_order[descriptor.name],
+        )
+
+    def _reads_for_operand(self, descriptor):
+        """One read per fragment group, created once."""
+
+        if descriptor.name not in self._read_cache:
+            reads = []
+            for group in self._groups(descriptor):
+                operation = self._movement(
+                    descriptor, descriptor.trajectory.fragment_fill)
+                self.operation_groups[operation._identity] = (group,)
+                reads.append(operation)
+            self._read_cache[descriptor.name] = tuple(reads)
+        return self._read_cache[descriptor.name]
+
+    def _read_issue_priority(self, descriptor):
+        """Order key of the operand's first retimed read."""
+
         wanted = self.schedule.want(descriptor)
         depth = min(
             self.schedule.steps(descriptor, group, wanted)
-            for group in groups
+            for group in self._groups(descriptor)
         )
         advance, strides, span, extents = _readahead_shift(
             self.theta,
@@ -1187,7 +1184,6 @@ class ThetaEmitter:
             depth,
             self.depths,
             plans=self.schedule,
-            split_axes=self._refill_split_axes(descriptor),
         )
         coverage = geometry.read_coverage(self.theta, descriptor)
         varying = set(geometry.varying_axes(self.theta, descriptor))
@@ -1207,26 +1203,14 @@ class ThetaEmitter:
             if axis.name in varying else 0
             for axis in self.theta.inner_axes()
         )
-        width = min(
-            max(1, int(self.depths.get(descriptor.name, group)))
-            for group in groups
-        )
-        return (
-            coordinate,
-            self.copy_rank.get(descriptor.name, len(self.copy_rank)),
-            geometry.frag_regs(self.theta, descriptor),
-            depth,
-            width,
-            self._operand_order[descriptor.name],
-        )
+        return self._read_order_key(descriptor, coordinate, depth)
 
     def _read_guard_axes(self, descriptor, depth):
         varying = set(geometry.varying_axes(self.theta, descriptor))
-        split = set(self._refill_split_axes(descriptor))
         values = [
             (axis.name, 0)
             for axis in self.inner_levels[:depth]
-            if axis.name not in varying and axis.name not in split
+            if axis.name not in varying
         ]
         coverage = geometry.read_coverage(self.theta, descriptor)
         values.extend(
@@ -1323,11 +1307,7 @@ class ThetaEmitter:
                 )
                 for group in selected
             )
-            guard_cycle = (
-                max(reload_cycle, span)
-                if carries and not self._refill_split_axes(descriptor)
-                else reload_cycle
-            )
+            guard_cycle = max(reload_cycle, span) if carries else reload_cycle
             nowrap = position % guard_cycle < reload_cycle - remainder
             return (
                 Cond(
@@ -1367,6 +1347,68 @@ class ThetaEmitter:
             bool(advance),
         )
 
+    # --- read retiming, the suppressed last read and preloaded fills ---------
+
+    def _runs_ahead(self, operation):
+        descriptor = self.operation_operand.get(operation._identity)
+        return (
+            isinstance(operation, Movement)
+            and operation.op is DS_LOAD
+            and descriptor is not None
+            and int(self.schedule.want(descriptor) or 0) > 0
+        )
+
+    def _retime_read(self, operation):
+        """``(advance, span, position, replacements)`` of a read, computed once.
+
+        ``position`` is the read's place in its ring walk and
+        ``replacements`` the tile indices ``advance`` positions ahead.
+        """
+
+        identity = operation._identity
+        if identity not in self._retime_cache:
+            self._retime_cache[identity] = self._retiming(operation)
+        return self._retime_cache[identity]
+
+    def _retiming(self, operation):
+        if not self._runs_ahead(operation):
+            return 0, 1, 0, {}
+        descriptor = self.operation_operand[operation._identity]
+        groups = self.operation_groups.get(operation._identity)
+        wanted = self.schedule.want(descriptor)
+        depth = min(
+            self.schedule.steps(descriptor, group, wanted)
+            for group in (groups or descriptor.fragment.groups())
+        )
+        advance, strides, span, extents = _readahead_shift(
+            self.theta,
+            descriptor,
+            depth,
+            self.depths,
+            groups=groups,
+            plans=self.schedule,
+        )
+        coverage = geometry.read_coverage(self.theta, descriptor)
+        position = Expr.constant(0)
+        for name, coefficient in strides.items():
+            axis = self.axis_by_name[name]
+            position = position + coefficient * (
+                axis // max(1, int(coverage.get(name, 1)))
+            )
+        shifted = position + int(advance)
+        replacements = {}
+        for name, stride in strides.items():
+            axis = self.axis_by_name[name]
+            extent = max(1, int(extents.get(name, 1)))
+            fold = max(1, int(coverage.get(name, 1)))
+            digit = (shifted // max(1, int(stride))) % extent
+            replacements[axis] = fold * digit if fold > 1 else digit
+        outer = self.theta.reduction_chunk_mode()
+        if outer is not None and outer.name in self.axis_by_name:
+            axis = self.axis_by_name[outer.name]
+            replacements[axis] = axis + shifted // max(1, int(span))
+        return int(advance), max(1, int(span)), position, replacements
+
     def _emit_suppressed_read(self, operation):
         descriptor = self.operation_operand[operation._identity]
         groups = self.operation_groups.get(operation._identity)
@@ -1401,9 +1443,110 @@ class ThetaEmitter:
             (),
         )
 
+    def _fill_carrier(self, descriptor, coordinate):
+        """The register carrier a preloaded tile fills; one read per carrier."""
+
+        hop_coverage = descriptor.trajectory.fragment_fill.coverage
+        coverage = (
+            geometry.coverage_factors(self.theta, descriptor, hop_coverage)
+            if hop_coverage is not None else {}
+        )
+        carrier = tuple(
+            (
+                axis.name,
+                int(coordinate.get(axis.name, 0))
+                // max(1, int(coverage.get(axis.name, 1))),
+            )
+            for axis in self.theta.inner_axes()
+        )
+        # The per-axis divisors only name the merge while a group lines up with one
+        # axis; the expression answers whatever digits the nest is cut into.
+        merged = geometry.coverage_carrier_of(
+            self.theta, descriptor, hop_coverage, coordinate
+        )
+        if merged is None:
+            return carrier
+        candidates = dict(
+            geometry.coverage_candidate_axes(self.theta, descriptor))
+        return tuple(
+            (name, value) for name, value in carrier
+            if name not in candidates
+        ) + (("<merge>", merged),)
+
+    def _emit_fill_reads(self):
+        """Reads that preload registers before the first iteration, in issue order."""
+
+        axis_names = tuple(axis.name for axis in self.theta.inner_axes())
+        fills = []
+        for descriptor in self.read_operands:
+            reads = self._reads_for_operand(descriptor)
+            seen = set()
+            coordinates = preloaded_tiles(
+                self.theta,
+                descriptor,
+                self.schedule.want(descriptor),
+                self.depths,
+                self.schedule,
+            )
+            for ordinal, coordinate in enumerate(coordinates):
+                carrier = self._fill_carrier(descriptor, coordinate)
+                if carrier in seen:
+                    continue
+                seen.add(carrier)
+                try:
+                    group = int(geometry.group_index(
+                        self.theta, descriptor, coordinate))
+                except Exception:
+                    group = 0
+                read = reads[min(max(0, group), len(reads) - 1)]
+                operation = substitute_operation(read, {
+                    self.axis_by_name[name]: value
+                    for name, value in coordinate.items()
+                    if name in self.axis_by_name
+                })
+                use = tuple(int(coordinate.get(name, 0)) for name in axis_names)
+                fills.append((
+                    self._read_order_key(descriptor, use, 0) + (ordinal,),
+                    operation,
+                ))
+        fills.sort(key=lambda fill: fill[0])
+        return tuple(operation for _key, operation in fills)
+
+    # --- compute, stores and the iteration tree ------------------------------
+
+    @cached_property
+    def _compute(self):
+        """The WMMA: each read operand once per fragment group."""
+
+        read_names = {descriptor.name for descriptor in self.read_operands}
+        reads = []
+        for descriptor in self.theta.operands:
+            if descriptor.name in read_names:
+                reads.extend(
+                    (self._tile(descriptor),) * len(self._groups(descriptor)))
+        writes = tuple(
+            self._tile(descriptor)
+            for descriptor in self.theta.output_operands()
+            if descriptor.fragment is not None
+        )
+        return Compute(WMMA, tuple(reads), writes, IMMEDIATE)
+
+    def _store_nodes(self):
+        output = []
+        for descriptor in self.theta.operands:
+            if not descriptor.is_output:
+                continue
+            for movement in descriptor.movements:
+                operation = self._movement(descriptor, movement)
+                output.extend(self._nested(
+                    operation,
+                    set(self._operand_axis_names(descriptor)),
+                ))
+        return tuple(output)
+
     def _inner_nest(self):
         if not self.inner_levels:
-            return (self._compute_node(),)
+            return (self._compute,)
 
         by_level = {descriptor.name: [] for descriptor in self.inner_levels}
         head = []
@@ -1421,7 +1564,7 @@ class ThetaEmitter:
                 (trailing if runs_ahead else leading).append(node)
             body = list(leading)
             if descriptor.name == self.leaf_axis:
-                body.append(self._compute_node())
+                body.append(self._compute)
             if depth + 1 < len(self.inner_levels):
                 body.append(build(depth + 1))
             body.extend(trailing)
@@ -1430,19 +1573,6 @@ class ThetaEmitter:
 
         return tuple(head) + (build(0),)
 
-    def _store_nodes(self):
-        output = []
-        for descriptor in self.theta.operands:
-            if not descriptor.is_output:
-                continue
-            for movement in descriptor.movements:
-                operation = self._movement(descriptor, movement)
-                output.extend(self._nested(
-                    operation,
-                    set(self._operand_axis_names(descriptor)),
-                ))
-        return tuple(output)
-
     def _emit_iteration_tree(self):
         body = self._copy_nodes() + self._inner_nest() + self._store_nodes()
         for descriptor in reversed(self.theta.outer_axes()):
@@ -1450,146 +1580,7 @@ class ThetaEmitter:
             body = (Loop(axis, 0, axis.extent, body),)
         return body
 
-    def _runs_ahead(self, operation):
-        descriptor = self.operation_operand.get(operation._identity)
-        return (
-            isinstance(operation, Movement)
-            and operation.op is DS_LOAD
-            and descriptor is not None
-            and int(self.schedule.want(descriptor) or 0) > 0
-        )
-
-    def _retime_read(self, operation):
-        identity = operation._identity
-        cached = self._retimed_reads.get(identity)
-        if cached is not None:
-            return cached
-        descriptor = self.operation_operand.get(operation._identity)
-        if descriptor is None or not self._runs_ahead(operation):
-            result = 0, 1, 0, {}
-            self._retimed_reads[identity] = result
-            return result
-        groups = self.operation_groups.get(operation._identity)
-        wanted = self.schedule.want(descriptor)
-        depth = min(
-            self.schedule.steps(descriptor, group, wanted)
-            for group in (groups or descriptor.fragment.groups())
-        )
-        advance, strides, span, extents = _readahead_shift(
-            self.theta,
-            descriptor,
-            depth,
-            self.depths,
-            groups=groups,
-            plans=self.schedule,
-            split_axes=self._refill_split_axes(descriptor),
-        )
-        coverage = geometry.read_coverage(self.theta, descriptor)
-        position = Expr.constant(0)
-        for name, coefficient in strides.items():
-            axis = self.axis_by_name[name]
-            position = position + coefficient * (
-                axis // max(1, int(coverage.get(name, 1)))
-            )
-        shifted = position + int(advance)
-        replacements = {}
-        for name, stride in strides.items():
-            axis = self.axis_by_name[name]
-            extent = max(1, int(extents.get(name, 1)))
-            fold = max(1, int(coverage.get(name, 1)))
-            digit = (shifted // max(1, int(stride))) % extent
-            replacements[axis] = fold * digit if fold > 1 else digit
-        outer = self.theta.reduction_chunk_mode()
-        if outer is not None and outer.name in self.axis_by_name:
-            axis = self.axis_by_name[outer.name]
-            replacements[axis] = axis + shifted // max(1, int(span))
-        result = int(advance), max(1, int(span)), position, replacements
-        self._retimed_reads[identity] = result
-        return result
-
-    @cached_property
-    def _retimed_reads(self):
-        return {}
-
-    def _emit_fill_reads(self):
-        events = []
-        axis_names = tuple(axis.name for axis in self.theta.inner_axes())
-        for descriptor in self.read_operands:
-            hop_coverage = descriptor.trajectory.fragment_fill.coverage
-            coverage = (
-                geometry.coverage_factors(
-                    self.theta, descriptor, hop_coverage
-                )
-                if hop_coverage is not None else {}
-            )
-            seen_carriers = set()
-            coordinates = preloaded_tiles(
-                self.theta,
-                descriptor,
-                self.schedule.want(descriptor),
-                self.depths,
-                self.schedule,
-            )
-            operations_for_operand = self._reads_for_operand(descriptor)
-            for ordinal, coordinate in enumerate(coordinates):
-                carrier = tuple(
-                    (
-                        name,
-                        int(coordinate.get(name, 0))
-                        // max(1, int(coverage.get(name, 1))),
-                    )
-                    for name in axis_names
-                )
-                # The per-axis divisors only name the merge while a group lines up with one
-                # axis; the expression answers whatever digits the nest is cut into.
-                merged = geometry.coverage_carrier_of(
-                    self.theta, descriptor, hop_coverage, coordinate
-                )
-                if merged is not None:
-                    carrier = tuple(
-                        (name, value) for name, value in carrier
-                        if name not in dict(
-                            geometry.coverage_candidate_axes(self.theta, descriptor)
-                        )
-                    ) + (("<merge>", merged),)
-                if carrier in seen_carriers:
-                    continue
-                seen_carriers.add(carrier)
-                try:
-                    group = geometry.group_index(
-                        self.theta,
-                        descriptor,
-                        coordinate,
-                    )
-                except Exception:
-                    group = 0
-                group = min(max(0, int(group)), len(operations_for_operand) - 1)
-                operation = substitute_operation(
-                    operations_for_operand[group],
-                    {
-                        self.axis_by_name[name]: value
-                        for name, value in coordinate.items()
-                        if name in self.axis_by_name
-                    },
-                )
-                use = tuple(int(coordinate.get(name, 0)) for name in axis_names)
-                groups = tuple(descriptor.fragment.groups()) or ("g0",)
-                width = min(
-                    max(1, int(self.depths.get(descriptor.name, group)))
-                    for group in groups
-                )
-                events.append((
-                    use,
-                    self.copy_rank.get(descriptor.name, len(self.copy_rank)),
-                    geometry.frag_regs(self.theta, descriptor),
-                    0,
-                    width,
-                    self._operand_order[descriptor.name],
-                    ordinal,
-                    operation,
-                ))
-        events.sort(key=lambda event: event[:-1])
-        return tuple(event[-1] for event in events)
+    # --- emission ------------------------------------------------------------
 
     def emit_copy_nest(self):
         """Emit only the global-to-shared movement nest."""
@@ -1640,12 +1631,11 @@ class ThetaEmitter:
             read_retiming=retiming,
             fill_reads=self._emit_fill_reads(),
             suppressed_reads=suppressed,
-            register_inplace=frozenset(
-                operand for operand, _group in self._register_inplace
-            ),
+            register_inplace=self._register_inplace,
             shared_inplace=self._shared_inplace,
         )
         return self._emission
+
 
 def decode_theta(theta, *, verify=True) -> DecodedSchedule:
     """Build a schedule, checking its Program unless the caller already did."""

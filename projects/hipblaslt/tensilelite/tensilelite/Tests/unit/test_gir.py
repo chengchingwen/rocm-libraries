@@ -1826,22 +1826,17 @@ def test_cfg_pattern_registry_keeps_linear_as_fallback():
 
 
 def test_nested_pipeline_pattern_wins_over_standard_pipeline():
-    from dataclasses import replace
-
-    from tensilelite.LoopModel.decoder import ThetaEmitter
-    from tensilelite.LoopModel.skeleton import LoopSkeleton
+    from test_loopmodel import tile_loop_theta
     from tensilelite.Lowering.cfg_patterns import CfgPattern, NestedPipeline
 
-    point = theta(dict(BF16_NT_KMN))
-    bundle = replace(
-        ThetaEmitter(point).emit(),
-        shape_hint="nested_pap",
-    )
-    program = LoopSkeleton(
-        point,
-        operation_bundle=bundle,
-    ).build().program
-    assert isinstance(CfgPattern.match_root(program), NestedPipeline)
+    decoded = decode_theta(tile_loop_theta())
+    assert isinstance(CfgPattern.match_root(decoded.program), NestedPipeline)
+    lowered = lower_to_gir(decoded.program, decoded.profile)
+    entry = lowered.blocks[lowered.entry].term
+    assert isinstance(entry, CondGoto)
+    assert (entry.pred.lhs, entry.pred.op, entry.pred.rhs.const) \
+        == ("T", ">", 1)
+    assert lowered.edge_attrs[("steady", "steady")].transfers
 
 
 def test_lowering_populates_complete_canonical_edge_state():
@@ -1942,6 +1937,20 @@ def test_decoupled_pgr_distinct_gen_rings(pgrA, pgrB):
             if name == operand
         )
         assert isinstance(transfers[gen], Advance)
+        assert transfers[gen].delta == 1
+    # A and B peel different trips, but those are load coordinates: the edge
+    # into steady is still one shared loop handoff.
+    from tensilelite.Lowering.gir.edge_state import Assign
+
+    decoded = decode_theta(th)
+    lowered = lower_to_gir(decoded.program, decoded.profile)
+    prologue = next(
+        attr.transfers
+        for edge, attr in lowered.edge_attrs.items()
+        if edge[0] == lowered.entry and edge[1] != "end"
+    )
+    assert {type(transfer) for transfer in prologue.values()} == {Assign}
+    assert len({transfer.value for transfer in prologue.values()}) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2088,7 +2097,8 @@ def test_program_injection_runs_loopir_and_gir_through_production_pipeline():
     ) is gir
 
 
-def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch():
+@pytest.mark.parametrize("copy_name", ["_steady_copy", "ring"])
+def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch(copy_name):
     from tensilelite.Components.LoopModel.Program import (
         exerciseLoopModelProgram,
     )
@@ -2097,7 +2107,7 @@ def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch():
 
     trips = loopir.Param("T")
     iteration = loopir.Axis("K", trips)
-    copy = loopir.Axis("_steady_copy", 3)
+    copy = loopir.Axis(copy_name, 3)
     program = loopir.Program(
         (trips,),
         (iteration, copy),
@@ -2607,6 +2617,19 @@ def test_inter_copy_and_latch_edges_are_projected_from_block_bindings():
 
     assert project_edge_semantics(first, None, gens).phase_bind == {}
     assert project_edge_semantics(None, first, gens).phase_bind == {}
+
+    # One edge, two gens, two advances: the shared copy step moves A, and B
+    # carries its own bind.
+    gen_a, gen_b = gens[("A", 0)], gens[("B", 0)]
+    split = BlockBinding(
+        axis=copy,
+        value=0,
+        gen_binds={gen_b: Relative(loop, 2)},
+    )
+    decoupled = project_edge_semantics(split, second, gens)
+    assert decoupled.phase_bind[gen_a] == Relative(copy, 3)
+    assert decoupled.phase_bind[gen_b] == Relative(loop, 2)
+    assert set(decoupled.carried_axes) == {copy, loop}
 
 
 def test_patterns_and_passes_never_write_edge_state():

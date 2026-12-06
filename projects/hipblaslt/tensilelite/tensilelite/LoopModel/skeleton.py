@@ -27,6 +27,7 @@ from .loopir import (
     Let,
     Loop,
     Movement,
+    Program,
     Region,
     Switch,
     expr_equivalent,
@@ -39,7 +40,6 @@ from .loopir import (
     walk,
 )
 from .loopir.functional import (
-    _append_region,
     _defer_loops,
     _hoist_region,
     _rewrite_region,
@@ -817,7 +817,7 @@ class PhaseBuilder:
         return tuple(output)
 
     def _construct_axis_pipeline(
-        self, program, loop, specs, *, suppress_drain=False
+        self, program, loop, specs, *, fills=(), suppress_drain=False
     ):
         originals = self._operation_map(loop.body)
         depths = {}
@@ -852,6 +852,7 @@ class PhaseBuilder:
             if body:
                 prologue.append(
                     Let(loop.axis, loop.lo + step - maximum, body))
+        prologue.extend(fills)
 
         steady_hi = loop.hi if suppress_drain else loop.hi - maximum
         steady = Loop(
@@ -913,17 +914,19 @@ class PhaseBuilder:
                 Region(DRAIN),
                 *drain,
             ),
-            (
-                Region(SHORT),
-                Loop(loop.axis, loop.lo, loop.hi, loop.body),
-            ),
+            self._short_arm(program, loop),
         )
         return replace(program, loop, (replacement,))
 
     def construct_pipelines(self, program):
-        """Construct every runtime-axis pipeline directly from the operation bundle."""
+        """Construct every runtime-axis pipeline directly from the operation bundle.
+
+        The preloaded register fills feed the first reads of the innermost
+        pipeline, so only its prologue carries them.
+        """
 
         current = program
+        fills = self.bundle.fill_reads
         for descriptor in reversed(self.bundle.theta.ord):
             if descriptor.extent.constant_value != 0:
                 continue
@@ -953,8 +956,10 @@ class PhaseBuilder:
                 current,
                 loop.node,
                 specs,
+                fills=fills,
                 suppress_drain=self.bundle.theta.suppress_no_load_loop,
             )
+            fills = ()
         return current
 
     @staticmethod
@@ -988,9 +993,27 @@ class PhaseBuilder:
             key=self._copy_order_key,
         )
 
-    def normalize_short(self, program):
-        """The SHORT phase: original reads, simplified guards, hoisted loads."""
+    def _short_arm(self, program, loop):
+        """The SHORT arm, built from the original loop rather than patched later.
 
+        Later axes pipeline the steady copy of an inner loop, not this arm,
+        so the arm can be finished as it is created: original reads, simplified
+        guards, hoisted loads, unrolled runs.
+        """
+
+        fragment = Program(
+            program.params,
+            program.axes,
+            program.operands,
+            (
+                Region(SHORT),
+                Loop(loop.axis, loop.lo, loop.hi, loop.body),
+            ),
+            program.agents,
+        )
+        return self._construct_short(fragment).body
+
+    def _construct_short(self, program):
         program = _rewrite_region(
             program,
             SHORT,
@@ -1020,14 +1043,8 @@ class PhaseBuilder:
         return self._unroll_copies(program, SHORT)
 
     def merge_prologue(self, program):
-        """The prologue phase: pipeline peels and preloaded fills, one region."""
+        """Unroll the prologue built as peels together with preloaded fills."""
 
-        if self.bundle.fill_reads:
-            program = _append_region(
-                program,
-                PROLOGUE,
-                self.bundle.fill_reads,
-            )
         program = _unroll_region(
             program,
             region=PROLOGUE,
@@ -1113,75 +1130,47 @@ class PhaseBuilder:
                 f"expected one symbolic steady Loop, found {changed}")
         program.axes = (*program.axes, copy_axis)
         program = program.with_body(body, check=False)
-        return self._materialize_ring_residue(program, copies)
+        return self._materialize_ring_residue(program, copies, copy_axis)
 
     def nested_pap(self, program):
-        """Pipeline one finite inner loop in steady and every drain peel.
+        """Pipeline the second runtime loop that encloses the finished pipeline.
 
-        The operation bundle selects this explicit shape with ``shape_hint``.
-        The nested structure is built with ordinary LoopIR
-        ``Cond``/``Region``/``Loop`` nodes, so downstream lowering sees the
-        same structural dialect as a hand-authored nested pipeline.
+        The enclosing loop (a persistent tile loop, for example) gets the
+        same phase structure: a steady Loop over every trip but the last and
+        a drain Let for the last.  Each trip runs the whole inner pipeline.
+        The outer PROLOGUE is empty because lowering issues the first trip's
+        inner PROLOGUE there and each next trip's inner PROLOGUE from the
+        trip before it.  SHORT is the zero-trip case.
         """
 
-        candidates = []
-
-        def collect(body, active=None):
-            current = active
-            for node in body:
-                if isinstance(node, Region):
-                    current = node.tag
-                    continue
-                if isinstance(node, Loop):
-                    if (
-                        current in (STEADY, DRAIN)
-                        and not node.hi.free_params()
-                    ):
-                        movements = tuple(
-                            item for item in walk(node.body)
-                            if isinstance(item, Movement)
-                        )
-                        operation = next(
-                            (
-                                item for item in movements
-                                if item.op is TENSOR_LOAD
-                            ),
-                            movements[0] if movements else None,
-                        )
-                        if operation is not None:
-                            candidates.append((node, operation))
-                            # The outer finite loop is the nested pipeline
-                            # unit; do not independently pipeline its children.
-                            continue
-                    collect(node.body, current)
-                elif isinstance(node, Let):
-                    collect(node.body, current)
-                elif isinstance(node, Cond):
-                    collect(node.then_body, current)
-                    collect(node.else_body, current)
-                elif isinstance(node, Switch):
-                    for _value, case in node.cases:
-                        collect(case, current)
-                    collect(node.otherwise, current)
-
-        collect(program.body)
-        if not candidates:
+        enclosing = tuple(
+            node for node in _runtime_loops(program.body)
+            if any(isinstance(item, Region) for item in walk(node.body))
+        )
+        if len(enclosing) != 1:
             raise RuntimeError(
-                "NestedPapShape requires a finite movement loop in STEADY"
+                "NestedPapShape expects one runtime loop around the "
+                f"pipeline, found {len(enclosing)}"
             )
-        current = program
-        for loop, operation in candidates:
-            current = self._construct_axis_pipeline(
-                current, loop, ((operation, 1),))
-        return current
+        outer = enclosing[0]
+        last = outer.hi - 1
+        replacement = Cond(
+            outer.hi - outer.lo >= 1,
+            (
+                Region(PROLOGUE),
+                Region(STEADY),
+                Loop(outer.axis, outer.lo, last, outer.body),
+                Region(DRAIN),
+                Let(outer.axis, last, outer.body),
+            ),
+            (Region(SHORT),),
+        )
+        return replace(program, outer, (replacement,))
 
     def refill(self, program):
         """Refill ordering, owned by the shape and applied after its phases."""
 
-        if (
-            self.bundle.needs_refill_schedule
-            and self.bundle.shape_hint != "nested_pap"
-        ):
+        if self.bundle.needs_refill_schedule:
             program = _schedule_runs(
                 program,
                 regions=(STEADY, DRAIN),
@@ -1445,18 +1434,10 @@ class PhaseBuilder:
             )
         return next(iter(strides), None)
 
-    def _materialize_ring_residue(self, program, copies):
+    def _materialize_ring_residue(self, program, copies, copy_axis):
         stride = self._ring_residue(copies)
         if stride is None:
             return program
-        copy_axis = next(
-            (
-                axis
-                for axis in program.axes
-                if axis.name == "_steady_copy"
-            ),
-            None,
-        )
         if copy_axis is None:
             raise RuntimeError(
                 "ring-residue materialization requires a steady-copy axis"
@@ -1656,25 +1637,22 @@ class LoopShape(ABC):
 class StandardPipelineShape(LoopShape):
     """Build the pipeline by phase, not by a chain of whole-program rewrites.
 
-    ``construct_pipelines`` lays down one prologue, steady, and drain per
-    runtime axis (the last drain step already uses the suppressed reads),
-    and a SHORT arm where the trip is shorter than the peel.  Each phase
-    method then finishes only its own region: SHORT, an optional nested
-    pipeline, the merged prologue, steady, and drain.  Refill ordering is
-    the one pass that runs after the phases.
+    ``construct_pipelines`` lays down one prologue (peels and fills), one
+    steady, and one drain per runtime axis (the last drain step already
+    uses the suppressed reads), and a finished SHORT arm where the trip is
+    shorter than the peel.  Each phase method then finishes only its own
+    region: prologue unroll, steady, and drain.  Refill ordering runs after
+    the phases.  ``nest`` runs last, on the finished pipeline, so a shape
+    that pipelines an enclosing runtime loop wraps a complete pipeline.
     """
 
     def construct(self, program, phases):
         program = phases.construct_pipelines(program)
-        program = self.short(program, phases)
-        program = self.nest(program, phases)
         program = self.prologue(program, phases)
         program = self.steady(program, phases)
         program = self.drain(program, phases)
-        return self.refill(program, phases)
-
-    def short(self, program, phases):
-        return phases.normalize_short(program)
+        program = self.refill(program, phases)
+        return self.nest(program, phases)
 
     def nest(self, program, phases):
         return program
@@ -1711,14 +1689,34 @@ class CopyLoopShape(StandardPipelineShape):
         return phases.copy_steady(program, self.copies)
 
 
+def _runtime_loops(body):
+    """Loops whose trip count is a runtime parameter."""
+
+    return tuple(
+        node for node in walk(body)
+        if isinstance(node, Loop) and node.hi.free_params()
+    )
+
+
 class NestedPapShape(CopyLoopShape):
-    """Steady phase whose finite movement loop is itself a pipeline."""
+    """A second runtime loop around the pipelined one, pipelined across trips.
+
+    Selected from structure: the emitted nest has a runtime loop inside
+    another runtime loop.  The inner loop gets the ordinary (or copied)
+    pipeline; ``nest`` then pipelines the enclosing loop around it.
+    """
 
     @classmethod
     def from_context(cls, context):
-        if context.bundle.shape_hint != "nested_pap":
+        body = context.bundle.body
+        if not any(
+            _runtime_loops(loop.body) for loop in _runtime_loops(body)
+        ):
             return None
-        return cls(context.bundle.quantities.steady_copy_count())
+        return cls(max(
+            1,
+            int(context.bundle.quantities.steady_copy_count()),
+        ))
 
     def nest(self, program, phases):
         return phases.nested_pap(program)

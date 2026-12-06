@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import itertools
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional
 
 from ..LoopModel.loopir import (
@@ -1309,7 +1309,7 @@ class BlockBinding:
     block:
 
     ``axis`` / ``value``
-        the axis a ``Let`` (a ``_steady_copy`` copy, a drain peel) bound for
+        the axis a ``Let`` (a steady copy, a drain peel) bound for
         this body, and its evaluated value.  ``None`` when no axis is bound.
     ``absolute``
         the body is a peeled/prologue/short body: its phases are fixed points,
@@ -1319,6 +1319,9 @@ class BlockBinding:
         set only on the last body of a counted ``Loop``: that loop's axis, and
         how many consecutive bodies one trip covers.  Leaving this body (back
         to the header or out of the loop) advances the axis by ``span``.
+    ``gen_binds``
+        optional per-``Gen`` phase binds.  A gen listed here keeps its own
+        bind; every other gen takes the shared bind.
     """
 
     axis: object = None
@@ -1327,6 +1330,7 @@ class BlockBinding:
     handoff: int = 0
     loop_axis: object = None
     span: int = 0
+    gen_binds: Mapping = field(default_factory=dict)
 
 
 def allocate_gens(program, profile) -> dict:
@@ -1379,15 +1383,22 @@ def _same_axis(left, right) -> bool:
     )
 
 
-def project_edge(
+def _clone_bind(bind):
+    if isinstance(bind, Absolute):
+        return Absolute(bind.expr)
+    if isinstance(bind, Relative):
+        return Relative(bind.axis, int(bind.delta))
+    return bind
+
+
+def _shared_bind(
     source: Optional[BlockBinding],
     target: Optional[BlockBinding],
-    gens: Mapping,
-) -> EdgeSemantics:
-    """Pure projection of one CFG edge from its endpoint LoopIR bindings.
+):
+    """The phase one shared LoopIR axis projects, or ``None`` to transfer nothing.
 
-    The phase carried across an edge is decided by the *source* body's
-    structure, never by which edge it is:
+    The phase is decided by the *source* body's structure, never by which
+    edge it is:
 
     * an absolute (peeled) source hands its ``handoff`` generation over:
       ``Absolute(handoff)``;
@@ -1395,33 +1406,52 @@ def project_edge(
       whether the edge goes back to the header or out of the loop:
       ``Relative(loop_axis, span)``;
     * a body followed by another body bound on the *same* axis advances by the
-      difference of the two bound values: ``Relative(axis, Δvalue)``;
-    * anything else (no binding on either side) transfers nothing.
-
-    Every gen is driven by the same LoopIR axis, so one bind is projected per
-    gen from that shared binding.  The structural fields (``pred``, ``latch``,
-    ``exit``) are left for ``rederive_edge_state`` to fill from the CFG.
+      difference of the two bound values: ``Relative(axis, Δvalue)``.
     """
 
-    bind = None
-    axes = ()
-    if source is not None:
-        if source.absolute:
-            bind = Absolute(int(source.handoff))
-        elif source.span:
-            bind = Relative(source.loop_axis, int(source.span))
-            axes = (source.loop_axis,)
-        elif (
-            target is not None
-            and _same_axis(source.axis, target.axis)
+    if source is None:
+        return None
+    if source.absolute:
+        return Absolute(int(source.handoff))
+    if source.span:
+        return Relative(source.loop_axis, int(source.span))
+    if target is not None and _same_axis(source.axis, target.axis):
+        return Relative(source.axis, int(target.value) - int(source.value))
+    return None
+
+
+def project_edge(
+    source: Optional[BlockBinding],
+    target: Optional[BlockBinding],
+    gens: Mapping,
+) -> EdgeSemantics:
+    """Pure projection of one CFG edge from its endpoint LoopIR bindings.
+
+    Each gen is projected on its own.  ``source.gen_binds`` supplies a gen
+    whose advance is not the shared axis (decoupled PGRA/B); every other gen
+    takes :func:`_shared_bind`.  A program whose LoopIR really has one axis
+    for every operand therefore still gets one bind value, recorded per gen.
+    ``pred``, ``latch`` and ``exit`` are left for ``rederive_edge_state``.
+    """
+
+    shared = _shared_bind(source, target)
+    overrides = source.gen_binds if source is not None else {}
+    phase_bind = {}
+    for gen in gens.values():
+        bind = overrides.get(gen)
+        if bind is None:
+            bind = _clone_bind(shared)
+        if bind is not None:
+            phase_bind[gen] = bind
+    axes = []
+    for bind in phase_bind.values():
+        if isinstance(bind, Relative) and not any(
+            _same_axis(bind.axis, axis) for axis in axes
         ):
-            bind = Relative(
-                source.axis, int(target.value) - int(source.value)
-            )
-            axes = (source.axis,)
+            axes.append(bind.axis)
     return EdgeSemantics(
-        carried_axes=axes,
-        phase_bind={} if bind is None else {gen: bind for gen in gens.values()},
+        carried_axes=tuple(axes),
+        phase_bind=phase_bind,
     )
 
 

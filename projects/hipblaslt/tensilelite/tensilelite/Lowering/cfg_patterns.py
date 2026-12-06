@@ -247,11 +247,56 @@ def _explicit_pipeline_depth(program):
     return derive(program)
 
 
-def _term_predicate(parts, variable, sub):
-    # The physical scaffold branch for the authored outer Cond is the
-    # counted-loop entrance: equality enters drain directly, so the taken edge
-    # is strictly greater than the peel depth.
-    return Pred(variable or "T", ">", Bound(const=int(sub)))
+def _steady_copies(loop):
+    """The steady body's copy Lets, recognized by structure, not by axis name.
+
+    A copy ring is the whole steady body: at least two ``Let``s of one axis
+    that is not the loop axis itself, whatever that axis is named.
+    """
+
+    if len(loop.body) < 2 or any(
+        not isinstance(node, Let) for node in loop.body
+    ):
+        return None
+    names = {step.axis.name for step in loop.body}
+    if names == {loop.axis.name}:
+        return None
+    if len(names) != 1:
+        raise RuntimeError("steady copy Lets must bind one axis")
+    return loop.body
+
+
+def _steady_entrance(guard, loop):
+    """The branch into steady, projected from the authored pipeline ``Cond``.
+
+    That ``Cond`` admits the whole pipeline when its trip test is true
+    (``lhs >= peel``).  Equality has an empty steady and falls through to
+    drain, so the taken edge is the same comparison made strict
+    (``lhs > peel``).  A pipeline with no ``Cond`` uses the steady
+    ``Loop``'s own ``hi - lo > 0``, which is that same test.
+    """
+
+    projected = _entrance_from_cond(guard)
+    if projected is not None:
+        return projected
+    variable, sub = _parameter_minus_constant(loop.hi - loop.lo)
+    if not variable:
+        raise RuntimeError("a steady entrance needs a runtime trip count")
+    return Pred(variable, ">", Bound(const=int(sub)))
+
+
+def _entrance_from_cond(guard):
+    pred = getattr(guard, "pred", None)
+    if getattr(pred, "op", None) != ">=":
+        return None
+    rhs = getattr(pred, "rhs", None)
+    constant = getattr(rhs, "constant_value", None)
+    if constant is None:
+        return None
+    variable, sub = _parameter_minus_constant(pred.lhs)
+    if not variable:
+        return None
+    return Pred(variable, ">", Bound(const=int(sub) + int(constant)))
 
 
 @CfgPattern.register(priority=100)
@@ -299,11 +344,7 @@ class PipelinePhases(CfgPattern):
         if len(steady_loops) != 1:
             raise RuntimeError("steady region requires one runtime Loop")
         steady_loop = steady_loops[0]
-        copy_steps = tuple(
-            node
-            for node in steady_loop.body
-            if isinstance(node, Let) and node.axis.name == "_steady_copy"
-        )
+        copy_steps = _steady_copies(steady_loop)
         if copy_steps:
             if len(copy_steps) != len(steady_loop.body):
                 raise RuntimeError(
@@ -543,7 +584,6 @@ class PipelinePhases(CfgPattern):
         ]
         exit_target = drain_labels[0] if drain_labels else "end"
         false_target = short_labels[0] if short_labels else exit_target
-        guard_pred = _term_predicate(parts, variable, sub)
         peel_depth = (
             len(drain_bodies)
             if has_drain
@@ -555,7 +595,7 @@ class PipelinePhases(CfgPattern):
             )
         elif variable:
             prologue_term = CondGoto(
-                guard_pred,
+                _steady_entrance(parts.guard, steady_loop),
                 steady_labels[0],
                 false_target,
             )

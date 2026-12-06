@@ -3954,7 +3954,7 @@ def test_loop_shape_registry_allows_a_more_specific_plugin():
     token = LoopShape.register(CustomShape, priority=10_000)
     try:
         selected = LoopShape.find(SimpleNamespace(
-            bundle=SimpleNamespace(shape_hint=""),
+            bundle=SimpleNamespace(),
         ))
         assert isinstance(selected, CustomShape)
     finally:
@@ -4103,31 +4103,48 @@ def test_five_copy_shape_materializes_a_resolvable_residue_switch():
     assert lower_to_gir(decoded.program, decoded.profile).blocks
 
 
-def test_nested_pap_shape_is_selected_and_builds_nested_regions():
+def tile_loop_theta(overrides=None):
+    """BF16 theta with a second runtime loop (a tile loop) around the K loop."""
+
     from dataclasses import replace
 
-    from tensilelite.LoopModel.decoder import ThetaEmitter
-    from tensilelite.LoopModel.skeleton import LoopSkeleton
+    point = theta({**BF16_NT_KMN, **(overrides or {})})
+    tile = replace(point.ord[0], name="tile")
+    return replace(point, ord=(tile, *point.ord))
 
-    point = theta(dict(BF16_NT_KMN))
-    bundle = replace(
-        ThetaEmitter(point).emit(),
-        shape_hint="nested_pap",
-    )
-    decoded = LoopSkeleton(
-        point,
-        operation_bundle=bundle,
-    ).build()
-    nested = tuple(
-        node for node in loopir.walk(decoded.program)
-        if isinstance(node, loopir.Cond)
-        and {
+
+def test_nested_pap_shape_is_selected_by_an_enclosing_runtime_loop():
+    assert decode_theta(theta(dict(BF16_NT_KMN))).program.shape \
+        == "StandardPipelineShape"
+    decoded = decode_theta(tile_loop_theta())
+    assert decoded.program.shape == "NestedPapShape"
+
+    def phased(node):
+        return isinstance(node, loopir.Cond) and {
             candidate.tag
             for candidate in node.then_body
             if isinstance(candidate, loopir.Region)
         } >= {loopir.PROLOGUE, loopir.STEADY, loopir.DRAIN}
+
+    (outer,) = decoded.program.body
+    assert phased(outer)
+    tile = next(axis for axis in decoded.program.axes if axis.name == "tile")
+    steady = next(
+        node for node in outer.then_body if isinstance(node, loopir.Loop))
+    drain = next(
+        node for node in outer.then_body if isinstance(node, loopir.Let))
+    assert steady.axis is tile and drain.axis is tile
+    assert not any(
+        isinstance(node, loopir.Movement)
+        for node in outer.then_body
     )
-    assert nested
+    for trip in (steady.body, drain.body):
+        tags = [
+            node.tag for node in loopir.walk(trip)
+            if isinstance(node, loopir.Region)
+        ]
+        assert {loopir.PROLOGUE, loopir.STEADY} <= set(tags)
+        assert tags.count(loopir.PROLOGUE) == 1
 
 
 def test_hand_authored_program_gets_profile_without_shape_decoder():
