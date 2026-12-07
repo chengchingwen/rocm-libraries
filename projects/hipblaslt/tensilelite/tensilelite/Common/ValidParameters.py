@@ -359,9 +359,9 @@ validParameters = { # we need to make sure this matches develop
     # If set ClusterLocalRead, each iteration dedicated vgprBuffer for localRead
     # So we can schedule these localReads to the front of the loop
     "ClusterLocalRead": [0, 1],
-    # ClusterLocalReadA/B = -1: derive it from the operand's position.  An ALL-INNER operand -- one
-    # whose every axis is inside the outermost tile axis, B under MNK -- reads its whole set every
-    # trip, so it takes a full buffer and cannot be 0.
+    # ClusterLocalReadA/B = -1: derive it. An all-inner operand (every axis inside the outermost
+    # tile axis; B under MNK) reloads every trip, so the derived value is 1 unless an explicit
+    # VgprAlloc states the ring, in which case the derived value is 0.
     "ClusterLocalReadA": [-1, 0, 1],
     "ClusterLocalReadB": [-1, 0, 1],
     # VgprGroup / VgprAlloc -- the register allocation stated as a FRACTION of the prefetch unit:
@@ -376,10 +376,10 @@ validParameters = { # we need to make sure this matches develop
     # count.  A TDMSplit operand derives VG=2 because the split is what halves its unit, but the
     # factor is the statement, and the same VG=2 means the same halved unit with no split at all.
     #
-    # -1 derives from the CLR/PLR pair: VG is whatever already divides the unit (the TDMSplit
-    # factor, else 1), and VA is `PLR+1` under CLR=0 or the full ring under CLR=1.  Setting them
-    # overrides what CLR=0 would have derived; under CLR=1 the operand holds its whole set by
-    # definition, so VA is forced back to the full ring and only VG is honoured.
+    # -1 derives both. Derived VG is 1; a TDMSplit shows up in the prefetch unit, not in VG.
+    # Under CLR=0, derived VA is PLR+1 when the unit is split or VG>1, otherwise the smallest
+    # width of the rotation that covers PLR+1. Under CLR=1, derived VA is the resident ring
+    # times VG. An explicit VA is kept; CLR=1 does not overwrite it.
     #
     # UseLoopModel ONLY.  There VG is the real prefetch unit, which is what lets theta state the
     # group and the cap directly.  On the legacy path the prefetch unit is fixed, so these would

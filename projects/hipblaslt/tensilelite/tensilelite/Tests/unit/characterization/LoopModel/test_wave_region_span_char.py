@@ -23,9 +23,9 @@ import pytest
 
 from tensilelite.Components.TDMSplit import (
     TDM_SPLIT_AXIS,
-    seg_interleave_row_shape,
     wave_region_span,
 )
+from tensilelite.Lowering.lds_geometry import seg_interleave_row_shape
 
 
 class _DataType:

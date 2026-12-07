@@ -6,8 +6,6 @@ from typing import NamedTuple
 
 from ...LoopModel import geometry as _geometry
 
-from . import Order
-
 
 class ValuAlloc(NamedTuple):
   """One operand's Valu allocation and the terms it is made of.
@@ -32,9 +30,6 @@ class ValuAlloc(NamedTuple):
     return self.packed or self.perBuffer * self.va
 
 
-_READ_AXES = {"A": frozenset(("M", "K")), "B": frozenset(("N", "K"))}
-
-
 def _parentSide(kernel, tc) -> str:
   """The data tensor whose VgprGroup/VgprAlloc `tc` rides.
 
@@ -47,202 +42,20 @@ def _parentSide(kernel, tc) -> str:
   return "A" if str(tc).endswith("A") else "B"
 
 
-def _role(name: str) -> str:
-  """The M/N/K an axis belongs to. An axis name is the role plus `o` (outer) or `i` (inner)."""
-  return name[:1]
-
-
 def calculate(kernel):
-  """Calculate the concrete per-operand PLR, CLR, VG and VA values."""
+  """Return the concrete per-operand PLR, CLR, VG and VA values.
+
+  Reads ``QuantityTable.solution_dials`` off the order walk. Does not write
+  ``kernel``. The caller (Solution) assigns the keys.
+  """
   if not kernel.get("UseLoopModel"):
-    return
-
-  def value(name, default=-1):
-    result = kernel.get(name, default)
-    if result is None:
-      return int(default)
-    try:
-      return int(result)
-    except (TypeError, ValueError):
-      return int(default)
-
-  shape = Order.axes(kernel)
-  axes = shape["axes"]
-  extents = dict(axes)
-  walked = tuple(
-      (name, extent)
-      for name, extent in axes
-      if extent > 1
-      or extents.get(name[:-1] + "o" if name.endswith("i") else name, 1) > 1
-  )
-  # THE FACTOR AXES, not the storage ones: an extra axis structures the walk whether or not
-  # TDMSplit put a region behind it, so the unit, the rotation and the caps follow it.
-  factor_axes = shape.get("factor_axes") or shape["regions"]
-  all_regions = set(factor_axes["A"]) | set(factor_axes["B"])
-  global_outer = next(
-      (_role(name) for name, _extent in walked
-       if name not in all_regions),
-      _role(walked[0][0]),
-  )
-  requested_plr = max(0, value("PrefetchLocalRead", 0))
-  scalar_clr = max(0, value("ClusterLocalRead", 0))
-  values = {}
-
-  for side in ("A", "B"):
-    roles = _READ_AXES[side]
-    regions = set(factor_axes[side])
-    varying = tuple(
-        (name, extent)
-        for name, extent in walked
-        if _role(name) in roles
-    )
-    role_modes = tuple(item for item in varying if item[0] not in regions) \
-        or varying
-    outer_role = _role(role_modes[0][0])
-    inner_role = _role(role_modes[-1][0])
-    reloads = outer_role != global_outer
-    original_unit = tuple(
-        item for item in varying
-        if _role(item[0]) == inner_role
-    )
-    unit_modes = tuple(item for item in original_unit if item[0] not in regions)
-    unit = _geometry.product(extent for _name, extent in unit_modes)
-    original_tiles = _geometry.product(
-        extent for _name, extent in original_unit
-    )
-    split_unit = max(1, original_tiles // max(1, unit))
-
-    vg_name, va_name = "VgprGroup" + side, "VgprAlloc" + side
-    explicit_vg = value(vg_name) != -1
-    explicit_va = value(va_name) != -1
-    if explicit_vg or explicit_va:
-      kernel["SuppressNoLoadLoop"] = True
-    vg = max(1, value(vg_name, 1))
-    if unit % vg:
-      raise RuntimeError(
-          "VgprGroup%s=%d does not divide %s's %d-tile prefetch unit"
-          % (side, vg, side, unit))
-
-    role_extents = {
-        role: _geometry.product(
-            extent for name, extent in role_modes
-            if _role(name) == role
-        )
-        for role in roles
-    }
-    cap_role = next(
-        (_role(name) for name, _extent in role_modes
-         if role_extents[_role(name)] > 1),
-        outer_role,
-    )
-    # A factor axis is not in `role_modes`, so the role extents do not see it -- but it divides
-    # the unit, and a smaller unit is more of them to run ahead over. The cap carries it, as the
-    # unit and the rotation already do.
-    cap = max(1, role_extents[cap_role] * split_unit * vg)
-    plr_name = "PrefetchLocalRead" + side
-    plr = value(plr_name)
-    if plr == -1:
-      plr = min(requested_plr, cap)
-    elif plr > cap:
-      raise RuntimeError(
-          "%s=%d exceeds %d, the most %s can run ahead"
-          % (plr_name, plr, cap, side))
-
-    clr_name = "ClusterLocalRead" + side
-    clr = value(clr_name)
-    auto_clr = clr == -1
-    # Only an explicit VgprAlloc states the ring, so only it displaces the CLR derivation.
-    # VgprGroup sizes the buffer, not the count, and `reloads` is a floor rather than a
-    # preference -- suppressing it on a bare VgprGroup derived a ring below that floor.
-    if auto_clr:
-      clr = 0 if explicit_va else scalar_clr
-    if reloads and auto_clr and not explicit_va:
-      clr = 1
-
-    va = value(va_name)
-    if va == -1:
-      rotation = varying if reloads else tuple(
-          item for item in varying
-          if _role(item[0]) != outer_role
-      )
-      summation = tuple(
-          item for item in varying
-          if _role(item[0]) == "K"
-      )
-      enumerator = tuple(
-          item for item in varying
-          if _role(item[0]) == outer_role
-      )
-      unpacked = _geometry.product(
-          extent for name, extent in unit_modes
-          if name not in {mode for mode, _extent in rotation}
-      )
-      level = next(
-          (name for name, _extent in walked if name not in all_regions),
-          None,
-      )
-      reduction_ring = tuple(
-          item for item in rotation
-          if _role(item[0]) == "K"
-      ) if level and level.startswith("K") and unpacked > 1 else ()
-      ring = reduction_ring or (summation if reloads else enumerator)
-      rotation_regions = regions & {name for name, _extent in rotation}
-      positions = max(
-          1,
-          _geometry.product(
-              extent for name, extent in ring
-              if name not in rotation_regions
-          ),
-      )
-      if clr == 0:
-        if split_unit > 1 or vg > 1:
-          va = plr + 1
-        else:
-          read_instances = kernel.get("ReadInstances") or {}
-          folded = int(read_instances.get(side, 1) or 1) > 1
-          broadcast_role = "N" if side == "A" else "M"
-          positions_by_name = {
-              name: index for index, (name, _extent) in enumerate(walked)
-          }
-          ring_at = [positions_by_name[name] for name, _extent in ring]
-          unit_at = [positions_by_name[name] for name, _extent in unit_modes]
-          folded_across_broadcast = folded and ring_at and unit_at and any(
-              min(ring_at) < index < max(unit_at)
-              for index, (name, _extent) in enumerate(walked)
-              if _role(name) == broadcast_role
-          )
-          floor = positions if folded_across_broadcast else 1
-          want = max(plr + 1, floor)
-          va = next(
-              (width for width in range(want, positions + 1)
-               if positions % width == 0),
-              positions,
-          )
-      else:
-        resident_tiles = _geometry.product(
-            extent for _name, extent in varying
-        )
-        if resident_tiles % unit:
-          raise RuntimeError(
-              "%s's %d resident tiles do not divide into %d-tile "
-              "prefetch units" % (side, resident_tiles, unit))
-        va = max(1, resident_tiles // unit * vg)
-    if va < 1:
-      raise RuntimeError("%s=%d must be positive" % (va_name, va))
-
-    values[side] = (max(0, plr), max(0, clr), vg, int(va), explicit_va)
-
-  for side, (plr, clr, vg, va, explicit_va) in values.items():
-    kernel["PrefetchLocalRead" + side] = plr
-    kernel["ClusterLocalRead" + side] = clr
-    kernel["VgprGroup" + side] = vg
-    kernel["VgprAlloc" + side] = va
-    kernel["VgprAllocExplicit" + side] = explicit_va
-  kernel["PrefetchLocalRead"] = max(value[0] for value in values.values())
-  kernel["ClusterLocalRead"] = min(value[1] for value in values.values())
+    return None
+  from . import Order
+  from ...LoopModel.quantities import QuantityTable
+  return QuantityTable.solution_dials(kernel, Order.axes(kernel))
 
 
-def operandValuPuVaVg(writer, kernel, tc, bpe) -> ValuAlloc:
+def operandValuPuVaVg(writer, kernel, tc, bpe, *, bpr, pack_a, pack_b) -> ValuAlloc:
   """Registers in one buffer, and the buffer count, for one UseLoopModel operand.
 
   The operand's final Valu size is ``perBuffer * va``, which is PU * VA / VG.
@@ -261,9 +74,9 @@ def operandValuPuVaVg(writer, kernel, tc, bpe) -> ValuAlloc:
   vg = max(1, int(kernel["VgprGroup" + side]))
   iptName = "MIInputPerThread" + (tc if bpe is None else side)
   ipt = kernel[iptName]
-  puRegs = (int(pu * ipt // writer.states.bpr) if bpe is None
-            else int(pu * ipt * bpe // writer.states.bpr))
-  if puRegs % vg:
+  puRegs = (int(pu * ipt // bpr) if bpe is None
+            else int(pu * ipt * bpe // bpr))
+  if not _geometry.group_divides_unit(puRegs, vg):
     raise RuntimeError(
         "VgprGroup%s=%d does not divide %s's %d-register prefetch unit" % (side, vg, tc, puRegs))
   perBuffer = puRegs // vg
@@ -288,25 +101,10 @@ def operandValuPuVaVg(writer, kernel, tc, bpe) -> ValuAlloc:
         "VgprAlloc%s must be calculated before register allocation" % side)
 
   direct = kernel.get("DirectToVgpr" + tc, kernel.get("DirectToVgpr" + side, False))
-  packing = ((writer.states.packDTVA or writer.states.convDTVA) if side == "A"
-             else (writer.states.packDTVB or writer.states.convDTVB))
+  packing = pack_a if side == "A" else pack_b
   if direct and not packing:
     return ValuAlloc(0, va, pu, puRegs, vg, packed)
   return ValuAlloc(perBuffer, va, pu, puRegs, vg, packed)
-
-
-def operandNumVgprBuffer(writer, tc):
-  """Valu ring depth for one operand.
-
-  vgprAllocationImplClassic stores the per-operand count.  A zero field means
-  allocation has not run, so the shared scaffold count still applies.
-  """
-  # Named per operand, read ONE at a time: an eager dict over every operand makes a caller that
-  # only asks about A depend on a field it has nothing to do with.
-  field = {"A": "numVgprBufferA", "B": "numVgprBufferB",
-           "MXSA": "numVgprBufferMXSA", "MXSB": "numVgprBufferMXSB",
-           "Metadata": "numVgprBufferMetadata"}[tc]
-  return int(getattr(writer.states, field, 0) or writer.states.numVgprBuffer)
 
 
 def loopModelRegBuffers(writer, kernel):
@@ -356,23 +154,28 @@ def loopModelRegisterLayout(writer, kernel):
   return _geometry.register_layout(theta, S)
 
 
-def applyLoopModelValuRegs(writer, kernel):
-  """Overwrite the scaffold's Valu-ring sizing with θ/S's, after it has run."""
+def valuRegisterCounts(kernel, required):
+  """The ``numVgprValu`` counts KernelWriter assigns for a UseLoopModel kernel.
+
+  Returns None when the kernel is not UseLoopModel. Does not read or write a writer.
+  """
   if not kernel.get("UseLoopModel", False):
-    return
-  required = writer.states.loopModelValuVgprs
-  byOperand = {"A": writer.states.a, "B": writer.states.b}
-  if kernel["ProblemType"]["MXBlockA"]:
-    byOperand["MXSA"] = writer.states.mxsa
-  if kernel["ProblemType"]["MXBlockB"]:
-    byOperand["MXSB"] = writer.states.mxsb
-  if kernel["ProblemType"].get("Sparse") and not kernel.get("DirectToVgprSparseMetadata"):
-    byOperand["Metadata"] = writer.states.m
-  missing = [name for name in byOperand if name not in required]
+    return None
+  names = ["A", "B"]
+  problem = kernel["ProblemType"]
+  if problem["MXBlockA"]:
+    names.append("MXSA")
+  if problem["MXBlockB"]:
+    names.append("MXSB")
+  if problem.get("Sparse") and not kernel.get("DirectToVgprSparseMetadata"):
+    names.append("Metadata")
+  missing = [name for name in names if name not in required]
   if missing:
     raise RuntimeError("UseLoopModel has no Valu VGPR allocation for %s" % ", ".join(missing))
-  for name, state in byOperand.items():
+  counts = {}
+  for name in names:
     count = int(required[name])
     if count < 1:
       raise RuntimeError("UseLoopModel derived invalid Valu VGPR count %d for %s" % (count, name))
-    state.numVgprValu = count
+    counts[name] = count
+  return counts

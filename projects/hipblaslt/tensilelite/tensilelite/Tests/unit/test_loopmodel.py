@@ -10,8 +10,9 @@ fact back, but what it asserts belongs to the model; `test_gir.py` owns the lowe
 import pytest
 from tensilelite.LoopModel import build_S, derive_S
 from tensilelite.LoopModel import adapter
+import tensilelite.Components.LoopModel.Theta  # installs solution-fact resolution
 from tensilelite.LoopModel import quantities
-from tensilelite.LoopModel.decoder import decode_theta
+from tensilelite.LoopModel.skeleton import decode_theta
 from tensilelite.LoopModel.loopir import GLOBAL, REGISTER, SHARED, Axis
 from tensilelite.LoopModel.theta import Global, Shared, Trajectory
 from tensilelite.Lowering import lower_to_gir
@@ -135,9 +136,35 @@ def mi_inputs(kernel):
     return {**merged, "ReadInstructions": {**(kernel.get("ReadInstructions") or {}), **reads}}
 
 
+def _stated_loopmodel_registers(kernel) -> bool:
+    """True when the kernel states a VgprGroup or VgprAlloc, as Solution's owner does."""
+    return any(
+        kernel.get(name) not in (None, -1)
+        for side in ("A", "B")
+        for name in ("VgprGroup" + side, "VgprAlloc" + side)
+    )
+
+
+def assign_calculated_registers(kernel):
+    """Write ``Registers.calculate`` and the stated-register no-load flag.
+
+    Production sets that flag in ``Solution`` after its guard. Tests that stop
+    at ``Registers.calculate`` still need the flag, because a stated ring is
+    what used to set it.
+    """
+    from tensilelite.Components.LoopModel import Registers
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+
+    stated = _stated_loopmodel_registers(kernel)
+    _Sol.assignLoopModelRegisters(kernel, Registers.calculate(kernel))
+    if stated:
+        kernel["SuppressNoLoadLoop"] = True
+    return kernel
+
+
 def calculate_registers(kernel):
     """Apply the Solution-owned LoopModel register derivation to a test kernel."""
-    from tensilelite.Components.LoopModel import Order, Registers
+    from tensilelite.Components.LoopModel import Order
 
     calculated = dict(adapter.DEFAULTS)
     calculated.update(kernel)
@@ -150,9 +177,9 @@ def calculate_registers(kernel):
     kernel.setdefault("MIWaveTileA", kernel["MIWaveTile"][0])
     kernel.setdefault("MIWaveTileB", kernel["MIWaveTile"][1])
     kernel.setdefault("LoopIters", int(kernel["DepthU"]) // int(kernel["MatrixInstK"]))
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
-    return kernel
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    return assign_calculated_registers(kernel)
 
 
 def _calculated_theta(params, *, validate_register_depths=True):
@@ -1190,7 +1217,7 @@ def _transfer(local_tile, source, destination, where=loopir.TRUE, effect=None):
 
 def _lower_theta(theta):
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
     from tensilelite.Lowering.gir.passes import pipeline as gir_pipeline
     from tensilelite.Lowering.gir.passes import run_pipeline
@@ -1243,6 +1270,39 @@ def test_public_functional_api_contains_primitives_not_decoder_policy():
     ):
         assert not hasattr(loopir, name)
     assert not any(name.startswith("_") for name in loopir.__all__)
+
+
+def test_decoder_names_issue_policies_and_unbound_placement_is_zero():
+    from tensilelite.LoopModel.decoder import (
+        ThetaEmitter, _group_when_named, _slot_when_bound)
+    from tensilelite.LoopModel.loopir import Axis
+    from tensilelite.LoopModel.loopir.expr import Expr
+
+    params = {
+        "MIWaveTile": [2, 2],
+        "MatrixInstruction": [16, 16, 128, 1],
+        "DepthU": 128,
+        "ElemBytes": 1,
+        "PrefetchGlobalRead": 1,
+        "PrefetchLocalRead": 0,
+        "LoopOrder": "KMN",
+        "TDMSplit": [1, 1, 1, 1],
+        "NumWaves": 1,
+    }
+    theta = adapter.params_to_theta(params)
+    assert {op.name: op.kind for op in theta.operands}["A"] == "mma"
+    assert theta.op("C").kind == "output"
+    bundle = ThetaEmitter(theta).emit()
+    assert bundle.policies == (
+        "CopyOrder", "ReadIssueOrder", "ReadGuards", "LeafAxis", "CompletionClasses")
+
+    class _OneGroup:
+        fragment = type("F", (), {"groups": staticmethod(lambda: ("g0",))})()
+
+    assert _group_when_named(theta, _OneGroup(), {}) == 0
+    axis = Axis("Mi", 4)
+    assert _slot_when_bound(Expr("axis", (axis,)), {}) == 0
+    assert _slot_when_bound(Expr("axis", (axis,)), {"Mi": 3}) == 3
 
 
 def test_scheduling_primitives_target_explicit_ast_nodes():
@@ -1433,7 +1493,7 @@ def test_loopir_render_is_local_first_effect_last_with_named_axes():
 
 def test_ordinary_schedule_keeps_guards_without_switches():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     decoded = decode_theta(adapter.params_to_theta({
         "MIWaveTile": [2, 2],
@@ -2123,7 +2183,7 @@ def test_stored_effect_change_removes_derived_edge_and_lowered_dependency():
 def test_theta_pipeline_builds_valid_loopir_gir():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
     from tensilelite.Lowering.gir import check_plan
     from tensilelite.Lowering.gir.passes import pipeline as gir_pipeline
@@ -2151,7 +2211,7 @@ def test_theta_pipeline_builds_valid_loopir_gir():
 
 def test_dependency_free_lowering_preserves_emitted_gir():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.gir.passes import pipeline as gir_pipeline
     from tensilelite.Lowering.gir.passes import run_pipeline
     from tensilelite.Lowering.gir.render import render_gir
@@ -2197,7 +2257,7 @@ def test_dependency_free_lowering_preserves_emitted_gir():
 
 def test_target_lowering_uses_direct_ledger_not_symbolic_oracle(monkeypatch):
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     import tensilelite.Lowering.loopir_to_gir as lowering
 
     decoded = decode_theta(adapter.params_to_theta({
@@ -2230,7 +2290,7 @@ def test_target_lowering_uses_direct_ledger_not_symbolic_oracle(monkeypatch):
 
 def test_wave_is_a_program_agent_not_a_loop_or_program_axis():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     decoded = decode_theta(adapter.params_to_theta({
         "MIWaveTile": [2, 2],
@@ -2256,7 +2316,7 @@ def test_wave_is_a_program_agent_not_a_loop_or_program_axis():
 
 def test_runtime_iter_is_projected_to_generation_phase_not_discarded():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
     from tensilelite.Lowering.gir.nodes import Move, RelativePhase
 
@@ -2294,7 +2354,7 @@ def test_runtime_iter_is_projected_to_generation_phase_not_discarded():
 def test_post_finalize_read_retiming_requires_profile_refinalization():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 
     decoded = decode_theta(adapter.params_to_theta({
@@ -2422,7 +2482,8 @@ def test_decoder_wires_odd_read_groups_into_tensorload_effects():
 def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import ThetaEmitter, decode_theta
+    from tensilelite.LoopModel.decoder import ThetaEmitter
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     params = {
         "MIWaveTile": [4, 4],
@@ -2534,9 +2595,10 @@ def test_vector_width_changes_the_explicit_tdmsplit_effect(width, expected):
 def test_cached_loopir_text_keeps_target_prefetch_and_vgpr_header():
     from types import SimpleNamespace
 
+    import tensilelite.KernelWriter  # installs the solution-name hook
     from tensilelite.Components.LoopModel.Program import loopModelIrTextCached
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.LoopModel.quantities import build_S
 
     theta = adapter.params_to_theta({
@@ -2622,7 +2684,7 @@ def test_physical_register_ring_projection_is_materialized_in_loopir(
     ring_overrides, expected_copies
 ):
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.LoopModel.quantities import build_S
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 
@@ -2712,7 +2774,7 @@ def test_ds_load_coverage_is_a_local_transfer_set():
 
 def test_mx_read_order_is_explicit_in_loopir_and_lowers_to_valid_gir():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     params = {
         "MIWaveTile": [2, 2],
@@ -2743,7 +2805,7 @@ def test_mx_read_order_is_explicit_in_loopir_and_lowers_to_valid_gir():
 
 def test_mixed_tdmsplit_fused_copy_covers_the_peer_axis_logically():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     params = {
         "MIWaveTile": [2, 2],
@@ -2900,7 +2962,7 @@ def test_multi_axis_tensorload_regions_are_explicit_effect_partitions():
 def test_split_axis_without_retiming_lowers_as_an_expression():
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel.checks import validate_loopir
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 
     decoded = decode_theta(adapter.params_to_theta({
@@ -2962,7 +3024,7 @@ def test_backward_same_iteration_relation_is_kept_conservatively():
 
 def test_no_load_loop_is_an_explicit_program_transform():
     from tensilelite.LoopModel import adapter
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.LoopModel.quantities import build_S
 
     params = {
@@ -3136,20 +3198,8 @@ def _function(path, name, namespace=None):
     return namespace[method.name]
 
 
-def _apply_method():
-    return _function(_LOOPMODEL_REGISTERS, "applyLoopModelValuRegs")
-
-
-def _writer(counts):
-    return SimpleNamespace(
-        states=SimpleNamespace(
-            a=SimpleNamespace(numVgprValu=11),
-            b=SimpleNamespace(numVgprValu=12),
-            mxsa=SimpleNamespace(numVgprValu=13),
-            mxsb=SimpleNamespace(numVgprValu=14),
-            loopModelValuVgprs=dict(counts),
-        ),
-    )
+def _counts_method():
+    return _function(_LOOPMODEL_REGISTERS, "valuRegisterCounts")
 
 
 def _alloc_kernel(use_loop_model=True, mx=True):
@@ -3162,48 +3212,43 @@ def _alloc_kernel(use_loop_model=True, mx=True):
     }
 
 
-def test_ulm1_overwrites_scaffold_value_ring_sizes():
-    writer = _writer({"A": 32, "B": 48, "MXSA": 8, "MXSB": 16})
+def test_ulm1_reports_value_ring_sizes_for_the_writer():
+    counts = _counts_method()(
+        _alloc_kernel(),
+        {"A": 32, "B": 48, "MXSA": 8, "MXSB": 16},
+    )
 
-    _apply_method()(writer, _alloc_kernel())
-
-    assert writer.states.a.numVgprValu == 32
-    assert writer.states.b.numVgprValu == 48
-    assert writer.states.mxsa.numVgprValu == 8
-    assert writer.states.mxsb.numVgprValu == 16
+    assert counts == {"A": 32, "B": 48, "MXSA": 8, "MXSB": 16}
 
 
-def test_ulm0_keeps_scaffold_value_ring_sizes():
-    writer = _writer({"A": 32, "B": 48})
-
-    _apply_method()(writer, _alloc_kernel(use_loop_model=False, mx=False))
-
-    assert writer.states.a.numVgprValu == 11
-    assert writer.states.b.numVgprValu == 12
+def test_ulm0_has_no_loopmodel_value_ring_sizes():
+    assert _counts_method()(
+        _alloc_kernel(use_loop_model=False, mx=False),
+        {"A": 32, "B": 48},
+    ) is None
 
 
 def test_ulm1_requires_a_count_for_every_present_operand():
-    writer = _writer({"A": 32})
-
     with pytest.raises(RuntimeError, match="B"):
-        _apply_method()(writer, _alloc_kernel(mx=False))
+        _counts_method()(_alloc_kernel(mx=False), {"A": 32})
 
 
 def _buffer_counts(**counts):
-    return SimpleNamespace(states=SimpleNamespace(**counts))
+    from tensilelite.KernelWriter import StateValues
+    states = SimpleNamespace(**counts)
+    states.numVgprBufferFor = StateValues.numVgprBufferFor.__get__(states, SimpleNamespace)
+    return SimpleNamespace(states=states)
 
 
 def test_ulm1_set_table_uses_each_operands_rotation_width():
     # vgprAllocationImplClassic stores one depth per operand.  The .set table
     # reads those fields; it does not take the max across operands.
-    depth = _function(_LOOPMODEL_REGISTERS, "operandNumVgprBuffer")
     writer = _buffer_counts(numVgprBuffer=7, numVgprBufferA=2, numVgprBufferB=3,
                             numVgprBufferMXSA=0, numVgprBufferMXSB=0)
     count = _function(
         _KERNEL_WRITER_ASSEMBLY,
         "valuBufferCount",
-        {"self": writer, "kernel": {"UseLoopModel": True}, "numBi": 7,
-         "operandNumVgprBuffer": depth},
+        {"self": writer, "kernel": {"UseLoopModel": True}, "numBi": 7},
     )
 
     assert count("A") == 2
@@ -3214,8 +3259,7 @@ def test_ulm1_set_table_uses_each_operands_rotation_width():
     legacy_count = _function(
         _KERNEL_WRITER_ASSEMBLY,
         "valuBufferCount",
-        {"self": legacy, "kernel": {"UseLoopModel": False}, "numBi": 7,
-         "operandNumVgprBuffer": depth},
+        {"self": legacy, "kernel": {"UseLoopModel": False}, "numBi": 7},
     )
     assert legacy_count("A") == 7
 
@@ -3252,8 +3296,9 @@ def _valu_alloc(kernel, tc, bpe):
             1,
         ],
     )
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
     from tensilelite.LoopModel import adapter
     theta = adapter.params_to_theta(
         adapter.kernel_to_params(kernel),
@@ -3264,7 +3309,7 @@ def _valu_alloc(kernel, tc, bpe):
     writer = SimpleNamespace(states=SimpleNamespace(
         bpr=4, packDTVA=False, convDTVA=False, packDTVB=False, convDTVB=False))
     writer._loopModelThetaCache = (id(kernel), (theta, depths))
-    return operandValuPuVaVg(writer, kernel, tc, bpe)
+    return operandValuPuVaVg(writer, kernel, tc, bpe, bpr=4, pack_a=False, pack_b=False)
 
 
 def _valu_size(kernel, tc, bpe):
@@ -3499,7 +3544,8 @@ def test_mab3_distributed_mxsb_uses_covered_unit_and_reduction_ring():
         "VectorWidthMXSA": 1,
         "VectorWidthMXSB": 1,
         "LocalReadVectorWidthMXS": 16,
-        "ISA": [12, 5, 0],
+        "ISA": (12, 5, 0),
+        "asmCaps": {"HasWMMA_V3": True},
         "MXScaleFormat": "InMemorySwizzle",
         "WavefrontSize": 32,
         "NumWaves": 4,
@@ -3571,8 +3617,9 @@ def test_calculated_f8_split_ring_matches_allocation():
     from tensilelite.LoopModel.quantities import BufferDepths
 
     kernel = _f8_split_register_kernel()
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
     theta = adapter.params_to_theta(kernel)
     depths = BufferDepths(theta)
 
@@ -3584,7 +3631,7 @@ def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     from tensilelite.Components.LoopModel import Order, Registers
     from tensilelite.LoopModel import adapter
     from tensilelite.LoopModel import geometry
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.LoopModel.quantities import BufferDepths, QuantityTable
     from tensilelite.Lowering import lower_to_gir
     from tensilelite.Lowering.gir.emit_plan import plan_block
@@ -3592,8 +3639,9 @@ def test_split_regions_are_flattened_offsets_with_loop_split_refills():
     from tensilelite.Lowering.gir.verify_dataflow import check_plan
 
     kernel = _f8_split_nkm_register_kernel()
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
     theta = adapter.params_to_theta(kernel)
     depths = BufferDepths(theta)
     table = QuantityTable(theta, depths)
@@ -3647,8 +3695,9 @@ def test_register_owner_calculates_all_eight_operand_parameters():
         "VgprAllocA": -1,
         "VgprAllocB": -1,
     })
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
 
     assert all(
         int(kernel[base + side]) >= 0
@@ -3667,8 +3716,9 @@ def test_adapter_rejects_calculated_ring_smaller_than_required_depth():
     from tensilelite.LoopModel import adapter
 
     kernel = _f8_split_register_kernel(va_b=1)
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
     with pytest.raises(RuntimeError, match="VgprAllocB=1 cannot hold"):
         adapter.params_to_theta(kernel)
 
@@ -3698,8 +3748,9 @@ def test_wio1_clr1_va1_holds_its_complete_two_tile_prefetch_unit():
         TDMSplitA=0,
         TDMSplitB=0,
     )
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    assign_calculated_registers(kernel)
 
     assert kernel["VgprAllocA"] == 1
     adapter.params_to_theta(kernel)
@@ -3913,16 +3964,32 @@ def test_nested_pap_shape_is_selected_by_an_enclosing_runtime_loop():
 
 
 def test_hand_authored_program_gets_profile_without_shape_decoder():
-    from tensilelite.LoopModel.decoder import (
-        decode_theta,
-        profile_for_program,
-    )
+    from tensilelite.LoopModel.decoder import profile_for_program
+    from tensilelite.LoopModel.skeleton import decode_theta
 
     point = theta(dict(BF16_NT_KMN))
     program = decode_theta(point).program
     profile = profile_for_program(point, program)
     profile.validate(program)
     assert profile.theta is point
+
+
+def test_loopmodel_package_does_not_import_components():
+    """``LoopModel/`` builds structure. Solution vocabulary stays in ``Components``."""
+    root = Path(__file__).resolve().parents[2] / "LoopModel"
+    offenders = []
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            else:
+                continue
+            if any("Components" in name for name in modules):
+                offenders.append(f"{path.name}:{node.lineno}")
+    assert offenders == []
 
 
 def test_shape_policy_does_not_hide_legacy_decoder_helpers_in_new_modules():

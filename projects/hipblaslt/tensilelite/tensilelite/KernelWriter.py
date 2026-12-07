@@ -73,10 +73,10 @@ from .Components.TDMFuse import tdmWavePartition, tdmPairedSwapMask, tdmPairedSw
 from .Components import TDMSplit as _tdm_split
 from .Components.LoopModel.Emit import (
     loopModelDrainIter, loopModelPrologue, loopModelSteadyBlocks, loopModelSteadyIter)
-from .Components.LoopModel.Program import attachFrameContract
+from .Components.LoopModel.Program import (
+    attachFrameContract, half_plr_owns_tail, early_exit_label)
 from .Components.LoopModel.Registers import loopModelRegBuffers, \
-    loopModelRegisterLayout, loopModelValuRegs, operandNumVgprBuffer, \
-    operandValuPuVaVg
+    loopModelRegisterLayout, loopModelValuRegs, operandValuPuVaVg
 from .SolutionStructs import Solution, isPackedIndex
 from .SolutionStructs.Problem import isFusedA2A
 from .SolutionStructs.Utilities import getMiInputType, isSubtileIterateMode
@@ -300,13 +300,25 @@ class StateValues:
   numItersPLR: int                       = 0
   numVgprBuffer: int                     = 0
   # Per-operand Valu ring depth.  vgprAllocationImplClassic fills these; 0 means
-  # "not set, use numVgprBuffer".  Under UseLoopModel each operand keeps its own
+  # "not set, use numVgprBuffer".  Under the loop model each operand keeps its own
   # θ width instead of the max across operands.
   numVgprBufferA: int                    = 0
   numVgprBufferB: int                    = 0
   numVgprBufferMXSA: int                 = 0
   numVgprBufferMXSB: int                 = 0
   numVgprBufferMetadata: int             = 0
+
+  def numVgprBufferFor(self, tc: str) -> int:
+    """Valu ring depth for one operand.
+
+    A zero per-operand field means allocation has not run, so the shared
+    scaffold count still applies.
+    """
+    field = {"A": "numVgprBufferA", "B": "numVgprBufferB",
+             "MXSA": "numVgprBufferMXSA", "MXSB": "numVgprBufferMXSB",
+             "Metadata": "numVgprBufferMetadata"}[tc]
+    return int(getattr(self, field, 0) or self.numVgprBuffer)
+
   # ReuseAcrossPersistent: which resident k-tile the section being emitted owns.
   # Lives in states (not on the writer) so it is covered by the emitter-state
   # snapshot taken around a second emission of the compute section.
@@ -326,12 +338,12 @@ class StateValues:
   rapInPapNextTilePrefetch: bool         = False
   # Diagnostic carried alongside overflowedResources == 9.
   rapStoreNeutralityMsg: str             = ""
-  # UseLoopModel: {tensorChar: θ rotation width W} that GIR names.  Empty off that path.
+  # the loop model: {tensorChar: θ rotation width W} that GIR names.  Empty off that path.
   loopModelRegBufferWidths: dict         = field(default_factory=dict)
-  # UseLoopModel: physical Valu-ring allocation per operand, derived from the same θ/S.
+  # the loop model: physical Valu-ring allocation per operand, derived from the same θ/S.
   loopModelValuVgprs: dict                = field(default_factory=dict)
   loopModelRegisterLayout: dict           = field(default_factory=dict)
-  # UseLoopModel: {tensorChar: ValuAlloc} as vgprAllocationImplClassic sized it.
+  # the loop model: {tensorChar: ValuAlloc} as vgprAllocationImplClassic sized it.
   loopModelValuAlloc: dict                = field(default_factory=dict)
   numVgprBufferPackA: int                = 0
   numVgprBufferPackB: int                = 0
@@ -3668,7 +3680,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         if usePrimedSkip:
           module.add(SBitcmp1B32(src0=sgpr("PersistentPrefetchState"), src1=0, comment="tail prefetch already issued first PGR group?"))
           module.add(SCBranchSCC1(labelName=lbl_primedEntry.getLabelName(), comment="skip first PGR group if primed"))
-        # PREFETCH 0.  Under UseLoopModel this whole first-PGR group is GIR's: its prologue block
+        # PREFETCH 0.  Under the loop model this whole first-PGR group is GIR's: its prologue block
         # carries a copy Move for chunk 0 of every operand (and the swap / gr_increment Marks its
         # dataflows placed), and the prologue fork realizes each one through the copy leaf.  The
         # `for idxPgr in range(1, PGR)` loop below is gated the same way — gating only that loop
@@ -4104,10 +4116,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     if isNGLL:
       self.codes.perIterGlobalRead = [ Module() for i in range (kernel["LoopIters"]) ]
 
-    # UseLoopModel: accumulate the per-u order-independent scaffold across the drain uIdx loop,
+    # the loop model: accumulate the per-u order-independent scaffold across the drain uIdx loop,
     # emitted once (with the walker's stage="drain" body) at the last uIdx — mirrors the steady
     # _loopBody fork (KernelWriter ~4907/4925).
     LoopModelDrainScaffold = Module("LoopModelDrainScaffold")
+    # GIR owns these reads. Keep the offset and the read count; do not build the modules this walk drops.
+    self._recordScaffoldReads = kernel.get("UseLoopModel", False)
 
     for uIdx in range(0, kernel["LoopIters"]):
       u = uIdx % kernel["LoopIters"]    #   u: index in compute loop (in contrast to the notion of global read loop)
@@ -4625,8 +4639,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         tP = tensorParametersA if kernel["ProblemType"]["BiasSrc"] == "A" else tensorParametersB
         macIterCode.add(self.exclasses.biasSumUnroll.loopSum(self, kernel, tP, u, kernel["InnerUnroll"]))
       if kernel.get("UseLoopModel", False):
+        _perLW = (self.codes.perIterLocalWrite[u][1]
+                  if self.codes.perIterLocalWrite and u < len(self.codes.perIterLocalWrite)
+                  else None)
         loopModelDrainIter(self, kernel, tensorParametersA, tensorParametersB, module,
-                           LoopModelDrainScaffold, u, waitLWCode, syncCode, remainPgr)
+                           LoopModelDrainScaffold, u, waitLWCode, syncCode, remainPgr,
+                           perIterLocalWrite=_perLW)
       else:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                         u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], \
@@ -4642,6 +4660,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         NLLindexLast = (NLLindex == NLLnum - 1)
         module.add(self.closeLoop(kernel, tensorParametersA, tensorParametersB, -2, finalLoop, skipCondJumpCounter=u, NLLindexLast=NLLindexLast))
 
+    self._recordScaffoldReads = False
     return module
 
   ##############################################################################
@@ -4673,7 +4692,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     PGR = kernel["PrefetchGlobalRead"]
     if PGR >= 3 and isNGLL:
       # PGR>=3 case, add a label for early exit destination
-      LabelNGLL = Label("NoGlobalLoadLoop_%d"%remainPgr, "")
+      LabelNGLL = Label(early_exit_label(remainPgr), "")
       module.add(LabelNGLL)
       # PGR>=3 and NGLL case, we need GR inc code only at the first NGLL (remainPgr = PGR - 2)
       # Later, we need to make it empty to avoid generating unnecessary inc code
@@ -4850,10 +4869,28 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         self._dcpAdvanceTokens("Tensor")
 
     g2lBufIdx1st = 0
-    if grBA==True or (kernel["DirectToVgpr%s"%tc1] and isDTVGRSecondBuf):
-      # use second buffer
-      g2lBufIdx1st = 1
-    self.codes.globalReadA = self.globalReadDo(kernel, 1, tensorParameters1st, unrollLoopIdx=lc, g2lBufIdx=g2lBufIdx1st, tPM=tPM)
+    if kernel.get("UseLoopModel", False) and not kernel["UseCustomMainLoopSchedule"]:
+      # GIR emits these reads. makeSchedule still wants the two increment names.
+      self.codes.globalReadA = StructuredModule()
+      self.codes.globalReadMXSA = StructuredModule()
+      self.codes.globalReadMetadata = StructuredModule()
+      self.codes.globalReadMXSB = StructuredModule()
+      self.codes.globalReadB = StructuredModule()
+      if kernel["PrefetchGlobalRead"] <= 1:
+        self.states.ldsTensorTokenIdx = \
+            self._nextLdsToken(self.states.ldsTensorTokenIdx)
+        if self.states.dcpTokenGate:
+          self._dcpAdvanceTokens("Tensor")
+      self.codes.globalReadIncrements = Module("globalReadIncrementAB")
+      self.codes.globalReadIncrements.add(Module("globalReadIncrementA"))
+      self.codes.globalReadIncrements.add(Module("globalReadIncrementB"))
+      globalReadIncACode = self.codes.globalReadIncrements.findNamedItem("globalReadIncrementA")
+      globalReadIncBCode = self.codes.globalReadIncrements.findNamedItem("globalReadIncrementB")
+    else:
+      if grBA==True or (kernel["DirectToVgpr%s"%tc1] and isDTVGRSecondBuf):
+        # use second buffer
+        g2lBufIdx1st = 1
+      self.codes.globalReadA = self.globalReadDo(kernel, 1, tensorParameters1st, unrollLoopIdx=lc, g2lBufIdx=g2lBufIdx1st, tPM=tPM)
     if "MX" in tensorParameters1st:
       g2lBufIdx1st = 0
       if grBA==True or (kernel["DirectToVgprMXS%s"%tc1] and isDTVGRSecondBuf):
@@ -4907,7 +4944,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
     self.codes.gl2PrefetchIncrement = Module()
     self.codes.gl2Prefetch = Module()
-    if kernel["PrefetchGL2"]:
+    # SIA0 returns before it schedules these once GIR owns the steady issue, so building
+    # them only raises the SGPR high-water. The pre-loop primes still emit.
+    if kernel["PrefetchGL2"] and not kernel.get("UseLoopModel", False):
       self.codes.gl2PrefetchIncrement = self.gl2PrefetchIncrementFor(kernel, tensorParametersA, tensorParametersB)
       self.codes.gl2Prefetch = Module()
       self.codes.gl2Prefetch.add(self.gl2PrefetchIssueLoad(kernel, tensorParametersA, tensorParametersB))
@@ -5046,9 +5085,11 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     LRCodeBAllIters = []
     PackCodeAAllIters = []
     PackCodeBAllIters = []
-    # UseLoopModel: accumulate the per-u order-independent scaffold (GR-inc + LDS swaps +
+    # the loop model: accumulate the per-u order-independent scaffold (GR-inc + LDS swaps +
     # tokens) across the uIdx loop; emitted once after the walker's full unroll.
     LoopModelScaffold = Module("LoopModelScaffold")
+    # GIR owns these reads. Keep the offset and the read count; do not build the modules this walk drops.
+    self._recordScaffoldReads = kernel.get("UseLoopModel", False) and not kernel["UseCustomMainLoopSchedule"]
 
     ############################################################################
     # unrolled loop: mac iterations
@@ -5556,8 +5597,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # after removing the global variable it is always false...
       # if self.states.numItersPLR:
       if kernel.get("UseLoopModel", False):
+        _perLW = (self.codes.perIterLocalWrite[u][1]
+                  if self.codes.perIterLocalWrite and u < len(self.codes.perIterLocalWrite)
+                  else None)
         loopModelSteadyIter(self, kernel, tensorParametersA, tensorParametersB, module,
-                            LoopModelScaffold, u, waitLWCode, syncCode, loopCopy=lc)
+                            LoopModelScaffold, u, waitLWCode, syncCode, loopCopy=lc,
+                            perIterLocalWrite=_perLW)
       elif not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
@@ -5568,6 +5613,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       pack[packIdx] = Module()
       packPre[packPreIdx] = Module()
 
+    self._recordScaffoldReads = False
 
     if kernel["UseCustomMainLoopSchedule"]:
       optSchedule, numCodePath = customMainLoopSchedule(self, kernel, tensorParametersA, tensorParametersB, globalReadIncACode, globalReadIncBCode, \
@@ -6349,7 +6395,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
             # PGR peel as well would issue each tensor_load TWICE and rotate both the descriptor
             # and the global-read address twice per chunk — which is exactly the double swap that
             # showed up in the prologue while the copies were still scaffold-owned and only the
-            # swaps had moved to GIR.  One owner per phase; for UseLoopModel that owner is GIR.
+            # swaps had moved to GIR.  One owner per phase; for the loop model that owner is GIR.
             continue
           module.add(self.openPrefetchGlobalRead2orMore(kernel, tensorParametersA, tensorParametersB, idxPgr))
           # For UnrollLoopSwapGlobalReadOrder, we also need to swap ds write A/B order.
@@ -6434,7 +6480,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           self.states.ldsDirectToLDSTokenIdx = \
             self._nextLdsToken(self.states.ldsDirectToLDSTokenIdx)
 
-        # generate exit code.  Under UseLoopModel the guard belongs at GIR's branch point, in the
+        # generate exit code.  Under the loop model the guard belongs at GIR's branch point, in the
         # prologue fork below; emitting the labels here would put the peel past both of them.
         if not kernel.get("UseLoopModel", False):
           for idxPgr in range(0, kernel["PrefetchGlobalRead"] + 1):
@@ -6457,14 +6503,17 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         usePLRPack = self.states.doFullPackCodePrefetch or (kernel["UseCustomMainLoopSchedule"] and kernel["UsePLRPack"])
 
       # prefetch-local
-      # GATE ON UseLoopModel, NOT on numItersPLR.  GIR now owns the global prefetch (the scaffold's
-      # prefetch-0 and PGR-peel sites are both off under UseLoopModel), and the prologue block is
+      # GATE ON the loop model, NOT on numItersPLR.  GIR now owns the global prefetch (the scaffold's
+      # prefetch-0 and PGR-peel sites are both off under the loop model), and the prologue block is
       # what emits it.  `numItersPLR` is `PrefetchLocalRead % LoopIters`, so PLR=0 — and PLR=1 with
       # LoopIters==1 — made it 0 and skipped the fork entirely: no copies before the loop at all,
       # and the steady body then reads uninitialised LDS.  The read-fill this replaces is PLR-shaped;
       # the COPIES are not, and they must be emitted for every PLR.
       if kernel.get("UseLoopModel", False):
-        loopModelPrologue(self, kernel, tensorParametersA, tensorParametersB, module, pack, packPre)
+        loopModelPrologue(self, kernel, tensorParametersA, tensorParametersB, module, pack, packPre,
+                          self.openPrefetchGlobalRead2orMore, self.closePrefetchGlobalRead2orMore,
+                          self.states.numItersPLR)
+        self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
       elif self.states.numItersPLR:
         # in some cases need an extra copy of the LDS read with appropriate double buffer offsets
         for plrIdx in range(0, self.states.numItersPLR):
@@ -7046,7 +7095,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UnrollMajorLDSMXSA"]:
         self.states.mxsa.startVgprValuPack = vgprIdx
         if self.states.lrvwTileMXSA > 1:
-          numVgprValuPackMXSA = ceil(kernel["VectorWidthMXSA"] / self.states.bpr) * kernel["MIWaveTileMXSA"] // kernel["VectorWidthMXSA"] * kernel["InnerUnroll"] * operandNumVgprBuffer(self, "MXSA") * kernel["MIInputPerThreadMXSA"]
+          numVgprValuPackMXSA = ceil(kernel["VectorWidthMXSA"] / self.states.bpr) * kernel["MIWaveTileMXSA"] // kernel["VectorWidthMXSA"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("MXSA") * kernel["MIInputPerThreadMXSA"]
           if self.states.packDTVA:
             # pack DTV case, double the number
             numVgprValuPackMXSA *= 2
@@ -7077,7 +7126,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UnrollMajorLDSMXSB"]:
         self.states.mxsb.startVgprValuPack = vgprIdx
         if self.states.lrvwTileMXSB > 1:
-          numVgprValuPackMXSB = ceil(kernel["VectorWidthMXSB"] / self.states.bpr) * kernel["MIWaveTileMXSB"] // kernel["VectorWidthMXSB"] * kernel["InnerUnroll"] * operandNumVgprBuffer(self, "MXSB") * kernel["MIInputPerThreadMXSB"]
+          numVgprValuPackMXSB = ceil(kernel["VectorWidthMXSB"] / self.states.bpr) * kernel["MIWaveTileMXSB"] // kernel["VectorWidthMXSB"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("MXSB") * kernel["MIInputPerThreadMXSB"]
           if self.states.packDTVB:
             # pack DTV case, double the number
             numVgprValuPackMXSB *= 2
@@ -7170,9 +7219,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     """(bi, iui) -> offset of vgprValuMXS<tc>_X<bi>_I<iui> in the default layout, mirroring
     the RegSet loops of macroAndSet (aliased buffers share an offset)."""
     side = self.states.mxsa if tc == "A" else self.states.mxsb
-    # The ring depth is per operand under UseLoopModel, and MXSA and MXSB need not share one:
+    # The ring depth is per operand under the loop model, and MXSA and MXSB need not share one:
     # the shared scaffold count is only the fallback macroAndSet's valuBufferCount also takes.
-    numBi = operandNumVgprBuffer(self, "MXS%s" % tc)
+    numBi = self.states.numVgprBufferFor("MXS%s" % tc)
     resetPerBuffer = getattr(self.states, "lrvwTileMXS%s" % tc) > 1 and not kernel["UnrollMajorLDS%s" % tc]
     blocks, ri = {}, 0
     for bi in range(numBi):
@@ -7234,7 +7283,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         return None, "MXS%s local read (%u VGPRs) does not fit a %u-VGPR piece" % (tc, lrWidth, piece[tc])
 
     # The block pairs whose scales meet in one WMMA, only ever of the same inner-unroll index.
-    # Without UseLoopModel a side's buffers are its local-read stages, and sides with the same
+    # Without the loop model a side's buffers are its local-read stages, and sides with the same
     # buffers rotate together, so buffer bi meets buffer bi. The loop model also splits a ring by
     # free tile within one K step (MXSB's second buffer holds other N tiles than its first), and
     # gives each side its own ring depth, so there every buffer meets every buffer of the other
@@ -7910,7 +7959,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         else:
           module.add(self.tailLoopGlobalRead(kernel, tensorParameters2nd, tensorParameters1st, doA, doB))
       # GIR owns only the modeled main-loop phases.  Tail TDM loads are emitted here, so their
-      # completion wait must remain scaffold-owned even when UseLoopModel is enabled.
+      # completion wait must remain scaffold-owned even when the loop model is enabled.
       module.add(self._wait(kernel, tensorParameters1st, tensorParameters2nd, 0, -1, -1, "2wait for global read"))
       module.add(self._syncThreads(kernel))
 
@@ -7962,7 +8011,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                            self.states.numReadsIterCoalescedB > 1)
       # TDM tail may keep using whichever LDS buffer the swap parity left it in
       # (no forced buffer 0), unless wider local read needs the offset recomputed.
-      # UseLoopModel always resets: it must match the write-side rebind in
+      # the loop model always resets: it must match the write-side rebind in
       # resetTDMDescriptorForTail, and the token reset that is already unconditional.
       # HalfPLR's own tail arm already swapped the reads onto the write side's buffer.
       needResetLROffsets = not kernel["1LDSBuffer"] and (
@@ -8679,6 +8728,25 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   ##############################################################################
   # Init Kernel
   ##############################################################################
+  def sizeLoopModelValu(self, kernel, operands) -> None:
+    """Size each loop-model Valu ring from ``operandValuPuVaVg``.
+
+    ``operands`` is ``(tensorChar, valu state or None, bytes per element, buffer attribute)``.
+    ``vgprAllocationImplClassic`` and ``verifyLoopModel`` both call this.
+    """
+    self.states.loopModelValuAlloc = {}
+    for tc, state, bpe, bufName in operands:
+      alloc = operandValuPuVaVg(
+          self, kernel, tc, bpe,
+          bpr=self.states.bpr,
+          pack_a=bool(self.states.packDTVA or self.states.convDTVA),
+          pack_b=bool(self.states.packDTVB or self.states.convDTVB))
+      if state is not None:
+        state.numVgprValuPerBlock = alloc.perBuffer
+        state.numVgprValu = alloc.total
+      setattr(self.states, bufName, alloc.va)
+      self.states.loopModelValuAlloc[tc] = alloc
+
   def _initKernel(self, kernel, tensorParametersA, tensorParametersB):
     assert kernel["KernelLanguage"] == "Assembly"
     if isPersistentDataParallel(kernel):
@@ -9611,7 +9679,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       ####################################
       # num vgprs: valu
       # Start from the scaffold depth (PrefetchLocalRead+1, or LoopIters when
-      # clustered).  UseLoopModel replaces this with VA when it assigns the
+      # clustered).  the loop model replaces this with VA when it assigns the
       # final size PU * VA / VG below.
       self.states.numVgprBufferA = self.states.numVgprBuffer
       self.states.numVgprBufferB = self.states.numVgprBuffer
@@ -9624,7 +9692,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         self.states.c.numVgprValu = (kernel["ThreadTile0"]*kernel["ThreadTile1"]*self.states.bpeCinternal)//self.states.bpr
 
         # pack or input conversion DTV case, need double buffer (LoopIters * 2).
-        # UseLoopModel's buffer count is VA, assigned with the Valu size below,
+        # the loop model's buffer count is VA, assigned with the Valu size below,
         # so DTV does not replace it here.
         if kernel.get("UseLoopModel", False):
           numVgprBufferA = self.states.numVgprBufferA
@@ -9644,8 +9712,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         valuBlocksA = (1.5 if kernel["HalfPLRA"] else numVgprBufferA) * kernel["InnerUnroll"]
         valuBlocksB = (1.5 if kernel["HalfPLRB"] else numVgprBufferB) * kernel["InnerUnroll"]
         if kernel["ProblemType"]["MXBlockA"]:
-          # Off UseLoopModel, MX shares A's buffer, including its RAP growth.
-          # Under UseLoopModel, MXSA keeps its own ring depth.
+          # Off the loop model, MX shares A's buffer, including its RAP growth.
+          # Under the loop model, MXSA keeps its own ring depth.
           if kernel.get("UseLoopModel", False):
             valuBlocksMXSA = self.states.numVgprBufferMXSA * self.rapResidentKTiles(kernel) * kernel["InnerUnroll"]
           else:
@@ -9745,7 +9813,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           if not self.states.asmCaps["HasWMMA_V3"] and self.states.lrvwTileMXSB > 1:
             self.states.mxsb.numVgprValu = self.states.mxsb.numVgprValuPerBlock * kernel["InnerUnroll"]
 
-        # Final Valu size on UseLoopModel is PU * VA / VG.  One buffer is the
+        # Final Valu size on the loop model is PU * VA / VG.  One buffer is the
         # registers of one prefetch unit after VG.  VA is the buffer count.
         # The scaffold product above (wave tile, RAP, InnerUnroll, HalfPLR)
         # does not modify that number.
@@ -9760,13 +9828,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
             operands.append(("Metadata", self.states.m, None, "numVgprBufferMetadata"))
           # The terms, not just the product: the IR dump states the formula.
           # Replaced, never accumulated -- one writer sizes many kernels.
-          self.states.loopModelValuAlloc = {}
-          for tc, state, bpe, bufName in operands:
-            alloc = operandValuPuVaVg(self, kernel, tc, bpe)
-            state.numVgprValuPerBlock = alloc.perBuffer
-            state.numVgprValu = alloc.total
-            setattr(self.states, bufName, alloc.va)
-            self.states.loopModelValuAlloc[tc] = alloc
+          self.sizeLoopModelValu(kernel, operands)
 
       else: # mac instruction
         valuBlocksA = (1 + kernel["PrefetchLocalRead"]) * kernel["InnerUnroll"]
@@ -9784,7 +9846,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         self.states.a.numVgprValu = self.states.a.numVgprValuPerBlock * valuBlocksA
         self.states.b.numVgprValu = self.states.b.numVgprValuPerBlock * valuBlocksB
 
-      # UseLoopModel already sized the metadata ring above, from θ, exactly as it did A/B and the
+      # the loop model already sized the metadata ring above, from θ, exactly as it did A/B and the
       # scales; re-running the scaffold product here would overwrite PU * VA / VG with it.
       if kernel["ProblemType"]["Sparse"] and not (
           kernel.get("UseLoopModel", False) and not kernel["DirectToVgprSparseMetadata"]):
@@ -10689,7 +10751,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if tensorParametersA["bpe"] < 4 and not kernel["UnrollMajorLDSA"] and not kernel["enableLDSTrA"]:
         self.states.a.startVgprValuPack = vgprIdx
         if self.states.lrvwTileA > 1:
-          numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * operandNumVgprBuffer(self, "A") * kernel["MIInputPerThreadA"]
+          numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("A") * kernel["MIInputPerThreadA"]
           if self.states.packDTVA:
             # pack DTV case, double the number
             numVgprValuPackA *= 2
@@ -10736,7 +10798,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if tensorParametersB["bpe"] < 4 and not kernel["UnrollMajorLDSB"] and not kernel["enableLDSTrB"]:
         self.states.b.startVgprValuPack = vgprIdx
         if self.states.lrvwTileB > 1:
-          numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * operandNumVgprBuffer(self, "B") * kernel["MIInputPerThreadB"]
+          numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("B") * kernel["MIInputPerThreadB"]
           if self.states.packDTVB:
             # pack DTV case, double the number
             numVgprValuPackB *= 2
@@ -12903,16 +12965,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     return ""
 
   def halfPlrOwnsTailAlignment(self, kernel):
-    """Does HalfPLR's own `Skip_HPLR_Adjust` block already hand the tail an aligned descriptor?
-
-    `calculateLoopNumIter`'s tail arm re-enables the silenced TDM and swaps the local-read
-    pointer to meet the write side, so the descriptor and the reads arrive at the tail already
-    agreeing on an LDS buffer and on the chunk. ULM's own tail fix-ups -- the peel rewind, the
-    write-descriptor buffer normalization and the local-read offset reset -- each correct the
-    same thing a second time, which both doubles the correction and adds labels the legacy
-    kernel does not have.
-    """
-    return bool(kernel["SuppressNoLoadLoop"] and kernel["_HalfPLR"])
+    """HalfPLR's skip block already aligned the descriptor. See ``half_plr_owns_tail``."""
+    return half_plr_owns_tail(kernel)
 
   ##############################################################################
   # Function End
@@ -13006,6 +13060,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       return syncThreads(kernel, self.states.archCaps, self.states.asmCaps, comment, skipForceWaitcnt0=skipForceWaitcnt0, memoryToken=memoryToken)
     return Module("SyncThreads (Empty)")
 
+  def _pgrEscapeBarrier(self, kernel, comment):
+    """An escape barrier the token planner must keep and the loop model must not strip.
+
+    The module name is the mark. ``SBarrier`` does not take extra fields, and the
+    planner does not read the comment.
+    """
+    module = self._syncThreads(kernel, comment, skipForceWaitcnt0=True)
+    module.name = "pgrEscapeBarrier"
+    return module
+
   def tailFoldGsu(self, kernel):
     return False
 
@@ -13045,9 +13109,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   # Rebuild SBarrier placement by memory-token read/write phase transitions.
   ##############################################################################
   def _usesMainLoopTokenBarrierPlanner(self, kernel):
-    # UseLoopModel hands fence placement to GIR, so postMainLoopBarrierCheckAndReset strips
+    # the loop model hands fence placement to GIR, so postMainLoopBarrierCheckAndReset strips
     # and never re-inserts: the token planner this names does not run.
-    if kernel.get("UseLoopModel"):
+    if kernel.get("UseLoopModel", False):
       return False
     scheduleIterAlg = kernel.get("_ScheduleIterAlg", self.states.scheduleIterAlg)
     stOptLevel = kernel.get("_StinkyTofuOptLevel", 0)
@@ -13117,7 +13181,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       - Writing -> Read transition: insert barrier, state=Reading
       - Reading -> Write transition: insert barrier, state=Writing
     """
-    if kernel.get("UseLoopModel"):
+    if kernel.get("UseLoopModel", False):
       # GIR OWNS LDS FENCE PLACEMENT — strip at every ScheduleIterAlg, never re-insert.
       removedCount = 0
       modulesToScan = [rootModule]
@@ -13126,20 +13190,20 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         keptItems = []
         for item in currentModule.items():
           if isinstance(item, Module):
-            modulesToScan.append(item)
+            if item.name != "pgrEscapeBarrier":
+              modulesToScan.append(item)
             keptItems.append(item)
           elif isinstance(item, SBarrier) \
-               and "-3" not in str(item).split("//", 1)[0] \
-               and "PGR bypass sync" not in item.comment:
-            # The PGR bypass syncs are escape barriers, not LDS fences, so GIR does not own
-            # them: keep both the single-loop and the loop-skip one. Matched on the comment
-            # attribute, since str() drops comments under --disable-asm-comments.
+               and "-3" not in str(item).split("//", 1)[0]:
+            # Escape barriers sit in a pgrEscapeBarrier module, which this walk
+            # does not enter. The emit sites do not produce them when the loop
+            # model owns the fences.
             removedCount += 1
             continue
           else:
             keptItems.append(item)
         currentModule.setItems(keptItems)
-      print2(f"[postMainLoopBarrierCheckAndReset] UseLoopModel: stripped {removedCount} "
+      print2(f"[postMainLoopBarrierCheckAndReset] the loop model: stripped {removedCount} "
              f"barrier(s); placement is GIR's")
       return
 
@@ -13179,19 +13243,21 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       keptItems = []
       for item in currentModule.items():
         if isinstance(item, Module):
-          modulesToScan.append(item)
+          if item.name != "pgrEscapeBarrier":
+            modulesToScan.append(item)
           keptItems.append(item)
         elif isinstance(item, SBarrier) and not clusterHandoff \
              and "-3" not in str(item).split("//", 1)[0] \
-             and "PGR bypass sync" not in item.comment \
              and "SDMA handshake sync" not in item.comment:
           # Pass-2 rebuilds only workgroup-scope barriers from token-state
           # transitions, so only those are cleared here. Cluster-scope split
           # barriers (s_barrier_signal/wait -3), e.g. the StreamKMulticast
           # prologue arrive, are placed deliberately by other components and
           # carry no LDS token, so preserve them rather than dropping a half of
-          # a cluster handshake. The PGR bypass and SDMA handshake syncs are matched
-          # on the comment attribute: str() drops comments under --disable-asm-comments.
+          # a cluster handshake. An escape barrier sits in a pgrEscapeBarrier
+          # module, which this walk does not enter. The SDMA handshake sync is
+          # matched on the comment attribute: str() drops comments under
+          # --disable-asm-comments.
           removedCount += 1
           continue
         else:

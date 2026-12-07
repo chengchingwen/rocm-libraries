@@ -13,20 +13,12 @@ from .loopir import DS_LOAD, REGISTER, SHARED, Axis, Effect, Expr
 from .theta import (AgentAssignment, AgentAxisAssignment, Fragment, Global,
                     RegionLayout, Shared, Trajectory, Operand, Theta, group_labels)
 from .geometry import readahead_level
-from ..Components import TDMSplit as _tdm_split
-from ..Components.LoopModel import Order
-from ..Components.TDMFuse import liveGroups, tdmWavePartition, tdmWaveSeparated
 WAVE32 = 32  # gfx1250 wave width
 REG_BYTES = 4  # gfx1250 register width in bytes
 
 def _per_operand(kernel, base, operand, preset):
     value = kernel.get("%s%s" % (base, operand))
     return preset if value is None or value < 0 else int(value)
-
-
-def _k_tiles(kernel):
-    mi_k = kernel["MatrixInstruction"][2]
-    return max(1, kernel["DepthU"] // mi_k) * kernel["InnerUnroll"]
 
 
 def _frag_elems(kernel, free_mi, tc=None):
@@ -170,7 +162,8 @@ def _read_params(p):
     """The Solution params this decode reads, with the defaults applied."""
     kernel = dict(DEFAULTS); kernel.update(p)
     matrix_instruction = kernel["MatrixInstruction"]
-    substeps = _k_tiles(kernel)  # reduction substeps per kiter (DU/MI_K x InnerUnroll)
+    substeps = geometry.k_substeps(
+        kernel["DepthU"], kernel["MatrixInstruction"][2], kernel["InnerUnroll"])
     elem_bytes = kernel["ElemBytes"]
     fanM, fanN = kernel["MIWaveTile"][0], kernel["MIWaveTile"][1]
     copy_depth = max(0, kernel["PrefetchGlobalRead"])
@@ -199,13 +192,21 @@ def _read_splits(kernel):
                   waveRegionsA, waveRegionsB)
 
 
+def _component_facts(kernel, *, fanM, fanN, substeps):
+    """Order, fuse rows, and wave partitions. ``Theta`` installs the implementation."""
+    impl = _component_facts.impl
+    if impl is None:
+        raise RuntimeError(
+            "Solution facts are resolved by Components.LoopModel.Theta")
+    return impl(kernel, fanM=fanM, fanN=fanN, substeps=substeps)
+
+
+_component_facts.impl = None
+
+
 def _build_ord(fanM, fanN, kernel, substeps, splits):
     """The six-mode loop order and each operand's regions."""
-    params = dict(kernel)
-    params["LoopIters"] = substeps
-    params["MIWaveTileA"] = fanM
-    params["MIWaveTileB"] = fanN
-    shape = Order.axes(params)
+    shape = kernel["OrderShape"]
     axis_values = shape["axes"]
 
     extents = {name: 1 for name in AXIS_NAMES}
@@ -446,9 +447,9 @@ def _build_fuse(hasMXA, hasMXB, kernel, operands):
     A tuple with one member is a solo movement, which only a tensor ALREADY seated needs stating
     -- it is a later step of its set's walk.  A lone newcomer is simply unfused and carries none.
     """
-    view = _fuse_view(hasMXA, hasMXB, kernel)
+    view = kernel.get("FuseView") or _fuse_view(hasMXA, hasMXB, kernel)
     present = {operand.name for operand in operands}
-    rows = liveGroups(view) if tdmWaveSeparated(view) else ()
+    rows = kernel["FuseRows"]
     groups, seated = [], set()
     for row in rows:
         members = [t for t in row if t in present]
@@ -610,20 +611,22 @@ def _apply_companion_leads(theta, read_requests):
             read_requests[operand.name] = lead
 
 
-def _copy_wave_shares(view, groups, operands, waves):
+def _copy_wave_shares(view, groups, operands, waves, kernel):
     """How many waves cooperate on each operand's global->LDS copy."""
     names = {operand.name for operand in operands}
+    partitions = kernel["WavePartitions"]
+    separated = kernel["WaveSeparated"]
     share = {}
     for group in groups:
         for name in group:
-            share[name] = max(1, len(tdmWavePartition(view, name)[1]))
+            share[name] = max(1, partitions[name])
     for name in names:  # an operand in no group keeps every wave
         if not any(name in group for group in groups):
-            # UNLESS THE TABLE STILL SEATS IT.  No row names Metadata, but `tdmWavePartition`
+            # UNLESS THE TABLE STILL SEATS IT.  No row names Metadata, but the wave partition
             # gives it the even arm's half anyway, and the scaffold issues it on exactly those
             # waves -- so the model must share the copy the same way or it plans a wider one.
-            share[name] = (max(1, len(tdmWavePartition(view, name)[1]))
-                           if name == METADATA and tdmWaveSeparated(view) else waves)
+            share[name] = (max(1, partitions[name])
+                           if name == METADATA and separated else waves)
     return {name: count for name, count in share.items() if name in names}
 
 
@@ -650,6 +653,7 @@ def _build_theta(
     operands,
     assignment,
     validate_register_depths,
+    place_registers=True,
 ):
     """The retime matrix `off`, the copy-side wave partition, and the assembled Theta."""
     waves = max(1, int(kernel["NumWaves"]))
@@ -657,7 +661,8 @@ def _build_theta(
         kernel, operands, nest.ord_[0].name, copy_depth, read_depth)
     if waves > 1:
         assignment = _with_copy_shares(
-            assignment, agent_inputs, _copy_wave_shares(view, groups, operands, waves))
+            assignment, agent_inputs,
+            _copy_wave_shares(view, groups, operands, waves, kernel))
     theta = Theta(operands=operands, ord=tuple(nest.ord_), reg_bytes=REG_BYTES, lanes=WAVE32,
                   fused_copy_groups=groups, agent_assignment=assignment, wave_count=waves,
                   per_region_completion=bool(kernel["PerRegionCompletion"]),
@@ -665,11 +670,13 @@ def _build_theta(
     for operand in theta.operands:
         if operand.movements and operand.fragment:
             operand.fragment.grouping_mode = geometry.grouping_mode_name(theta, operand)
-    _set_register_depths(theta, kernel)
-    _apply_companion_leads(theta, read_requests)
-    _place_read_offsets(theta, read_requests)
-    if validate_register_depths:
-        _validate_register_depths(theta, kernel)
+    if place_registers:
+        from .quantities import QuantityTable
+        _set_register_depths(theta, kernel)
+        _apply_companion_leads(theta, read_requests)
+        _place_read_offsets(theta, read_requests)
+        if validate_register_depths:
+            QuantityTable.validate_register_depths(theta, kernel)
     return theta
 
 
@@ -877,7 +884,7 @@ def _set_register_depths(theta, kernel):
             operand.fragment.carrier_slot = 0
             depth = min(alloc, geometry.ring_period(theta, operand)) if clamped else alloc
         unit = geometry.prefetch_unit_tiles(theta, operand)
-        if vg > 1 and unit % vg:
+        if not geometry.group_divides_unit(unit, vg):
             raise RuntimeError(
                 "VgprGroup%s=%d does not divide %s's %d-tile prefetch unit under this loop "
                 "order." % (side, vg, operand.name, unit))
@@ -919,9 +926,10 @@ def _validate_register_depths(theta, kernel):
                 % (side, allocated, required, side, operand.name, allocated))
 
 
-def params_to_theta(p: dict, *, validate_register_depths=True) -> Theta:
+def _params_to_theta(p: dict, *, validate_register_depths=True, place_registers=True) -> Theta:
     """Translate a TensileLite parameter dictionary into Theta."""
     copy_depth, read_depth, elem_bytes, fanM, fanN, kernel, substeps, matrix_instruction = _read_params(p)
+    kernel = _component_facts(kernel, fanM=fanM, fanN=fanN, substeps=substeps)
     splits = _read_splits(kernel)
     nest = _build_ord(fanM, fanN, kernel, substeps, splits)
     movements = _read_movements(kernel)
@@ -942,8 +950,18 @@ def params_to_theta(p: dict, *, validate_register_depths=True) -> Theta:
         operands,
         assignment,
         validate_register_depths,
+        place_registers,
     )
     return theta
+
+
+def params_to_theta(p: dict, *, validate_register_depths=True, place_registers=True) -> Theta:
+    """Public entry. Tests may replace this; dial derivation calls ``_params_to_theta``."""
+    return _params_to_theta(
+        p,
+        validate_register_depths=validate_register_depths,
+        place_registers=place_registers,
+    )
 
 
 def _place_read_offsets(theta, requests):
@@ -956,178 +974,3 @@ def _place_read_offsets(theta, requests):
             continue
         movement = operand.trajectory.fragment_fill
         movement.destination.offsets[axis[0]] = depth
-
-
-# --- solution --------------------------------------------------------------
-
-def _shape_params(elem_bytes, kernel, mi, wt0, wt1):
-    """The kernel's own shape: instruction, depth, fans, vector widths, prefetch depths."""
-    return {
-        "MatrixInstruction": mi,
-        "DepthU": kernel["DepthU"],
-        "MIWaveTile": [wt0, wt1],
-        # A derived Solution spells the instruction [M,N,K,B], so `mi[7:9]` never fires.
-        "MIWaveGroup": list(kernel.get("MIWaveGroup")
-                            or (mi[7:9] if len(mi) >= 9 else [1, 1])),
-        "ElemBytes": max(1, elem_bytes),
-        "PrefetchGlobalRead": kernel.get("PrefetchGlobalRead", 2),
-        # Both spellings: the solution keeps the pair only where the operands differ.
-        "PrefetchLocalRead": kernel.get("PrefetchLocalRead", 1),
-        "PrefetchLocalReadA": kernel.get("PrefetchLocalReadA", -1),
-        "PrefetchLocalReadB": kernel.get("PrefetchLocalReadB", -1),
-        "ClusterLocalRead": kernel.get("ClusterLocalRead", 0),
-        "ClusterLocalReadA": kernel.get("ClusterLocalReadA", -1),
-        "VgprGroupA": kernel.get("VgprGroupA", -1),
-        "VgprGroupB": kernel.get("VgprGroupB", -1),
-        "VgprAllocA": kernel.get("VgprAllocA", -1),
-        "VgprAllocB": kernel.get("VgprAllocB", -1),
-        "VgprAllocExplicitA": bool(kernel.get("VgprAllocExplicitA", False)),
-        "VgprAllocExplicitB": bool(kernel.get("VgprAllocExplicitB", False)),
-        "ClusterLocalReadB": kernel.get("ClusterLocalReadB", -1),
-        # The BITMASK and its two bits. Always 0 under UseLoopModel: the request was already
-        # spent on PrefetchLocalRead/VgprGroup/VgprAlloc.
-        "HalfPLR": kernel.get("_HalfPLR", 0),
-        "HalfPLRA": bool(kernel.get("HalfPLRA", int(kernel.get("_HalfPLR", 0) or 0) & 0x1)),
-        "HalfPLRB": bool(kernel.get("HalfPLRB", int(kernel.get("_HalfPLR", 0) or 0) & 0x2)),
-        # DERIVED by Solution, not asked for: HalfPLR and RAP both turn it on.
-        "SuppressNoLoadLoop": bool(kernel.get("SuppressNoLoadLoop", False)),
-        "GlobalReadVectorWidthA": kernel.get("GlobalReadVectorWidthA", 8) or 8,
-        "GlobalReadVectorWidthB": kernel.get("GlobalReadVectorWidthB", 8) or 8,
-        "VectorWidthA": kernel.get("VectorWidthA", 2) or 2,
-        "VectorWidthB": kernel.get("VectorWidthB", 2) or 2,
-        "LocalReadVectorWidth": kernel.get("LocalReadVectorWidth", 4) or 4,
-        "DirectToVgprA": bool(kernel.get("DirectToVgprA", False)),
-        "DirectToVgprB": bool(kernel.get("DirectToVgprB", False)),
-        "WaveSeparateGlobalReadA": kernel.get("WaveSeparateGlobalReadA", 0),
-        "WaveSeparateGlobalReadB": kernel.get("WaveSeparateGlobalReadB", 0),
-        "InnerUnroll": kernel.get("InnerUnroll", 1) or 1,
-        "NumLdsBlk": kernel.get("NumLdsBlk", 2),
-        "1LDSBuffer": kernel.get("1LDSBuffer", 0),
-        # A compressed (sparse) operand stores half the dense K, and SourceSwap has already
-        # swapped the pair, so the stated count is the authority over the instruction shape.
-        "MIInputPerThreadA": int(kernel.get("MIInputPerThreadA", 0) or 0),
-        "MIInputPerThreadB": int(kernel.get("MIInputPerThreadB", 0) or 0),
-        # Metadata's own shape.  Its tile is `MIInputPerThreadMetadata` bytes and its vector
-        # width is the parent's, both already derived by `assignDerivedParameters`.
-        "MIInputPerThreadMetadata": int(kernel.get("MIInputPerThreadMetadata", 0) or 0),
-        "VectorWidthMetadata": int(kernel.get("VectorWidthMetadata", 1) or 1),
-    }
-
-
-def _movement_params(kernel, target):
-    """What the target and the layout supply: fusion, agents, splits, the coverage."""
-    return {
-        "TDMFuse": int(kernel.get("TDMFuse", 0) or 0),
-        # A fuse is a wave selection between the movements the TDM makes, so theta needs to know
-        # which tensors it moves -- `enableTDM{A,B}` is the resolved form of `TDMInst`.
-        "TDMInst": ((0x01 if kernel.get("enableTDMA") else 0)
-                    | (0x02 if kernel.get("enableTDMB") else 0)
-                    or int(kernel.get("TDMInst", 0) or 0)),
-        "NumWaves": kernel.get("NumWaves", 1),
-        "TDMSplit": _tdm_split.split_factors(kernel) or [1, 1, 1, 1],
-        "TDMSplitA": int(kernel.get("TDMSplitA", 0) or 0),
-        "TDMSplitB": int(kernel.get("TDMSplitB", 0) or 0),
-        "TDMSplitWaveRegions": [_tdm_split.wave_region_span(kernel, "A"),
-                                _tdm_split.wave_region_span(kernel, "B")],
-        # The extra WMMA axes, which TDMSplit pins where it splits and leaves free where it does not.
-        "WmmaFactorM": int(kernel.get("WmmaFactorM", -1) or -1),
-        "WmmaFactorN": int(kernel.get("WmmaFactorN", -1) or -1),
-        "WmmaFactorK": int(kernel.get("WmmaFactorK", -1) or -1),
-        "MXBlockA": int(kernel["ProblemType"].get("MXBlockA", 0) or 0),
-        "MXBlockB": int(kernel["ProblemType"].get("MXBlockB", 0) or 0),
-        "Sparse": int(kernel["ProblemType"].get("Sparse", 0) or 0),
-        "LoopOrder": kernel["LoopOrder"],
-        "ReadVectorElems": _read_vector_elems(kernel, target),
-        "ReadCoverage": _read_coverage(kernel, target),
-        # The MX half-wave fold is DERIVED from the kernel, not only supplied by a target: one
-        # ds_load carries blocks 2g and 2g+1 across the two half-waves, over a sub-agent span.
-        "ReadInstances": dict({tc: f[0] for tc in ("MXSA", "MXSB")
-                         for f in (_mxs_fold(kernel, tc),) if f[0] > 1},
-                        **((target or {}).get("ReadInstances", {}) or {})),
-        "ReadAgentGroup": dict({tc: f[1] for tc in ("MXSA", "MXSB")
-                         for f in (_mxs_fold(kernel, tc),) if f[1] > 1},
-                        **((target or {}).get("ReadAgentGroup", {}) or {})),
-    }
-
-
-def kernel_to_params(kernel, target=None) -> dict:
-    """Translate a TensileLite Solution dict into the decoder's TensileLite-param dict."""
-    mi = list(kernel["MatrixInstruction"])
-    wt0 = kernel.get("MIWaveTileA", kernel.get("MIWaveTile", [1, 1])[0])
-    wt1 = kernel.get("MIWaveTileB", kernel.get("MIWaveTile", [1, 1])[1]
-                     if isinstance(kernel.get("MIWaveTile"), (list, tuple)) else 1)
-
-    try:
-        elem_bytes = int(kernel["ProblemType"]["DataType"].numBytes())
-    except Exception:
-        elem_bytes = 2
-
-    p = _shape_params(elem_bytes, kernel, mi, wt0, wt1)
-    p.update(_movement_params(kernel, target))
-    return p
-
-
-def _mxs_fold(kernel, tc):
-    """The MX scale read fold as `(merged, agents)` -- how many tiles one ds_read carries, and
-    over how many sub-agents.
-
-    TWO folds compose.  CONTIGUOUS: one wide ds_read covers `VectorWidth{tc}` adjacent tiles, whose
-    scales are contiguous in LDS (`tilePerRead` in `leaves.buildMxScaleReadContext`).  DISTRIBUTED:
-    the half-wave pair below, block `2g` low and `2g+1` high -- paper 2.2's scattered carrier group.
-    """
-    contiguous = max(1, int(kernel.get("VectorWidth%s" % tc, 1) or 1))
-    distributed = _mxs_tile_span(kernel, tc)
-    merged = contiguous * distributed
-    return (merged, distributed if distributed > 1 else 0)
-
-
-def _mxs_tile_span(kernel, tc) -> int:
-    """The MX scale half-wave fold: `2` when one ds_load carries two scale blocks, else 1.
-
-    theta's own form of `LocalRead.getMxsTileSpanInfo`.  One instruction holds block `2g` on the
-    lower half-wave and `2g+1` on the upper, so it is a DISTRIBUTED carrier group -- merged tiles
-    over a sub-agent span -- and modelling it here lets GIR carry one Move per instruction.
-    """
-    tile01 = 0 if tc.endswith("A") else 1
-    pt = kernel.get("ProblemType", {}) or {}
-    if "MXS" not in tc or not int(pt.get("MXBlock%s" % tc[-1], 0) or 0):
-        return 1
-    if tuple(kernel.get("ISA") or ()) != (12, 5, 0) \
-            or kernel.get("MXScaleFormat") != "InMemorySwizzle":
-        return 1
-    vw = int(kernel.get("VectorWidth%s" % tc, 0) or 0)
-    wave_tile = (kernel.get("MIWaveTile") or [0, 0])[tile01]
-    if vw < 1 or not wave_tile:
-        return 1
-    vectors = int(wave_tile) // vw
-    if vectors < 2 or vectors % 2:
-        return 1
-    inst_t = kernel.get("MatrixInstM" if tile01 == 0 else "MatrixInstN")
-    if not inst_t or int(inst_t) != int(kernel.get("WavefrontSize", 0) or 0) // 2:
-        return 1
-    return 2
-
-
-def _read_coverage(kernel, target) -> dict:
-    return dict((target or {}).get("ReadCoverage", {}) or {})
-
-
-def _read_vector_elems(kernel, target) -> dict:
-    """{operand: elements one shared->register instruction moves per lane} --'s coverage domain."""
-    out = dict((target or {}).get("ReadVectorElems", {}) or {})
-    pt = kernel.get("ProblemType", {})
-    for operand_letter, mx in (("MXSA", "MXBlockA"), ("MXSB", "MXBlockB")):
-        if operand_letter in out or not int(pt.get(mx, 0) or 0):
-            continue
-        if kernel.get("UnrollMajorLDS%s" % operand_letter, kernel.get("UnrollMajorLDSA", 1)):
-            out[operand_letter] = int(kernel.get("LocalReadVectorWidthMXS", 0) or 0) or 1
-        else:
-            out[operand_letter] = 1
-    # ONE TILE PER READ.  Metadata's element is a byte, so `MIInputPerThreadMetadata` bytes IS
-    # one instruction tile; the wider `LocalReadVectorWidthMetadata` is the LDS layout's vector,
-    # which the read may not exceed without folding tiles the loop order need not visit together.
-    if METADATA not in out and int(pt.get("Sparse", 0) or 0):
-        out[METADATA] = max(1, int(kernel.get("MIInputPerThreadMetadata", 0) or 0))
-    return out
-
-

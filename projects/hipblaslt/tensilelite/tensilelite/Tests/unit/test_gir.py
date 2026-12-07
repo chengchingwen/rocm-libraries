@@ -14,9 +14,12 @@ from test_loopmodel import BF16_NT_KMN, calculate_registers, mi_inputs, theta
 from tensilelite.LoopModel import adapter
 from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.adapter import kernel_to_params as _kernel_to_params
-from tensilelite.LoopModel.decoder import decode_theta
+from tensilelite.LoopModel.skeleton import decode_theta
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 from tensilelite.Lowering.gir.passes import pipeline as gir_pipeline
+from tensilelite.Lowering.gir.passes.scaffold_map import (
+    early_exit_label, loop_end_exit_label, loop_end_label,
+    peel_entry_end_label, peel_entry_label, prefetch_guard_label)
 from tensilelite.Lowering.gir.passes import run_pipeline
 from tensilelite.Lowering.gir.verify_dataflow import check_plan
 from tensilelite.Lowering.gir.analyses.value_placement import (
@@ -116,7 +119,8 @@ def test_k_axis_read_ahead_cap_counts_vg_buffers():
         kernel["PrefetchLocalReadA"] = -1
         kernel["PrefetchLocalReadB"] = -1
         kernel["UseLoopModel"] = True
-        Registers.calculate(kernel)
+        from tensilelite.SolutionStructs.Solution import Solution as _Sol
+        _Sol.assignLoopModelRegisters(kernel, Registers.calculate(kernel))
         return kernel["PrefetchLocalRead" + side]
 
     k = _kernel(_mxf8(), _mi("fp8", (2, 2), (1, 1)), 2, 1, "KMN", 0, 0, 1)
@@ -686,7 +690,7 @@ def test_loop_copy_count_is_not_a_lowering_input():
 @pytest.mark.parametrize("vg,va,copies", [(-1, -1, 1), (2, 4, 1), (2, 2, 1), (2, 3, 3)])
 def test_loop_copies_are_read_off_the_rings_not_off_a_parameter(vg, va, copies):
     """A ring the trip closes needs one block; `VG=2, VA=3` -- 1.5 buffers -- needs three."""
-    from tensilelite.LoopModel.decoder import decode_theta
+    from tensilelite.LoopModel.skeleton import decode_theta
     from tensilelite.LoopModel.loopir import Let, walk
     k = _kernel(_mxf8(), _mi("fp8", (4, 4), (1, 1)), 1, 0, "KMN", 0, 0, 1)
     k["ClusterLocalRead"] = 0
@@ -1155,6 +1159,7 @@ def test_tdmsplit_consuming_vg_still_builds_the_three_copy_ring(wio, half_plr):
 
 def test_a_loopmodel_refusal_names_the_solution_exactly_once():
     """A bare refusal costs a bisect to place, and saying the name twice is noise."""
+    import tensilelite.KernelWriter  # installs the solution-name hook
     from tensilelite.Components.LoopModel.Theta import loopModelTheta, namingSolution
 
     class _Writer:
@@ -1174,8 +1179,8 @@ def test_a_loopmodel_refusal_names_the_solution_exactly_once():
 
     writer = _Writer()
     with pytest.raises(ValueError) as nested:
-        with namingSolution(writer):
-            with namingSolution(writer):
+        with namingSolution(writer.states.kernelName):
+            with namingSolution(writer.states.kernelName):
                 raise ValueError("inner failure")
     assert str(nested.value).count("solution:") == 1
 
@@ -1470,6 +1475,17 @@ def test_emit_plan_uses_the_frame_contract_basis_for_drain_generations():
     assert checked
 
 
+def test_scaffold_label_helpers_spell_the_table():
+    assert peel_entry_label() == "toPGR1"
+    assert peel_entry_end_label("OptNLL") == "toPGR1end_OptNLL"
+    assert early_exit_label() == "NoGlobalLoadLoop"
+    assert early_exit_label(2) == "NoGlobalLoadLoop_2"
+    assert loop_end_label("L", "_NTA0", "_NTB0") == "LoopEndL_NTA0_NTB0"
+    assert loop_end_exit_label("L", "even", "_NTA0", "_NTB0") == "LoopEndL_evenexit_NTA0_NTB0"
+    assert "Tail" + loop_end_label("L") == "TailLoopEndL"
+    assert prefetch_guard_label(2, 1) == "skipPGR2_1"
+
+
 def test_scaffold_map_names_all_three_folded_main_loop_exits():
     """T==1, direct T==2, and the eventual steady exit are three physical scaffold paths."""
     prog = _pgr2_program()
@@ -1630,7 +1646,8 @@ def _b_read_ahead(wmma_factor_n, plr_b):
              PrefetchLocalReadA=1, PrefetchLocalReadB=plr_b,
              ClusterLocalRead=0, ClusterLocalReadA=1, ClusterLocalReadB=0,
              VgprGroupB=1, VgprAllocB=5, SuppressNoLoadLoop=True)
-    Registers.calculate(k)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelRegisters(k, Registers.calculate(k))
     return k["PrefetchLocalReadB"]
 
 

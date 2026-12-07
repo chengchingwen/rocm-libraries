@@ -133,6 +133,14 @@ def test_dials_derived_into_the_shape_set_the_bit(gp_gfx1250, gfx1250_iim, assem
   assert sol["PrefetchLocalRead"] == _PLR // 2, "the global read-ahead comes back"
 
 
+def test_a_stated_peer_prefetch_holds_the_scalar(gp_gfx1250, gfx1250_iim, assembler, capsys):
+  """The half spelling restores the scalar. A stated count on the other operand is a floor."""
+  sol, out = _derive(gfx1250_iim, assembler, capsys, HalfPLR=1, PrefetchLocalReadB=2, **_ULM)
+  assert sol["Valid"], out
+  assert sol["PrefetchLocalReadB"] == 2
+  assert sol["PrefetchLocalRead"] == 2
+
+
 @pytest.mark.parametrize("side", ["A", "B"])
 def test_an_odd_buffer_count_is_not_the_half(gp_gfx1250, gfx1250_iim, assembler, capsys, side):
   """The forward rule doubles, so an odd count is a different ring and must not halve back."""

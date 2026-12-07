@@ -518,7 +518,7 @@ class Stub:
         for name in ("isTdmWaveSeparated", "tdmFusePaired",
                      "tdmSeparateABDescriptors", "tdmSetupIncrementWaveSeparated",
                      "tdmDescriptorSetOwner", "tdmLastIterDisableSgprs", "defineTdmSgprs",
-                     "graPrefetchSilenceMask",
+                     "graPrefetchSilenceMask", "graSilenceLastPrefetch",
                      "_dcpTokenSide", "_dcpCurrentToken", "_dcpTdmIssueTokens",
                      "tdmPairOnEveryWave", "removeStaggerCopies", "tdmHalfPlrReenableSgprs",
                      "removeStaggerIncs", "graIncrementMask", "releaseGlobalReadIncsSgprsAfterTdmWaveSep",

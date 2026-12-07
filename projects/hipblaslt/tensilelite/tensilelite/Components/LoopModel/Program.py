@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from ...Common.GlobalParameters import globalParameters
 from ...LoopModel.checks import validate_loopir
-from ...LoopModel.decoder import decode_theta
+from ...LoopModel.skeleton import decode_theta
 from ...LoopModel.loopir import Program as LoopProgram
 from ...LoopModel.loopir import render as render_loopir
 from ...LoopModel.render import render_geometry
@@ -25,8 +25,75 @@ from ...Lowering.gir.passes.manual_schedule import (
     ManualSchedulePass,
     schedule_cache_tag,
 )
+from ...Lowering.gir.passes.scaffold_map import (
+    early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
+    peel_entry_label, prefetch_guard_label)
 
-from .Theta import loopModelTheta, namingSolution
+from .Theta import loopModelTheta, namingSolution, writer_facts
+
+
+def _lookup_gir_cache(writer, key, verify_ir, include_dependencies, schedule_tag):
+    """The cached program when the key, the verify flag, and the schedule still match."""
+    cache = getattr(writer, "_loopModelGirCache", None)
+    if cache is None or cache[0] != key:
+        return None
+    cached_verified = cache[2] if len(cache) > 2 else True
+    cached_dependencies = cache[3] if len(cache) > 3 else True
+    cached_schedule = cache[4] if len(cache) > 4 else ""
+    if ((not verify_ir or cached_verified)
+            and (not include_dependencies or cached_dependencies)
+            and cached_schedule == schedule_tag):
+        return cache[1]
+    return None
+
+
+def _store_gir_cache(writer, mainloop, gir):
+    writer._loopModelMainloopCache = mainloop
+    writer._loopModelGirCache = gir
+
+
+def _raise_ring_refusal(message):
+    raise RuntimeError(message)
+
+
+def _gl2_tensor_chars(kernel) -> tuple:
+    """Tensor chars a GL2 prefetch may warm. Membership, not issue order."""
+    problem = kernel.get("ProblemType") or {}
+    chars = ["A", "B"]
+    if int(problem.get("MXBlockA") or 0):
+        chars.append("MXSA")
+    if int(problem.get("MXBlockB") or 0):
+        chars.append("MXSB")
+    if kernel.get("enableTDMMetadata"):
+        chars.append("Metadata")
+    return tuple(chars)
+
+
+def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
+    """The ring-fit refusal text, or None when the rings fit the file.
+
+    Returns text. Does not raise and does not read a writer.
+    """
+    if force:
+        return None
+    cap = int((reg_caps or {}).get("MaxVgpr", 0) or 0)
+    per = {name: int(alloc.total) for name, alloc in (valu_alloc or {}).items()}
+    ring = sum(per.values())
+    if not cap or not ring or ring <= cap:
+        return None
+    return (
+        "UseLoopModel: the register ring does not fit -- %d registers of operand ring over the "
+        "%d the file holds, so no GIR was built. Lower VgprAlloc. Per operand: %s"
+        % (ring, cap, per))
+
+
+def half_plr_owns_tail(kernel) -> bool:
+    """HalfPLR's skip block already hands the tail an aligned descriptor.
+
+    The tail arm re-enables the silenced descriptor and swaps the local-read
+    pointer, so a second peel rewind would correct the same buffer twice.
+    """
+    return bool(kernel["SuppressNoLoadLoop"] and kernel["_HalfPLR"])
 
 
 def lowerLoopModelProgram(
@@ -133,38 +200,21 @@ def exerciseLoopModelProgram(
     )
 
 
-def _valuAllocation(writer):
-    """Each operand's `ValuAlloc` as vgprAllocationImplClassic sized it.
-
-    Empty before allocation has run, which leaves the dump on theta's footprint.
-    """
-    return dict(getattr(writer.states, "loopModelValuAlloc", {}) or {})
-
-
-def _refuseIfRingDoesNotFit(writer, kernel):
-    """Refuse a ring already sized past the register file, before any GIR is built for it."""
-    if writer is None or not kernel.get("UseLoopModel"):
-        return
-    cap = int((getattr(writer.states, "regCaps", None) or {}).get("MaxVgpr", 0) or 0)
-    per = {name: int(alloc.total)
-           for name, alloc in (getattr(writer.states, "loopModelValuAlloc", {}) or {}).items()}
-    # The RINGS ALONE, not `totalVgprs`: that is a pre-optimisation estimate and the register
-    # reallocation still reclaims from it, so only the rings are a refusal nothing can undo.
-    ring = sum(per.values())
-    if not cap or not ring or ring <= cap:
-        return
-    if getattr(getattr(writer, "debugConfig", None), "forceGenerateKernel", False):
-        return
-    raise RuntimeError(
-        "UseLoopModel: the register ring does not fit -- %d registers of operand ring over the "
-        "%d the file holds, so no GIR was built. Lower VgprAlloc. Per operand: %s"
-        % (ring, cap, per))
-
-
 def loopModelGirProgram(writer, kernel):
-    """Build and cache the finalized GIR program for one kernel."""
-    _refuseIfRingDoesNotFit(writer, kernel)
-    key = getattr(writer.states, "kernelName", None) or id(kernel)
+    """Build the finalized GIR program for one kernel.
+
+    KernelWriter stores the cache and raises the ring-fit refusal.
+    """
+    facts = writer_facts(writer)
+    if writer is not None and kernel.get("UseLoopModel"):
+        refusal = ring_fit_refusal(
+            facts["reg_caps"],
+            facts["valu_alloc"],
+            force=facts["force_generate"],
+        )
+        if refusal:
+            _raise_ring_refusal(refusal)
+    key = facts["kernel_name"] or id(kernel)
     true_sia0 = int(kernel.get("ScheduleIterAlg", 0) or 0) == 0 \
         and int(kernel.get("_StinkyTofuOptLevel", 0) or 0) == 0
     dump_schedule = globalParameters.get("GIRScheduleDumpPath", "") if true_sia0 else ""
@@ -175,20 +225,13 @@ def loopModelGirProgram(writer, kernel):
     include_dependencies = verify_ir or bool(
         globalParameters.get("OutputLoopIR", False)
     )
-    cache = getattr(writer, "_loopModelGirCache", None)
-    if cache is not None and cache[0] == key:
-        cached_verified = cache[2] if len(cache) > 2 else True
-        cached_dependencies = cache[3] if len(cache) > 3 else True
-        cached_schedule = cache[4] if len(cache) > 4 else ""
-        if (
-            (not verify_ir or cached_verified)
-            and (not include_dependencies or cached_dependencies)
-            and cached_schedule == schedule_tag
-        ):
-            return cache[1]
+    cached = _lookup_gir_cache(
+        writer, key, verify_ir, include_dependencies, schedule_tag)
+    if cached is not None:
+        return cached
 
     theta, _S = loopModelTheta(writer, kernel)
-    with namingSolution(writer, kernel):
+    with namingSolution(facts["kernel_name"] or "<unnamed solution>", kernel):
         # The explicit checker below is the single verification point. Avoid
         # repeating its structural/profile checks in decode and lowering.
         decoded = decode_theta(theta, verify=False)
@@ -217,15 +260,16 @@ def loopModelGirProgram(writer, kernel):
                 "per_buffer": int(alloc.perBuffer),
                 "total": int(alloc.total),
             }
-            for name, alloc in (writer.states.loopModelValuAlloc or {}).items()
+            for name, alloc in (facts["valu_alloc"] or {}).items()
             if int(alloc.total) > 0
         }
         # Which operands SHARE a read address register is the scaffold's layout, not LoopIR:
         # 3+ buffers rebuild every LocalReadAddr from one LDSBufferReadInc, the xor path does not.
-        if writer.states.IncLdsBufSwitch:
+        if facts["inc_lds_buf_switch"]:
             prog.meta["read_pointer_groups"] = (read_pointer_operands(prog),)
         # PrefetchGL2 is a target-side GIR placement parameter, not LoopIR.
         prog.params[Gl2PrefetchRegions.PARAM] = kernel["PrefetchGL2"]
+        prog.meta["gl2_tensors"] = _gl2_tensor_chars(kernel)
         passes = gir_pipeline()
         if dump_schedule or load_schedule:
             manual = ManualSchedulePass(
@@ -256,13 +300,10 @@ def loopModelGirProgram(writer, kernel):
             # Cache before the semantic check so a failing kernel remains renderable when
             # OutputLoopIR is diagnosing that exact failure. The failed entry is explicitly
             # unverified, so no later verified request can reuse it as successful codegen.
-            writer._loopModelMainloopCache = (key, decoded.program, kinds)
-            writer._loopModelGirCache = (
-                key,
-                prog,
-                False,
-                include_dependencies,
-                schedule_tag,
+            _store_gir_cache(
+                writer,
+                (key, decoded.program, kinds),
+                (key, prog, False, include_dependencies, schedule_tag),
             )
         if verify_ir:
             violations = check_plan(prog)
@@ -272,13 +313,10 @@ def loopModelGirProgram(writer, kernel):
                     "a decoder/lowering defect to repair, do NOT gate it off.\n  %s"
                     % (len(violations), "\n  ".join(violations[:8])))
     # Verification completed (or was not requested); publish the normal reusable cache state.
-    writer._loopModelMainloopCache = (key, decoded.program, kinds)
-    writer._loopModelGirCache = (
-        key,
-        prog,
-        verify_ir,
-        include_dependencies,
-        schedule_tag,
+    _store_gir_cache(
+        writer,
+        (key, decoded.program, kinds),
+        (key, prog, verify_ir, include_dependencies, schedule_tag),
     )
     return prog
 
@@ -289,13 +327,18 @@ def loopModelGirProgramCached(writer):
     if not cache:
         return None
     # Only the name is verifiable here; ids can be recycled by CPython.
-    name = getattr(writer.states, "kernelName", None)
+    name = writer_facts(writer)["kernel_name"]
     return cache[1] if (name and cache[0] == name) else None
+
+
+def _valuAllocation(writer):
+    """Each operand's ``ValuAlloc`` as allocation sized it. Empty before that runs."""
+    return dict(writer_facts(writer)["valu_alloc"] or {})
 
 
 def loopModelIrTextCached(writer):
     """Render target geometry and the Program that produced the GIR."""
-    name = getattr(writer.states, "kernelName", None)
+    name = writer_facts(writer)["kernel_name"]
     theta_cache = getattr(writer, "_loopModelThetaCache", None)
     mainloop_cache = getattr(writer, "_loopModelMainloopCache", None)
     if not (

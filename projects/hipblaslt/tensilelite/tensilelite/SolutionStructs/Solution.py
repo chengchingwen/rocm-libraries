@@ -307,6 +307,7 @@ def _validateMXLocalReadWidth(state, asmCaps, printRejectionReason):
 
   return True
 
+
 def _validateMX2DFreeTile(state, printRejectionReason):
   """Reject 2D MX tiles whose scale rows the TDM / LRA codegen misplaces.
 
@@ -1162,6 +1163,129 @@ def loopModelCarriesFoldedKRegionWalk(state):
   return True
 
 
+def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSkip):
+  """HalfPLR dials, the PGR pair, the loop order, and the stated VG/VA gate.
+
+  Returns True when derivation must stop. The UseLoopModel gates that read
+  problem-independent fields run later, from assignProblemIndependentDerivedParameters,
+  because those fields do not exist yet here.
+  """
+  # Below the dispatcher above, so this runs once per attempt, on pristine input.
+  # Legacy HalfPLR is hand-emitted: the read split, the three register groups, its own tail
+  # fixup. UseLoopModel derives the same shape from the dials, so `_HalfPLR` -- what the
+  # emitter branches on -- is 0 there. `HalfPLR` keeps the request, and so does the name.
+  if Solution.halfPlrLoopModelDials(state, printRejectionReason):
+    return True
+  state["_HalfPLR"] = 0 if state.get("UseLoopModel", False) else int(state["HalfPLR"])
+  state["HalfPLRA"] = bool(state["_HalfPLR"] & 0x01)
+  state["HalfPLRB"] = bool(state["_HalfPLR"] & 0x02)
+
+  isa = tuple(state["ISA"])
+
+  if state["WavefrontSize"] == -1:
+    state["WavefrontSize"] = 32 if isaInfoMap[isa].archCaps["HasWave32"] else 64
+
+  if state["MaxLDS"] == -1:
+    state["MaxLDS"] = isaInfoMap[isa].archCaps["DeviceLDS"]
+
+  # NOTE: This entry should instead should already be set on the solution within the logic
+  # files. This code will be removed once all logic files are updated to contain both
+  # the keys "EnableF32XdlMathOp" and "F32XdlMathOp".
+  state["EnableF32XdlMathOp"] = False
+  state["UseF32XEmulation"] = False # enable emulation for missing hardware support
+  #ignore the F32 xDL MathOp by default.
+  #enable F32 xDL MathOp only when the input type is f32.
+  if "F32XdlMathOp" in state["ProblemType"] \
+     and (not state["ProblemType"]["F32XdlMathOp"].isSingle()) \
+     and (state["ProblemType"]["DataType"].isSingle()):
+    state["EnableF32XdlMathOp"] = True
+    if isaInfoMap[isa].archCaps["HasF32XEmulation"]:
+      state["UseF32XEmulation"] = True
+
+
+  # initial info to be exported for solution prediction
+  state["CUOccupancy"]            = Solution._declaredCustomKernelOccupancy(state)
+  state["MathClocksUnrolledLoop"] = 0
+
+  # Pin PrefetchGlobalReadA/B before later rules read the scalar loop depth.
+  dcpSpecialReject = resolvePrefetchGlobalReadSpecialValues(state, dcpAutoSkip)
+  if dcpSpecialReject:
+    reject(state, printRejectionReason, dcpSpecialReject)
+    return True
+  dcpSetPerTensor, dcpPgrA, dcpPgrB = pgrLevelsForTensors(state)
+  # Equal (k,k) degenerates to scalar PrefetchGlobalRead=k.
+  if equalPairDegeneratesToScalar(state):
+    printWarning(
+      "PrefetchGlobalReadA/B: equal pair (%u, %u) is legacy PrefetchGlobalRead=%u; "
+      "dropping both keys%s."
+      % (dcpPgrA, dcpPgrB, dcpPgrA,
+         "" if state["PrefetchGlobalRead"] == dcpPgrA else
+         " (ignoring PrefetchGlobalRead=%u)" % state["PrefetchGlobalRead"]))
+    for dcpKey in ("PrefetchGlobalReadA", "PrefetchGlobalReadB"):
+      if dcpKey in state:
+        del state[dcpKey]
+    state["PrefetchGlobalRead"] = dcpPgrA
+    dcpSetPerTensor = False
+    if dcpPgrA == 1:
+      # Do not warn for every bare PrefetchGlobalRead=1 solution.
+      printWarning(
+        "PrefetchGlobalReadA/B: PrefetchGlobalRead=1 may overwrite LDS data still "
+        "being read from K >= 2*DepthU.")
+  if dcpSetPerTensor:
+    dcpPinned = min(max(dcpPgrA, dcpPgrB),
+                    min(ldsBlocksForPgrLevel(dcpPgrA), ldsBlocksForPgrLevel(dcpPgrB)))
+    if state["PrefetchGlobalRead"] != dcpPinned:
+      printWarning(
+        "PrefetchGlobalReadA/B: ignoring PrefetchGlobalRead=%u; pair (%u, %u) pins scalar %u."
+        % (state["PrefetchGlobalRead"], dcpPgrA, dcpPgrB, dcpPinned))
+    state["PrefetchGlobalRead"] = dcpPinned
+
+  try:
+    Solution.assignLoopModelOrder(state, Order.calculate(state))
+  except (RuntimeError, ValueError) as error:
+    reject(state, printRejectionReason, str(error))
+    return True
+
+  statedLoopModelRegisters = [
+      name
+      for side in ("A", "B")
+      for name in ("VgprGroup" + side, "VgprAlloc" + side)
+      if state.get(name) is not None and int(state[name]) != -1
+  ]
+  if statedLoopModelRegisters and not state.get("UseLoopModel"):
+    reject(state, printRejectionReason,
+           "%s is UseLoopModel-only: leave it at -1"
+           % ", ".join(statedLoopModelRegisters))
+    return True
+  return False
+
+
+def deriveLoopModelDepthUParameters(state, printRejectionReason):
+  """Apply Registers once LoopIters is known, then restore the scalar prefetch.
+
+  Returns True when derivation must stop. The read-leaf gates and the LDS-ring
+  check stay where their inputs are computed; this is the register step.
+  """
+  if not state.get("UseLoopModel", False):
+    return False
+  # Snapshot before calculate overwrites an unstated -1 with a derived count.
+  # The half spelling derives that count from the scalar it is about to halve.
+  stated_plr = {}
+  for side in ("A", "B"):
+    value = state.get("PrefetchLocalRead" + side)
+    stated_plr[side] = value is not None and int(value) != -1
+  try:
+    # LoopIters is known only here, so this is also where WmmaFactorK is checked to
+    # divide it -- Order.axes factors every axis and raises ValueError when one does not.
+    Solution.assignLoopModelRegisters(state, Registers.calculate(state))
+  except (RuntimeError, ValueError) as error:
+    reject(state, printRejectionReason, str(error))
+    return True
+  # HalfPLR was decided before the nest derived from it; this only undoes the raise.
+  Solution.halfPlrRestoreGlobalPlr(state, stated_plr)
+  return False
+
+
 class Solution(collections.abc.Mapping):
   MAX_NUM_DS_LOAD_VGPRS: int = 4
   MAX_NUM_DS_LOAD_BYTES: int = 4 * MAX_NUM_DS_LOAD_VGPRS
@@ -1444,7 +1568,7 @@ class Solution(collections.abc.Mapping):
 
     if "LoopOrder" not in state:
       try:
-        Order.calculate(state)
+        Solution.assignLoopModelOrder(state, Order.calculate(state))
       except (RuntimeError, ValueError) as error:
         reject(state, printRejectionReason, str(error))
         return
@@ -1510,12 +1634,16 @@ class Solution(collections.abc.Mapping):
       # HalfPLR is not rejected: `halfPlrLoopModelDials` already spent it on the halved
       # operand's PrefetchLocalRead/VgprGroup/VgprAlloc, so it reads 0 from here on.
 
-      if (state.get("UseSubtileImpl", False) or
-          state["InnerUnroll"] != 1 or
-          (state.get("TDMInst", 0) & 0x3) != 0x3 or
-          not state.get("EnableMatrixInstruction", False) or
-          state.get("StreamK", 0) != 0):
-        return _ulm_reject(state, "")
+      if state.get("UseSubtileImpl", False):
+        return _ulm_reject(state, "UseSubtileImpl")
+      if state["InnerUnroll"] != 1:
+        return _ulm_reject(state, "InnerUnroll=%s" % state["InnerUnroll"])
+      if (state.get("TDMInst", 0) & 0x3) != 0x3:
+        return _ulm_reject(state, "TDMInst=%s (load and store bits are required)" % state.get("TDMInst", 0))
+      if not state.get("EnableMatrixInstruction", False):
+        return _ulm_reject(state, "EnableMatrixInstruction=False")
+      if state.get("StreamK", 0) != 0:
+        return _ulm_reject(state, "StreamK")
 
       # TDMSplit factors either the operand's free axis or its shared-K axis.
       _split = TDMSplit.split_factors(state)
@@ -3072,95 +3200,11 @@ class Solution(collections.abc.Mapping):
         state.pop(Solution.DCP_LDS_CAPACITY_REFUSED, None)
       return
 
-    # Below the dispatcher above, so this runs once per attempt, on pristine input.
-    # Legacy HalfPLR is hand-emitted: the read split, the three register groups, its own tail
-    # fixup. UseLoopModel derives the same shape from the dials, so `_HalfPLR` -- what the
-    # emitter branches on -- is 0 there. `HalfPLR` keeps the request, and so does the name.
-    if Solution.halfPlrLoopModelDials(state, printRejectionReason):
+    if deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSkip):
       return
-    state["_HalfPLR"] = 0 if state.get("UseLoopModel", False) else int(state["HalfPLR"])
-    state["HalfPLRA"] = bool(state["_HalfPLR"] & 0x01)
-    state["HalfPLRB"] = bool(state["_HalfPLR"] & 0x02)
 
     isa = tuple(state["ISA"])
 
-    if state["WavefrontSize"] == -1:
-      state["WavefrontSize"] = 32 if isaInfoMap[isa].archCaps["HasWave32"] else 64
-
-    if state["MaxLDS"] == -1:
-      state["MaxLDS"] = isaInfoMap[isa].archCaps["DeviceLDS"]
-
-    # NOTE: This entry should instead should already be set on the solution within the logic
-    # files. This code will be removed once all logic files are updated to contain both
-    # the keys "EnableF32XdlMathOp" and "F32XdlMathOp".
-    state["EnableF32XdlMathOp"] = False
-    state["UseF32XEmulation"] = False # enable emulation for missing hardware support
-    #ignore the F32 xDL MathOp by default.
-    #enable F32 xDL MathOp only when the input type is f32.
-    if "F32XdlMathOp" in state["ProblemType"] \
-       and (not state["ProblemType"]["F32XdlMathOp"].isSingle()) \
-       and (state["ProblemType"]["DataType"].isSingle()):
-      state["EnableF32XdlMathOp"] = True
-      if isaInfoMap[isa].archCaps["HasF32XEmulation"]:
-        state["UseF32XEmulation"] = True
-
-
-    # initial info to be exported for solution prediction
-    state["CUOccupancy"]            = Solution._declaredCustomKernelOccupancy(state)
-    state["MathClocksUnrolledLoop"] = 0
-
-    # Pin PrefetchGlobalReadA/B before later rules read the scalar loop depth.
-    dcpSpecialReject = resolvePrefetchGlobalReadSpecialValues(state, dcpAutoSkip)
-    if dcpSpecialReject:
-      reject(state, printRejectionReason, dcpSpecialReject)
-      return
-    dcpSetPerTensor, dcpPgrA, dcpPgrB = pgrLevelsForTensors(state)
-    # Equal (k,k) degenerates to scalar PrefetchGlobalRead=k.
-    if equalPairDegeneratesToScalar(state):
-      printWarning(
-        "PrefetchGlobalReadA/B: equal pair (%u, %u) is legacy PrefetchGlobalRead=%u; "
-        "dropping both keys%s."
-        % (dcpPgrA, dcpPgrB, dcpPgrA,
-           "" if state["PrefetchGlobalRead"] == dcpPgrA else
-           " (ignoring PrefetchGlobalRead=%u)" % state["PrefetchGlobalRead"]))
-      for dcpKey in ("PrefetchGlobalReadA", "PrefetchGlobalReadB"):
-        if dcpKey in state:
-          del state[dcpKey]
-      state["PrefetchGlobalRead"] = dcpPgrA
-      dcpSetPerTensor = False
-      if dcpPgrA == 1:
-        # Do not warn for every bare PrefetchGlobalRead=1 solution.
-        printWarning(
-          "PrefetchGlobalReadA/B: PrefetchGlobalRead=1 may overwrite LDS data still "
-          "being read from K >= 2*DepthU.")
-    if dcpSetPerTensor:
-      dcpPinned = min(max(dcpPgrA, dcpPgrB),
-                      min(ldsBlocksForPgrLevel(dcpPgrA), ldsBlocksForPgrLevel(dcpPgrB)))
-      if state["PrefetchGlobalRead"] != dcpPinned:
-        printWarning(
-          "PrefetchGlobalReadA/B: ignoring PrefetchGlobalRead=%u; pair (%u, %u) pins scalar %u."
-          % (state["PrefetchGlobalRead"], dcpPgrA, dcpPgrB, dcpPinned))
-      state["PrefetchGlobalRead"] = dcpPinned
-
-    try:
-      Order.calculate(state)
-    except (RuntimeError, ValueError) as error:
-      reject(state, printRejectionReason, str(error))
-      return
-
-    statedLoopModelRegisters = [
-        name
-        for side in ("A", "B")
-        for name in ("VgprGroup" + side, "VgprAlloc" + side)
-        if state.get(name) is not None and int(state[name]) != -1
-    ]
-    if statedLoopModelRegisters and not state.get("UseLoopModel"):
-      reject(state, printRejectionReason,
-             "%s is UseLoopModel-only: leave it at -1"
-             % ", ".join(statedLoopModelRegisters))
-      return
-    if statedLoopModelRegisters:
-      state["SuppressNoLoadLoop"] = True
 
     Solution.assignProblemIndependentDerivedParameters(state, printRejectionReason, isaInfoMap)
     # A REJECTION IN THE CALL ABOVE MUST STOP US HERE.  It signals one by returning early, and 49
@@ -3999,6 +4043,20 @@ class Solution(collections.abc.Mapping):
               and (state["GlobalSplitU"] == 1 or state["GlobalSplitU"] == -1)):
         state["SuppressNoLoadLoop"] = False
 
+    # Stated VgprGroup/VgprAlloc force the no-load loop off only when the guard above allows it.
+    # This is the only assignment. Registers.calculate must not set the flag again.
+    _statedLoopModelRegisters = [
+        name
+        for side in ("A", "B")
+        for name in ("VgprGroup" + side, "VgprAlloc" + side)
+        if state.get(name) is not None and int(state[name]) != -1
+    ]
+    if (_statedLoopModelRegisters and state.get("UseLoopModel", False)
+        and bufferLoad
+        and (state["PrefetchGlobalRead"] == 1 or state["PrefetchGlobalRead"] > 0)
+        and state["GlobalSplitU"] in (1, -1)):
+      state["SuppressNoLoadLoop"] = True
+
     #print("PackedC0IdxChars", state["PackedC0IdxChars"])
     #print("PackedC1IdxChars", state["PackedC1IdxChars"])
 
@@ -4768,14 +4826,26 @@ class Solution(collections.abc.Mapping):
     # each DepthU attempt should start from the original auto-derived VW.
     _savedVWA = state["VectorWidthA"]
     _savedVWB = state["VectorWidthB"]
+    # Registers.calculate writes these to concrete counts. A DepthU retry must
+    # start from the request, including a scalar that was not -1 (backupValues
+    # only restores negatives).
+    _loopModelDialKeys = (
+        "PrefetchLocalRead", "ClusterLocalRead",
+        "PrefetchLocalReadA", "PrefetchLocalReadB",
+        "ClusterLocalReadA", "ClusterLocalReadB",
+        "VgprGroupA", "VgprGroupB", "VgprAllocA", "VgprAllocB",
+    )
+    _savedLoopModelDials = {
+        key: state[key] for key in _loopModelDialKeys if key in state
+    }
 
     # Save the inputs before the first DepthU attempt.
     # Start each interleave attempt from a fresh copy of those inputs.
     layoutInputs = None
-
     while True:
       for backup in backupValues:
         state[backup[0]] = backup[1]
+      state.update(_savedLoopModelDials)
       state["VectorWidthA"] = _savedVWA
       state["VectorWidthB"] = _savedVWB
       state["ValidDepthU"] = True
@@ -5320,6 +5390,32 @@ class Solution(collections.abc.Mapping):
 
   ########################################
   @staticmethod
+  def assignLoopModelOrder(state, resolved) -> None:
+    """Write the order `Order.calculate` returned. `Order` itself does not assign kernel keys."""
+    if not resolved:
+      return
+    extra, outer, inner, word = resolved
+    for role, name in Order.FACTOR_PARAM.items():
+      state[name] = extra[role]
+    state["WmmaOuterOrder"] = outer
+    state["WmmaInnerOrder"] = inner
+    state["LoopOrder"] = word
+
+  @staticmethod
+  def assignLoopModelRegisters(state, resolved) -> None:
+    """Write the dials `Registers.calculate` returned."""
+    if not resolved:
+      return
+    for side, (plr, clr, vg, va, explicit_va) in resolved["operands"].items():
+      state["PrefetchLocalRead" + side] = plr
+      state["ClusterLocalRead" + side] = clr
+      state["VgprGroup" + side] = vg
+      state["VgprAlloc" + side] = va
+      state["VgprAllocExplicit" + side] = explicit_va
+    state["PrefetchLocalRead"] = resolved["PrefetchLocalRead"]
+    state["ClusterLocalRead"] = resolved["ClusterLocalRead"]
+
+  @staticmethod
   def halfPlrSpelled(vg, plr, va) -> bool:
     """Do these three dials say "half a prefetch unit per buffer, plus the extra half"?
 
@@ -5377,22 +5473,33 @@ class Solution(collections.abc.Mapping):
 
   ########################################
   @staticmethod
-  def halfPlrRestoreGlobalPlr(state) -> None:
+  def halfPlrRestoreGlobalPlr(state, stated_plr=None) -> None:
     """Put the global PrefetchLocalRead back after `Registers.calculate` raised it.
 
     It raises the global count to the largest per-operand one, which for a halved operand is the
-    DOUBLED one, so the kernel would state a read-ahead nobody asked for.  READ-ONLY on HalfPLR:
-    the bit is already final (`halfPlrLoopModelDials`), because `WmmaInnerOrder` derived from it
-    long before this point.
+    DOUBLED one, so the kernel would state a read-ahead nobody asked for. A halved operand
+    contributes half its buffer count. A non-halved operand contributes its count when that
+    count was stated for the operand, so the scalar is not lowered below it. A count derived
+    from the scalar is that scalar; using it as a floor would keep the doubled read-ahead.
+    READ-ONLY on HalfPLR: the bit is already final (`halfPlrLoopModelDials`), because
+    `WmmaInnerOrder` derived from it long before this point.
     """
     if not state.get("UseLoopModel", False):
       return
     halfPlr = int(state["HalfPLR"])
-    halved = [int(state.get("PrefetchLocalRead" + side, -1) or -1)
-              for bit, side in ((0x01, "A"), (0x02, "B")) if halfPlr & bit]
-    halved = [plr for plr in halved if plr >= 0 and plr % 2 == 0]
-    if halved:
-      state["PrefetchLocalRead"] = min(halved) // 2
+    stated_plr = stated_plr or {}
+    contributed = []
+    for bit, side in ((0x01, "A"), (0x02, "B")):
+      plr = int(state.get("PrefetchLocalRead" + side, -1) or -1)
+      if plr < 0:
+        continue
+      if halfPlr & bit:
+        if plr % 2 == 0:
+          contributed.append(plr // 2)
+      elif stated_plr.get(side):
+        contributed.append(plr)
+    if contributed:
+      state["PrefetchLocalRead"] = max(contributed)
 
   ########################################
   @staticmethod
@@ -6420,7 +6527,7 @@ class Solution(collections.abc.Mapping):
         # If the LRVW is set by the user, validate the configuration and rejects if,
         #   - state["LocalReadVectorWidth{tc}"] * state["ProblemType"]["MacDataType{tc}"].numRegisters() < 1 if not sparse
         #   - state["LocalReadVectorWidth{tc}"] // 2 * state["ProblemType"]["MacDataType{tc}"].numRegisters() < 1 is sparse
-        #   - state["LocalReadVectorWidth{tc}"] > state["MIInputPerThread"] and LDS is not transposed
+        #   - state["LocalReadVectorWidth{tc}"] > state["MIInputPerThread"] and LDS is not transposed 
         def isAutoLRVW(tc) -> bool:
           autoLRVW = False
           if state[f"LocalReadVectorWidth{tc}"] != -1:
@@ -7402,12 +7509,6 @@ class Solution(collections.abc.Mapping):
       reject(state, printRejectionReason, "Source KernelLanguage only supports LdsPadA == LdsPadB")
       return
 
-    # NoTailLoop parameter initialization.
-    # If ASEM is multiple of DepthU TailLoop will not be used.
-    state["NoTailLoop"] = False
-    if state["AssertSummationElementMultiple"] % state["DepthU"] == 0:
-      state["NoTailLoop"] = True
-
     if state.get("UseLoopModel", 0):
       _noRead = [tc for tc in ("A", "B")
                  if not (state["LDSTrInst"] or state["UnrollMajorLDS%s" % tc])]
@@ -7474,36 +7575,6 @@ class Solution(collections.abc.Mapping):
                  "that neither read path derives."
                  % (_tc, _n, state["DepthU"] // _n, _mik))
           return
-
-    # TailloopInNll optimization check
-    if state["TailloopInNll"]:
-      # Disable TailloopInNll
-      # - (not MFMA) or WMMA
-      # - PrefetchGlobalRead is 0
-      # - NoTailLoop
-      # - DepthU is not power of 2
-      # - LocalSplitU > 1
-      # - MX case
-      if ((not state["EnableMatrixInstruction"]) or isaInfoMap[isa].asmCaps["HasWMMA"]) or \
-         (state["PrefetchGlobalRead"] == 0) or \
-         state["NoTailLoop"] or \
-         (state["DepthU"] <=1 or (state["DepthU"] & (state["DepthU"] - 1) != 0)) or \
-         state["LocalSplitU"] > 1 or \
-         state["ProblemType"]["MXBlockA"] or state["ProblemType"]["MXBlockB"] or \
-         not bufferLoad:
-        state["TailloopInNll"] = False
-
-      # need restrictions for TailloopInNll
-      if state["TailloopInNll"]:
-        # need to disable SuppressNoLoadLoop
-        state["SuppressNoLoadLoop"] = False
-
-      # disable StaggerUcode
-      # - TailloopInNll
-      # - MX + StreamK (not enough sgpr)
-      if state["TailloopInNll"] or \
-         (isPersistent(state) and (state["ProblemType"]["MXBlockA"] or state["ProblemType"]["MXBlockB"])):
-        _disableRuntimeStaggerU(state)
 
     _disableUnsupportedRuntimeStaggerU(state)
 
@@ -8612,8 +8683,8 @@ class Solution(collections.abc.Mapping):
       if _bRotReason is not None:
         reject(state, printRejectionReason, "LDSSegmentBRotate: %s" % _bRotReason)
         return
-    # Derivation pops the TDMSplit shorthand after expanding it into TDMSplitA/B, so the key is
-    # gone here. Either spelling is a split; the paired layout does not support one.
+    # Derivation expands the TDMSplit shorthand into TDMSplitA/B and leaves the scalar in place.
+    # Either spelling is a split; the paired layout does not support one.
     _tdmSplit = bool(state.get("TDMSplit")) or TDMSplit.any_split(state)
     # Tight layouts pair each component's ping/pong buffers when supported. Persistent
     # kernels retain their existing unpaired interleave if pairing is unavailable;
@@ -9161,16 +9232,8 @@ class Solution(collections.abc.Mapping):
         return
       state["ClusterLocalRead"] = 0
       state["PrefetchLocalRead"] = 0
-    if state.get("UseLoopModel", False):
-      try:
-        # LoopIters is known only here, so this is also where WmmaFactorK is checked to
-        # divide it -- Order.axes factors every axis and raises ValueError when one does not.
-        Registers.calculate(state)
-      except (RuntimeError, ValueError) as error:
-        reject(state, printRejectionReason, str(error))
-        return
-      # HalfPLR was decided before the nest derived from it; this only undoes the raise.
-      Solution.halfPlrRestoreGlobalPlr(state)
+    if deriveLoopModelDepthUParameters(state, printRejectionReason):
+      return
     if not state["EnableMatrixInstruction"]:
       state["ClusterLocalRead"] = 0
       # dot2: allow PLR=1
@@ -9412,6 +9475,11 @@ class Solution(collections.abc.Mapping):
 
     if state["ExpandPointerSwap"] == 1 and state["LDSTrInst"]:
       reject(state, printRejectionReason, "LDSTrInst + ExpandPointerSwap not supported")
+
+    # The unrolled pointer-swap loop leaves a seam that moves memory ahead of the fence, and
+    # GirFencePlacementPass aborts on it.
+    if state["ExpandPointerSwap"] == 1 and state.get("UseLoopModel"):
+      reject(state, printRejectionReason, "UseLoopModel not supported with ExpandPointerSwap")
 
     if not _validateMXFreePhaseReadOffset(state, printRejectionReason):
       return
@@ -9670,6 +9738,11 @@ class Solution(collections.abc.Mapping):
     # kernel["HalfPLR"], so a precondition that is not rejected here reaches the
     # emitters as a kernel that claims RAP without being able to honour it.
     if state["ReuseAcrossPersistent"]:
+      # The second emission of the compute section gives the GIR frame analysis a
+      # rotating generation with no loop, which aborts StinkyTofu.
+      if state.get("UseLoopModel"):
+        reject(state, printRejectionReason, "UseLoopModel not supported with ReuseAcrossPersistent")
+        return
       # What RAP needs is the persistent loop, which StreamK 3 with DP-only tiles
       # supplies on its own. PrefetchAcrossPersistent is an independent
       # optimisation layered on the same loop, so RAP does not require it; the

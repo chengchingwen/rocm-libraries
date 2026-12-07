@@ -42,7 +42,24 @@ from ..Common.LdsReadPlan import (
 import itertools
 from math import ceil
 from . import TDMSplit as _tdm_split
-from ..Lowering.lds_geometry import region_row_elems, fold_inner_offset
+from ..Lowering.lds_geometry import fold_inner_offset, region_row_elems
+
+
+def note_local_read(writer, tc):
+    """Count one local read. The steady and drain loops record this without building the read."""
+    if tc == "A":
+        writer.states.localReadDoCntA += 1
+    elif tc == "MXSA":
+        writer.states.localReadDoCntMXSA += 1
+    elif tc == "Metadata":
+        writer.states.localReadDoCntMetadata += 1
+    elif tc == "B":
+        writer.states.localReadDoCntB += 1
+    elif tc == "MXSB":
+        writer.states.localReadDoCntMXSB += 1
+    else:
+        raise Exception(f"unsupport tc %s{tc}")
+
 
 class LocalReadVALU(LocalRead):
     kernel = {"EnableMatrixInstruction": False}
@@ -929,18 +946,7 @@ class LocalReadMFMA(LocalRead):
         subTileIdx = writer.states.SubTileIdx if kernel["ForceUnrollSubIter"] else 0 # use SubTileIdx only for ForceUnrollSubIter
 
         tc = tP["tensorChar"]
-        if tc == "A":
-            writer.states.localReadDoCntA += 1
-        elif tc == "MXSA":
-            writer.states.localReadDoCntMXSA += 1
-        elif tc == "Metadata":
-            writer.states.localReadDoCntMetadata += 1
-        elif tc == "B":
-            writer.states.localReadDoCntB += 1
-        elif tc == "MXSB":
-            writer.states.localReadDoCntMXSB += 1
-        else:
-            raise Exception(f"unsupport tc %s{tc}")
+        note_local_read(writer, tc)
 
         isgfx950 = kernel["ISA"][:2] == (9, 5)
         isgfx950mx = isgfx950 and ("MXS" in tc)
@@ -1005,23 +1011,25 @@ class LocalReadMFMA(LocalRead):
             #       UnrollStride = MT * mxUnit  (M-blocks interleaved on K)
             #   - NoSwizzle (canonical): LDS layout follows UnrollMajorLDS<tc>,
             #     which is mirrored from UnrollMajorLDS<A/B> = not TLU<A/B>:
-            #       UMLDS=1 (K-major LDS):  addr(m,k) = k + m*(_DepthU_MXS + LdsPad)
-            #         tileStride   = _DepthU_MXS + LdsPad
+            #       UMLDS=1 (K-major LDS):  addr(m,k) = k + m*row(_DepthU_MXS)
+            #         tileStride   = row(_DepthU_MXS)
             #         UnrollStride = mxUnit
-            #       UMLDS=0 (M-major LDS):  addr(m,k) = m + k*(MT + LdsPad)
+            #       UMLDS=0 (M-major LDS):  addr(m,k) = m + k*row(MT)
             #         tileStride   = 1
-            #         UnrollStride = MT + LdsPad
+            #         UnrollStride = row(MT)
+            # The scale image is one region, so the row is the full extent plus pad.
             mxScaleFormat = kernel.get("MXScaleFormat", "NoSwizzle")
             isMxSwizzled  = mxScaleFormat in ("InMemorySwizzle", "HostPreSwizzle")
             if isMxSwizzled:
                 tileStride = mxUnit
                 UnrollStride = kernel["MacroTile%s" % tP["tensorChar"]] * mxUnit
             elif kernel["UnrollMajorLDS%s" % tP["tensorChar"]]:
-                tileStride = kernel["_DepthU%s" % tc] + LdsPad
+                tileStride = region_row_elems(kernel["_DepthU%s" % tc], LdsPad, True, 1)
                 UnrollStride = mxUnit
             else:
                 tileStride = 1
-                UnrollStride = kernel["MacroTile%s" % tP["tensorChar"]] + LdsPad
+                UnrollStride = region_row_elems(
+                    kernel["MacroTile%s" % tP["tensorChar"]], LdsPad, False, 1)
 
         enableLDSTr = tP["enableLDSTr"]
         matrixInstT = kernel["MatrixInstM"] if (tile01 == 0) else kernel["MatrixInstN"]
@@ -1929,41 +1937,23 @@ class LocalReadMFMA(LocalRead):
                             # load read instruction
                             paramList = []
 
-                            # gfx1250 LDS offset formula shared by XF32 and BF16/Half/FP8/etc paths.
-                            # The WMMA V3 LDS layout uses a *2 factor on the unroll stride.
                             def calcGfx1250LdsOffset():
-                                # `gfx1250_lds_offset_bytes` is this formula without the region
-                                # fold; it returns one scalar and so cannot carry the jump.
-                                if "MXS" in tc:
-                                    # rIdx walks the K-scales packed into one MFMA-K sub-iter.
-                                    # Step is UnrollStride, which equals mxUnit for K-major LDS
-                                    # (UMLDS=1) and MT+LdsPad for M-major LDS (UMLDS=0). For
-                                    # UMLDS=1, numReadsPerUnroll is typically 1 so this loop
-                                    # degenerates to the pre-existing incOffset=0 behavior.
-                                    incOffset = rIdx * numElementPerRead * UnrollStride
-                                elif kernel["UnrollMajorLDS%s" % tP["tensorChar"]]:
-                                    # The unroll coordinate is the inner one in
-                                    # this layout, so it is split by the region.
-                                    uElems = (rIdx * numElementPerRead * UnrollStride * 2
-                                              + tP["localReadOffset"])
-                                    region, uInRow = fold_inner_offset(
-                                        uElems, splitInnerExtent, True, _nsplit, _splitAxis)
-                                    incOffset = uInRow
-                                    incOffset += tiIdx * matrixInstTO * vectorWidth * tileStride
-                                    return (int((incOffset + offset_val) * tP["bpeDS"]),
-                                            region * splitBoundaryBytes)
-                                else:
-                                    vw = kernel[f"LocalReadVectorWidth{tc if('MXS' not in tc) else 'MXS'}"]
-                                    incOffset = (rIdx // vw) * UnrollStride * vw
-                                    incOffset += rIdx * numElementPerRead * UnrollStride
-                                    # The free coordinate is the inner one in
-                                    # this layout, mirroring the unroll-major arm.
-                                    region, tInRow = fold_inner_offset(
-                                        offset_val + tP["localReadOffset"], splitInnerExtent,
-                                        False, _nsplit, _splitAxis)
-                                    return (int((incOffset + tInRow) * tP["bpeDS"]),
-                                            region * splitBoundaryBytes)
-                                return int((incOffset + offset_val + tP["localReadOffset"]) * tP["bpeDS"]), 0
+                                vw = kernel[f"LocalReadVectorWidth{tc if('MXS' not in tc) else 'MXS'}"]
+                                return gfx1250_lds_offset_bytes(
+                                    rIdx=rIdx, tiIdx=tiIdx, tileOffsetElements=offset_val,
+                                    localReadOffsetElements=tP["localReadOffset"],
+                                    localReadVectorWidth=vw,
+                                    numElementPerRead=numElementPerRead,
+                                    unrollStrideElements=UnrollStride,
+                                    tileStrideElements=tileStride,
+                                    matrixInstTO=matrixInstTO, vectorWidth=vectorWidth,
+                                    bpeDS=tP["bpeDS"],
+                                    unrollMajorLDS=kernel["UnrollMajorLDS%s" % tP["tensorChar"]],
+                                    isMXS=("MXS" in tc),
+                                    splitInnerExtent=splitInnerExtent, nsplit=_nsplit,
+                                    splitAxis=_splitAxis,
+                                    splitBoundaryBytes=splitBoundaryBytes,
+                                    withRegion=True)
 
                             for oIdx in range(0, numOffsets):
                                 # segment-interleave: a vIdx group can cross the LDS component

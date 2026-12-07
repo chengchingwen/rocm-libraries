@@ -208,7 +208,7 @@ def parseArguments(input: Optional[List[str]] = None) -> Dict[str, Any]:
         dest="LoopModelIRVerify",
         action="store_true",
         default=None,   # unpassed leaves the globalParameters default alone
-        help="Skip LoopIR/GIR verification for output-parity codegen sweeps",
+        help="Verify LoopIR/GIR for each LoopModel kernel",
     )
     argParser.add_argument(
         "--logic-filter",

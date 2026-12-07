@@ -95,6 +95,12 @@ class _Writer:
     def tdmTpByChar(self, tc):
         return {"tensorChar": tc}
 
+    def tdmDescriptorEnableGir(self, kernel, tP, enabled=True):
+        if T.tdm_descriptor_enable_needs_tmp(self, kernel, tP):
+            with self.allocTmpSgpr(1, tag="tdmDescriptorEnableGir_waveIdTmp") as tmp:
+                return T.tdmDescriptorEnableGir(self, kernel, tP, enabled, wave_tmp=tmp.idx)
+        return T.tdmDescriptorEnableGir(self, kernel, tP, enabled)
+
     @staticmethod
     def _marker(mod, text):
         """A rendered stand-in: an empty Module prints nothing, an instruction does."""
@@ -182,16 +188,17 @@ def test_region_increment_single_wave_back_subtracts_the_same_pair():
 def test_region_increment_multi_wave_recomputes_the_step_per_parity():
     """The multi-wave step is not a persistent SGPR; it is recomputed each time."""
     writer = _Writer()
-    text = str(T.tdmRegionIncrementGir(writer, _kernel(NumWaves=4), _tp("A")))
+    kernel = _kernel(NumWaves=4)
+    assert T.tdm_region_increment_temp_count(kernel, _tp("A")) == 2
+    text = str(T.tdmRegionIncrementGir(writer, kernel, _tp("A"), inc_tmp=90))
     assert "splitGroupInc(A)" in text
     assert "tdmALdsSplitIncs" not in text, "the persistent SGPRs are not used here"
-    assert ("alloc", "tdmSplitIncGir", 2) in writer.emitted
     assert "s_add_u32" in text and "s_addc_u32" in text
 
 
 def test_region_increment_multi_wave_back_subtracts_after_recomputing():
     writer = _Writer()
-    text = str(T.tdmRegionIncrementGir(writer, _kernel(NumWaves=4), _tp("A"), back=True))
+    text = str(T.tdmRegionIncrementGir(writer, _kernel(NumWaves=4), _tp("A"), back=True, inc_tmp=90))
     assert "splitGroupInc(A)" in text
     assert "s_sub_u32" in text and "s_subb_u32" in text
 
@@ -245,7 +252,8 @@ def test_descriptor_enable_range_form_at_wave_zero_compares_without_a_temp():
 def test_descriptor_enable_range_form_biases_a_nonzero_first_wave():
     """`first <= wId < first+count` is one unsigned compare of `wId - first`."""
     writer = _Writer(members=("A", "B"), ranges=[(0, 0, 2), (1, 2, 2)], waveIdxLive=True)
-    text = str(T.tdmDescriptorEnableGir(writer, _kernel(), _tp("B"), True))
+    assert T.tdm_descriptor_enable_needs_tmp(writer, _kernel(), _tp("B"))
+    text = str(T.tdmDescriptorEnableGir(writer, _kernel(), _tp("B"), True, wave_tmp=90))
     assert "wId - 2" in text
     assert "B owns waves 2..3?" in text
     assert "s_cmp_lt_u32" in text
@@ -253,9 +261,9 @@ def test_descriptor_enable_range_form_biases_a_nonzero_first_wave():
 
 def test_descriptor_enable_range_form_materialises_a_dead_wave_index():
     writer = _Writer(members=("A", "B"), ranges=[(0, 0, 2), (1, 2, 2)], waveIdxLive=False)
-    text = str(T.tdmDescriptorEnableGir(writer, _kernel(), _tp("A"), True))
+    assert T.tdm_descriptor_enable_needs_tmp(writer, _kernel(), _tp("A"))
+    text = str(T.tdmDescriptorEnableGir(writer, _kernel(), _tp("A"), True, wave_tmp=90))
     assert "waveIdx" in text, "the index is recomputed into a temp"
-    assert ("alloc", "tdmDescriptorEnableGir_waveIdTmp", 1) in writer.emitted
 
 
 # --- tdmMaskShortMembers --------------------------------------------------
@@ -335,8 +343,9 @@ def test_split_dim1_rebuilds_the_extents_and_clamps_the_second_half():
 def test_split_dim1_allocates_a_temp_when_the_wave_index_is_dead():
     writer = _Writer(members=("A", "B"), spans={"A": 4, "B": 6}, waveIdxLive=False)
     mod = Module("t")
-    T.tdmSplitDim1ForRegion(writer, mod, _kernel(), _tp("A"), 90, 91, 92)
-    assert ("alloc", "tdmSplitDim1ParityGir", 1) in writer.emitted
+    assert T.tdm_split_dim1_needs_wave_tmp(writer, _kernel(), _tp("A"))
+    T.tdmSplitDim1ForRegion(writer, mod, _kernel(), _tp("A"), 90, 91, 92, wave_tmp=93)
+    assert "parity" in str(mod)
 
 
 # --- tdmLoadRegionGir -----------------------------------------------------
@@ -345,7 +354,7 @@ def test_split_dim1_allocates_a_temp_when_the_wave_index_is_dead():
 def test_load_region_refuses_an_operand_whose_tdm_arm_is_off():
     kernel = _kernel(enableTDMA=False)
     with pytest.raises(NotImplementedError, match="enableTDMA is off"):
-        T.tdmLoadRegionGir(_Writer(), kernel, _tp("A"), None)
+        T.tdmLoadRegionGir(_Writer(), kernel, _tp("A"), None, in_tail_loop=False)
 
 
 def test_load_region_refuses_the_persistent_tail_bank_select(monkeypatch):
@@ -353,4 +362,5 @@ def test_load_region_refuses_the_persistent_tail_bank_select(monkeypatch):
     monkeypatch.setattr(T, "isStreamK", lambda kernel: False)
     writer = _Writer(inTailLoop=True)
     with pytest.raises(NotImplementedError, match="PAP bank select"):
-        T.tdmLoadRegionGir(writer, _kernel(**{"1LDSBuffer": 0}), _tp("A"), None)
+        T.tdmLoadRegionGir(writer, _kernel(**{"1LDSBuffer": 0}), _tp("A"), None,
+                           in_tail_loop=True)

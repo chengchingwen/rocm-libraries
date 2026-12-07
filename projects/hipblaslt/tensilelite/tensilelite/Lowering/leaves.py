@@ -18,8 +18,8 @@ from ..Common.MatrixInstructionNaming import (dataTypeToMfmaInstTypePair,
                                               dataTypeNameAbbrevToInstType)
 from .lds_geometry import (tile_row, region_bytes, region_row_elems, component_fold,
                            addr_coord_on_split_axis, read_fragments,
-                           mx_scale_substep_stride, BPR)
-from ..Components.TDMSplit import split_of, seg_interleave_row_shape, AXIS_MT
+                           mx_scale_substep_stride, seg_interleave_row_shape, BPR)
+from ..Components.TDMSplit import split_of, AXIS_MT
 from ..Common.MxScaleLayout import mxSegmentSplit
 from .gir_tag import gir_tag
 
@@ -176,16 +176,68 @@ def _abbrevToInstType(abbrev: str):
     return table[abbrev]
 
 
+@dataclass
+class LeafFacts:
+    """Values and helpers KernelWriter filled. The leaves do not hold the writer."""
+
+    asm_caps: dict
+    max_lds_const_offset: int
+    valu_count: dict
+    valu_per_block: dict
+    reg_buffer_widths: dict
+    num_vgpr_buffer: int
+    local_read: object
+    src_for_mfma: object
+    acc_index: object
+    scale_sel: object
+    lds_boundary: object
+    load_region: object
+    global_read: object
+    emit_lds_read: object
+
+
+def facts_from_writer(writer) -> LeafFacts:
+    """Copy the layout and bind the helpers the leaves call."""
+    valu_count = {}
+    valu_per_block = {}
+    for tc, attr in _VALU_STATE.items():
+        state = getattr(writer.states, attr, None)
+        if state is None:
+            continue
+        valu_count[tc] = int(getattr(state, "numVgprValu", 0) or 0)
+        valu_per_block[tc] = int(getattr(state, "numVgprValuPerBlock", 1) or 1)
+    comp = Component.LocalRead.find(writer)
+    return LeafFacts(
+        asm_caps=writer.states.asmCaps,
+        max_lds_const_offset=int(writer.states.regCaps["maxLDSConstOffset"]),
+        valu_count=valu_count,
+        valu_per_block=valu_per_block,
+        reg_buffer_widths=dict(getattr(writer.states, "loopModelRegBufferWidths", {}) or {}),
+        num_vgpr_buffer=int(getattr(writer.states, "numVgprBuffer", 0) or 0),
+        local_read=comp,
+        src_for_mfma=writer.generateSrcStrForMFMA,
+        acc_index=writer.accVgprReadWriteIndex,
+        scale_sel=writer.mxsTileSpanScaleSel,
+        lds_boundary=writer.tdmSplitLdsBoundary,
+        load_region=writer.tdmLoadRegionGir,
+        global_read=writer.globalReadDo,
+        emit_lds_read=lambda kernel, tP, inst, **kwargs: comp._emitLdsRead(
+            writer, kernel, tP, inst, **kwargs),
+    )
+
+
 class LeafEmitters:
-    """Per-coordinate leaf emitters for the UseLoopModel L3.  Constructed with the active
-    KernelWriterAssembly (`writer`) and the GIR register ring widths (`reg_depth`).
+    """Per-coordinate leaf emitters for the UseLoopModel L3.
+
+    Constructed with ``LeafFacts`` (valu layout, capabilities, and the helpers
+    KernelWriter bound) and the GIR register ring widths (`reg_depth`).
 
     `reg_depth` is `{operand: W}` -- PER OPERAND, because they genuinely differ: a scale operand's
     ring is derived from its own fragment, so an MX kernel at PLR0 has A at 2 and MXSA at 1.  An
     int is still accepted and means "this width for every operand" (hand-built contexts, tests)."""
 
-    def __init__(self, writer, reg_depth=1):
-        self.writer = writer
+    def __init__(self, facts, reg_depth=1):
+        self.facts = facts
         self.reg_depth = reg_depth or 1
 
     def _ringWidth(self, tc) -> int:
@@ -200,14 +252,13 @@ class LeafEmitters:
         """Allocated Valu registers for `tc`; 0 when UseLoopModel did not size them."""
         if not kernel.get("UseLoopModel"):
             return 0
-        return int(getattr(self.writer.states, _VALU_STATE[tc]).numVgprValu)
+        return int(self.facts.valu_count.get(tc, 0))
 
     def _valuSymbol(self, kernel, tc, linear):
-        state = getattr(self.writer.states, _VALU_STATE[tc])
         return allocated_valu_symbol(
             tc,
             self._valuSpan(kernel, tc),
-            state.numVgprValuPerBlock,
+            self.facts.valu_per_block.get(tc, 1),
             kernel["InnerUnroll"],
             linear,
         )
@@ -216,17 +267,17 @@ class LeafEmitters:
     def buildMfmaContext(self, kernel, tPA, tPB) -> MfmaTileContext:
         """Loop-order-invariant WMMA constants for this kernel (validated to reject anything other
         than dense gfx1250 WMMA at a supported input width)."""
-        w = self.writer
+        caps = self.facts.asm_caps
         pt = kernel["ProblemType"]
 
-        if not w.states.asmCaps.get("HasWMMA_V3", False) and \
-           not w.states.asmCaps.get("HasWMMA_V2", False) and \
-           not w.states.asmCaps.get("HasWMMA_V1", False):
+        if not caps.get("HasWMMA_V3", False) and \
+           not caps.get("HasWMMA_V2", False) and \
+           not caps.get("HasWMMA_V1", False):
             raise NotImplementedError("LeafEmitters: non-WMMA target (needs gfx1250)")
-        if w.states.asmCaps.get("HasMFMA", False):
+        if caps.get("HasMFMA", False):
             raise NotImplementedError("LeafEmitters: MFMA (CDNA) path not supported")
         if pt["Sparse"]:
-            if not w.states.asmCaps.get("HasSWMMAC_gfx1250", False):
+            if not caps.get("HasSWMMAC_gfx1250", False):
                 raise NotImplementedError(
                     "LeafEmitters: sparse needs the gfx1250 SWMMAC instruction")
             if kernel["DirectToVgprSparseMetadata"]:
@@ -310,7 +361,7 @@ class LeafEmitters:
                      bufM: int = None, unitM: int = None, baseM: int = None,
                      slotM=None) -> Module:
         """Emit the SINGLE WMMA instruction for tile (idx0, idx1) at kiter substep `u`."""
-        w = self.writer
+        facts = self.facts
         # register generation m = u % W, W = the GIR register ring width (reg_depth).  PLR0 has
         # W=1 -> m=0 for every substep (single register generation); PLR1 W=2 splits X0/X1.
         def _fb(tc):
@@ -338,7 +389,7 @@ class LeafEmitters:
                 kernel, tPA["tensorChar"],
                 baseA + unitA * ctx.vgprPerInputA), ctx.vgprPerInputA)
         else:
-            aStr_base = w.generateSrcStrForMFMA(
+            aStr_base = facts.src_for_mfma(
                 kernel, tPA, kernel["InnerUnroll"], vregSetIdx, ctx.vgprPerInputA,
                 mA, u, iui, idxA, unrollLoopIdx)
             aStr = vgpr(aStr_base, ctx.vgprPerInputA)
@@ -347,7 +398,7 @@ class LeafEmitters:
                 kernel, tPB["tensorChar"],
                 baseB + unitB * ctx.vgprPerInputB), ctx.vgprPerInputB)
         else:
-            bStr_base = w.generateSrcStrForMFMA(
+            bStr_base = facts.src_for_mfma(
                 kernel, tPB, kernel["InnerUnroll"], vregSetIdx, ctx.vgprPerInputB,
                 mB, u, iui, idxB, unrollLoopIdx)
             bStr = vgpr(bStr_base, ctx.vgprPerInputB)
@@ -356,7 +407,7 @@ class LeafEmitters:
         Str1 = bStr if ctx.tile01B else aStr
         src0, src1 = (Str1, Str0) if kernel["SourceSwap"] else (Str0, Str1)
 
-        acc = w.accVgprReadWriteIndex(kernel, accStart, (accEnd - accStart + 1))
+        acc = facts.acc_index(kernel, accStart, (accEnd - accStart + 1))
         imod = Module("wmma tile (%u,%u) u=%u" % (idx0, idx1, u))
         _wmma = "wmma regA=X%u regB=X%u" % (mA, mB)
         if ctx.sparse:
@@ -375,7 +426,7 @@ class LeafEmitters:
                     kernel, tcM, baseM + offset * ctx.vgprPerInputMetadata),
                     ctx.vgprPerInputMetadata)
             else:
-                mStr = vgpr(w.generateSrcStrForMFMA(
+                mStr = vgpr(facts.src_for_mfma(
                     kernel, tPM, kernel["InnerUnroll"], vregSetIdx,
                     ctx.vgprPerInputMetadata, mM, u, iui, idxM), ctx.vgprPerInputMetadata)
             imod.add(SMFMAInstruction(
@@ -395,7 +446,7 @@ class LeafEmitters:
         mxaStr = mxbStr = None
         selA = selB = 0
         if tPA.get("MX") is not None:
-            mA_idx, selA = w.mxsTileSpanScaleSel(kernel, tPA["MX"], idxA)
+            mA_idx, selA = facts.scale_sel(kernel, tPA["MX"], idxA)
             self._checkRegBuffer(tPA["MX"]["tensorChar"], mMXA, "wmma scale source A")
             if baseMXA is not None:
                 offset = _slot_offset(mA_idx, slotMXA) if unitMXA is None else unitMXA
@@ -403,11 +454,11 @@ class LeafEmitters:
                     kernel, tPA["MX"]["tensorChar"],
                     baseMXA + offset * ctx.vgprPerInputMXSA), ctx.vgprPerInputMXSA)
             else:
-                mxaStr = vgpr(w.generateSrcStrForMFMA(
+                mxaStr = vgpr(facts.src_for_mfma(
                     kernel, tPA["MX"], kernel["InnerUnroll"], vregSetIdx,
                     ctx.vgprPerInputMXSA, mMXA, u, iui, mA_idx), ctx.vgprPerInputMXSA)
         if tPB.get("MX") is not None:
-            mB_idx, selB = w.mxsTileSpanScaleSel(kernel, tPB["MX"], idxB)
+            mB_idx, selB = facts.scale_sel(kernel, tPB["MX"], idxB)
             self._checkRegBuffer(tPB["MX"]["tensorChar"], mMXB, "wmma scale source B")
             if baseMXB is not None:
                 offset = _slot_offset(mB_idx, slotMXB) if unitMXB is None else unitMXB
@@ -415,7 +466,7 @@ class LeafEmitters:
                     kernel, tPB["MX"]["tensorChar"],
                     baseMXB + offset * ctx.vgprPerInputMXSB), ctx.vgprPerInputMXSB)
             else:
-                mxbStr = vgpr(w.generateSrcStrForMFMA(
+                mxbStr = vgpr(facts.src_for_mfma(
                     kernel, tPB["MX"], kernel["InnerUnroll"], vregSetIdx,
                     ctx.vgprPerInputMXSB, mMXB, u, iui, mB_idx), ctx.vgprPerInputMXSB)
         # One-sided MX: the absent side reads ValuMXSDummy, width from the PRESENT block.
@@ -451,11 +502,11 @@ class LeafEmitters:
     # ------------------------------------------------------------- MX scale LDS read leaf
     def buildMxScaleReadContext(self, kernel, tP) -> LdsReadTileContext:
         """Loop-order-invariant LDS-read constants for a MICROSCALING SCALE tensor (`MXSA`/`MXSB`)."""
-        w = self.writer
+        facts = self.facts
         tc = tP["tensorChar"]
         if "MXS" not in tc:
             raise NotImplementedError(f"LeafEmitters MX read: {tc} is not a scale tensor")
-        if not w.states.asmCaps.get("HasWMMA_V3", False):
+        if not facts.asm_caps.get("HasWMMA_V3", False):
             raise NotImplementedError("LeafEmitters MX read: needs HasWMMA_V3 (gfx1250)")
 
         tile01 = tP["tile01Idx"]
@@ -484,7 +535,7 @@ class LeafEmitters:
             kernel["MatrixInstM"] * kernel["MatrixInstBM"] * kernel["MIWaveGroup"][0] * kernel["VectorWidthA"],
             kernel["MatrixInstN"] * kernel["MatrixInstBN"] * kernel["MIWaveGroup"][1] * kernel["VectorWidthB"]]
 
-        span = Component.LocalRead.find(w).getMxsTileSpanInfo(kernel, tc, tile01, w.states.asmCaps)
+        span = facts.local_read.getMxsTileSpanInfo(kernel, tc, tile01, facts.asm_caps)
         tileSpanVW = int(span["vectorWidth"]) if span else 0
 
         return LdsReadTileContext(
@@ -508,7 +559,7 @@ class LeafEmitters:
             unitRegStride=int(ceil(kernel["MIInputPerThread%s" % tc]
                                    * kernel["ProblemType"]["DataType%s" % tc].numRegisters())),
             tileSpanVW=tileSpanVW,
-            maxLDSConstOffset=w.states.regCaps["maxLDSConstOffset"],
+            maxLDSConstOffset=facts.max_lds_const_offset,
             miWaveTileAxis=kernel["MIWaveTile"][tile01],
             enableLDSTr=False, unrollMajor=True,
             # The SCALE's own width, which is the one `getMxsTileSpanInfo` and `localReadMX` read.
@@ -564,7 +615,7 @@ class LeafEmitters:
     def buildLdsReadContext(self, kernel, tP) -> LdsReadTileContext:
         """Loop-order-invariant LDS-read constants for one operand (gfx1250 transpose OR
         general UnrollMajorLDS path)."""
-        w = self.writer
+        facts = self.facts
         tc = tP["tensorChar"]
 
         enableLDSTr = tP.get("enableLDSTr", False)
@@ -578,7 +629,7 @@ class LeafEmitters:
         if not (enableLDSTr or unrollMajor):
             raise NotImplementedError("LeafEmitters read: only the LDS-transpose (enableLDSTr) "
                                       "or general UnrollMajorLDS read paths are supported")
-        if not w.states.asmCaps.get("HasWMMA_V3", False):
+        if not facts.asm_caps.get("HasWMMA_V3", False):
             raise NotImplementedError("LeafEmitters read: needs HasWMMA_V3 (gfx1250)")
         # ONE BYTE OR TWO.  `bpeDS` below 1 (fp6 = 0.75, fp4 = 0.5) is a DIFFERENT read shape, not
         # a smaller one: the scaffold gives each its own branch with a padded register stride
@@ -628,7 +679,7 @@ class LeafEmitters:
         MIInputPerThUnroll = kernel["MIInputPerThread%s" % tc] // numTilePerInst
         lrvw = kernel["LocalReadVectorWidth%s" % tc]
         wtRegStride = int(MIInputPerThUnroll * tP["bpeDS"] // bpr)
-        maxLDSConstOffset = w.states.regCaps["maxLDSConstOffset"]
+        maxLDSConstOffset = facts.max_lds_const_offset
 
         # K POSITIONS ONE STORED ENTRY COVERS.  A dense tensor stores every position, so it is 1;
         # a 2:4-compressed tensor stores half, so 2; a metadata byte indexes 8.  `MIInputPerThread`
@@ -684,7 +735,7 @@ class LeafEmitters:
 
         splitBoundaryBytes = 0
         if nsplit > 1:
-            splitBoundaryBytes = int(w.tdmSplitLdsBoundary(kernel, tP))
+            splitBoundaryBytes = int(facts.lds_boundary(kernel, tP))
 
         if isMeta and kernel.get("LDSSegmentInterleave"):
             # `_SEG_INTERLEAVE_KEYS` names A and B only, so metadata has no interleaved image to
@@ -721,8 +772,8 @@ class LeafEmitters:
 
     def _checkRegBuffer(self, tc, bufferIdx, site):
         """INVARIANT GUARD -- not a diagnostic anything is expected to trip."""
-        widths = getattr(self.writer.states, "loopModelRegBufferWidths", {}) or {}
-        n = int(widths.get(tc, getattr(self.writer.states, "numVgprBuffer", 0)))
+        widths = self.facts.reg_buffer_widths
+        n = int(widths.get(tc, self.facts.num_vgpr_buffer))
         if bufferIdx >= n:
             raise RuntimeError(
                 f"LoopModel {site}: GIR named Valu{tc}_X{bufferIdx} but only X0..X{n - 1} are "
@@ -743,8 +794,8 @@ class LeafEmitters:
  verbatim; `None` leaves the scaffold's own derivation in place.
  `gen` -- the LDS generation GIR says this read sources, tagged for comparison with the copy's.
  """
-        w = self.writer
-        comp = Component.LocalRead.find(w)
+        facts = self.facts
+        comp = facts.local_read
         tc = ctx.tc
         self._checkRegBuffer(tc, bufferIdx, "ds_read dest")
         imod = Module("ldsread %s tile %u k %u buf %u" % (tc, tileIdx, kIdx, bufferIdx))
@@ -822,8 +873,8 @@ class LeafEmitters:
                    if regBase is not None else
                    vgpr("Valu%s_X%u_I%u+%u" % (tc, bufferIdx, iui, int(regOff)),
                         ctx.blockWidth))
-            comp._emitLdsRead(w, kernel, tP, ctx.LocalReadX, dst=dst, src=srcAddr, ds=ds,
-                              module=imod, comment=_cmt, memToken=memToken)
+            facts.emit_lds_read(kernel, tP, ctx.LocalReadX, dst=dst, src=srcAddr, ds=ds,
+                                module=imod, comment=_cmt, memToken=memToken)
         return imod
 
     def emitCopyTile(self, kernel, tP, bufIdx: int = 0, tPM=None, memToken=None,
@@ -834,6 +885,6 @@ class LeafEmitters:
         if regions > 1:
             # `region` matters beyond the descriptor position at NumWaves>1, where each region has
             # its own dim1 extent -- see `tdmLoadRegionGir`.
-            return self.writer.tdmLoadRegionGir(kernel, tP, memToken, region=region)
-        return self.writer.globalReadDo(kernel, 0, tP, g2lBufIdx=bufIdx, tPM=tPM,
-                                        girMemToken=memToken)
+            return self.facts.load_region(kernel, tP, memToken, region=region)
+        return self.facts.global_read(kernel, 0, tP, g2lBufIdx=bufIdx, tPM=tPM,
+                                      girMemToken=memToken)

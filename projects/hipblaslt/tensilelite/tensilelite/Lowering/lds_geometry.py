@@ -52,6 +52,50 @@ def region_row_elems(extent: int, ldsPad: int, unrollMajor: bool, nsplit: int, a
     return (extent // max(1, nsplit) if packed else extent) + ldsPad
 
 
+def gfx1250_lds_address(*,
+                        r_idx: int,
+                        ti_idx: int,
+                        tile_offset: int,
+                        local_read_offset: int,
+                        local_read_vector_width: int,
+                        num_element_per_read: int,
+                        unroll_stride: int,
+                        tile_stride: int,
+                        matrix_inst_to: int,
+                        vector_width: int,
+                        bpe_ds: float,
+                        unroll_major: bool,
+                        is_mxs: bool = False,
+                        split_inner_extent: int = 0,
+                        nsplit: int = 1,
+                        split_axis=AXIS_MT,
+                        split_boundary_bytes: int = 0) -> tuple:
+    """Return ``(byte_offset, region_jump)`` for one gfx1250 LDS read.
+
+    With ``nsplit == 1`` the jump is 0 and the offset is the historical scalar.
+    A packed split folds the inner coordinate and returns the padded-block jump
+    separately so the caller can add it after LDS padding.
+    """
+    if is_mxs:
+        inc = r_idx * num_element_per_read * unroll_stride
+        return int((inc + tile_offset + local_read_offset) * bpe_ds), 0
+    if unroll_major:
+        inner_elems = (r_idx * num_element_per_read * unroll_stride * 2
+                       + local_read_offset)
+        region, inner = fold_inner_offset(
+            inner_elems, split_inner_extent, True, nsplit, split_axis)
+        inc = inner + ti_idx * matrix_inst_to * vector_width * tile_stride
+        return (int((inc + tile_offset) * bpe_ds),
+                region * split_boundary_bytes)
+    inc = ((r_idx // local_read_vector_width)
+           * unroll_stride * local_read_vector_width)
+    inc += r_idx * num_element_per_read * unroll_stride
+    region, inner = fold_inner_offset(
+        tile_offset + local_read_offset, split_inner_extent,
+        False, nsplit, split_axis)
+    return int((inc + inner) * bpe_ds), region * split_boundary_bytes
+
+
 def fold_inner_offset(innerElems: int, extent: int, unrollMajor: bool, nsplit: int,
                       axis=AXIS_MT) -> tuple:
     """`(region, innerInRow)` -- split an INNER-axis element offset into the region it lands in and
@@ -163,3 +207,38 @@ def region_bytes(ctx, region: int) -> int:
             or not ctx.splitBoundaryBytes):
         return 0
     return int(region) * int(ctx.splitBoundaryBytes)
+
+
+def seg_component_fold(waveCount: int, numComp: int, perWaveBytes: int, strideBytes: int):
+    """`(wavesPerComp, withinBytes)` -- the write-side twin of `component_fold`.
+
+    ``strideBytes`` is the jump between LDS components, so it is multiplied only by a component
+    index. An operand carried by more waves than there are components has several waves inside
+    one component; those step by ``withinBytes``. ``(1, 0)`` means one wave per component, where
+    the flat ``wId * strideBytes`` is already correct.
+    """
+    del strideBytes
+    wavesPerComp = max(1, int(waveCount) // max(1, int(numComp)))
+    if wavesPerComp <= 1:
+        return (1, 0)
+    return (wavesPerComp, int(perWaveBytes))
+
+
+def seg_interleave_row_shape(kernel, tc: str, tile01: int, groupShape: int) -> int:
+    """The LDS row stride under ``LDSSegmentInterleave``, or 0 for the baseline layout.
+
+    The interleave rides the segment jump on the wave stride, so a wave's tiles land on different
+    rows than ``groupShape``, which decides whether its share crosses a TDMSplit region.
+    """
+    if kernel.get("LDSSegmentInterleave") != 1:
+        return 0
+    off = kernel.get("LDSSegInterleaveOffsets") or {}
+    vw = int(kernel.get("VectorWidth%s" % tc) or 0)
+    if vw <= 0 or int(kernel["MIWaveTile"][tile01]) // vw <= 1:
+        return 0
+    wg = max(1, int(kernel["MIWaveGroup"][tile01]))
+    if off.get("portSplit%s" % tc, False):
+        return groupShape // wg
+    if off.get("componentSplit", False) and off.get("activeTC") == tc:
+        return groupShape // max(1, wg // max(1, int(kernel["NumWaves"]) // 2))
+    return 0

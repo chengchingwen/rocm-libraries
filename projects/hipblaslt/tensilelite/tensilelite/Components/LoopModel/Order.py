@@ -6,6 +6,7 @@ from ..TDMSplit import (
     factor_axis,
     split_factors,
 )
+from ...LoopModel.geometry import k_substeps
 
 
 _INNER = ("KMN", "KNM", "MNK", "MKN", "NMK", "NKM")
@@ -79,10 +80,8 @@ def loopOrder(inner, outer, extra) -> str:
 
 def _autoOuter(kernel):
   tiles = kernel["MIWaveTile"]
-  k_tiles = max(
-      1,
-      int(kernel["DepthU"]) // int(kernel["MatrixInstruction"][2]),
-  )
+  # The outer-axis weight prices one K iteration, not the inner-unroll copies of it.
+  k_tiles = k_substeps(kernel["DepthU"], kernel["MatrixInstruction"][2], 1)
   extra = factors(kernel)
   weights = {}
   for side, tile in (("A", tiles[0]), ("B", tiles[1])):
@@ -106,22 +105,21 @@ def _autoOuter(kernel):
 
 
 def calculate(kernel):
-  """Resolve WmmaFactorM/N/K and WmmaOuterOrder, and store the LoopOrder word once."""
+  """Resolve WmmaFactorM/N/K, the two orders, and the LoopOrder word.
+
+  Returns ``(factors, outer, inner, loopOrder)`` or None when the kernel already
+  carries a LoopOrder and neither order parameter. Does not write ``kernel``.
+  """
   if "WmmaInnerOrder" not in kernel and "WmmaOuterOrder" not in kernel \
       and kernel.get("LoopOrder"):
-    return
+    return None
 
   extra = factors(kernel)
-  for role, name in FACTOR_PARAM.items():
-    kernel[name] = extra[role]
-
   outer = int(kernel.get("WmmaOuterOrder", -1))
   if outer == -1:
     outer = _autoOuter(kernel) if kernel.get("UseLoopModel") else 0
   elif not 0 <= outer < len(_OUTER):
     raise ValueError("WmmaOuterOrder=%r must be 0..3" % outer)
-
-  kernel["WmmaOuterOrder"] = outer
 
   inner = int(kernel.get("WmmaInnerOrder", -1) or -1)
   if inner == -1:
@@ -129,8 +127,7 @@ def calculate(kernel):
     # HalfPLRA gives KMN and everything else KNM.  Off the loop model only 1 was ever reachable.
     inner = (1 if int(kernel.get("HalfPLR", 0) or 0) & 0x1 else 2) \
         if kernel.get("UseLoopModel") else 1
-  kernel["WmmaInnerOrder"] = inner
-  kernel["LoopOrder"] = loopOrder(inner, outer, extra)
+  return extra, outer, inner, loopOrder(inner, outer, extra)
 
 
 def axes(kernel):

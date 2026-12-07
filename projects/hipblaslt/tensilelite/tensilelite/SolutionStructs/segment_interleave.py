@@ -701,7 +701,7 @@ def b_rotate_reason(state):
     # Swizzle-B: the swizzled read maps vIdx group h to component h through LocalReadAddrB+h
     # (LocalRead._localReadSwizzledTDM), so the register swap applies as is. Swizzle-A has no LSI.
     if pt.get("SwizzleTensorA"):                              return "SwizzleTensorA not supported"
-    # Both spellings gate: `TDMSplit` is shorthand for TDMSplitA/B=1, and derivation pops it once
+    # Both spellings gate: `TDMSplit` is shorthand for TDMSplitA/B=1, and derivation leaves the scalar in place once
     # expanded, so testing only the shorthand is blind to every solution that got that far.
     if state.get("TDMSplit") or TDMSplit.any_split(state):    return "TDMSplit not supported"
     # Rows 0/1 give each data tensor a set of its own or share one pair-wise, which the

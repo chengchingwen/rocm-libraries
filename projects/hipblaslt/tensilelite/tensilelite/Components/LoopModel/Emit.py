@@ -11,18 +11,31 @@ from ...Lowering.gir_to_rocisa import GirToRocisa
 from .Program import loopModelGirProgram
 
 
+def _lookup_emitter_cache(writer, prog, tPA, tPB):
+  cache = getattr(writer, "_loopModelEmitterCache", None)
+  if (cache and cache[0] is prog and cache[1] == prog.version
+      and cache[2] is tPA and cache[3] is tPB):
+    return cache[4]
+  return None
+
+
+def _store_emitter_cache(writer, cache):
+  writer._loopModelEmitterCache = cache
+
+
 def _girEmitter(writer, kernel, tPA, tPB, prog):
   """The ONE emitter for this program, as its docstring says it is built to be.
 
   Construction settles the frame contract, the act plan and the leaf contexts -- all facts of
   the finalized program, so a per-stage rebuild re-derives them for every stage.
+  KernelWriter stores the cache.
   """
-  cache = getattr(writer, "_loopModelEmitterCache", None)
-  if not (cache and cache[0] is prog and cache[1] == prog.version
-          and cache[2] is tPA and cache[3] is tPB):
-    cache = (prog, prog.version, tPA, tPB, GirToRocisa(writer, kernel, tPA, tPB, prog))
-    writer._loopModelEmitterCache = cache
-  return cache[4]
+  cached = _lookup_emitter_cache(writer, prog, tPA, tPB)
+  if cached is not None:
+    return cached
+  emitter = GirToRocisa(writer, kernel, tPA, tPB, prog)
+  _store_emitter_cache(writer, (prog, prog.version, tPA, tPB, emitter))
+  return emitter
 
 
 def girEmitStage(writer, kernel, tPA, tPB, phase, *, internalPointerSwap=False, kinds=None):
@@ -80,18 +93,23 @@ def loopModelSteadyPhase(writer, kernel, loopCopy) -> str:
   return chain[int(loopCopy)]
 
 
-def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module):
-  """The single-trip skipPGR ladder; it brackets the COPIES, so it follows them to their site."""
+def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module,
+                        open_prefetch, close_prefetch):
+  """The single-trip skipPGR ladder; it brackets the COPIES, so it follows them to their site.
+
+  ``open_prefetch`` and ``close_prefetch`` are the writer's bracket calls. This function
+  places the GIR stages; it does not look up the writer methods.
+  """
   guard = prefetch_guard(loopModelGirProgram(writer, kernel))
   if not guard:
     return
-  module.add(writer.openPrefetchGlobalRead2orMore(
+  module.add(open_prefetch(
       kernel, tensorParametersA, tensorParametersB, guard["gen"]))
   module.add(girEmitStage(
       writer, kernel, tensorParametersA, tensorParametersB, guard["block"]))
   for idxPgr in range(
       0, _roleCount(writer, kernel, BlockRoleKind.PROLOGUE) + 1):
-    module.add(writer.closePrefetchGlobalRead2orMore(
+    module.add(close_prefetch(
         kernel, tensorParametersA, tensorParametersB, idxPgr))
     if idxPgr == 1 and guard.get("skip"):
       module.add(girEmitStage(
@@ -100,22 +118,28 @@ def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, m
       writer, kernel, tensorParametersA, tensorParametersB, guard["join"]))
 
 
-def loopModelPrologue(writer, kernel, tensorParametersA, tensorParametersB, module, pack, packPre):
-  """Emit the role-selected prologue at its single scaffold site."""
+def loopModelPrologue(writer, kernel, tensorParametersA, tensorParametersB, module, pack, packPre,
+                      open_prefetch, close_prefetch, num_iters_plr):
+  """Emit the role-selected prologue at its single scaffold site.
+
+  ``num_iters_plr`` is the writer's prefetch-local-read iteration count. This
+  function does not read it off the writer.
+  """
   # Keep empty pack modules for the steady loop; the drain no longer consumes
   # localReadDo's offset state.
-  for plrIdx in range(0, writer.states.numItersPLR):
+  for plrIdx in range(0, num_iters_plr):
     packPre[plrIdx] = Module()
     pack[plrIdx] = Module()
   module.add(girEmitStage(
       writer, kernel, tensorParametersA, tensorParametersB,
       _rolePhase(writer, kernel, BlockRoleKind.PROLOGUE)))
-  _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module)
-  writer.states.SubTileIdx = (writer.states.SubTileIdx + 1) % kernel["numSubTiles"]
+  _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module,
+                       open_prefetch, close_prefetch)
 
 
 def loopModelSteadyIter(writer, kernel, tensorParametersA, tensorParametersB, module,
-                        LoopModelScaffold, u, waitLWCode, syncCode, loopCopy=0):
+                        LoopModelScaffold, u, waitLWCode, syncCode, loopCopy=0,
+                        perIterLocalWrite=None):
   """One steady substep.
 
   The walker unrolls the whole inner loop, so the order-independent scaffold accumulates across
@@ -124,9 +148,8 @@ def loopModelSteadyIter(writer, kernel, tensorParametersA, tensorParametersB, mo
   """
   LoopModelScaffold.add(waitLWCode)
   LoopModelScaffold.add(syncCode)
-  _perLW = writer.codes.perIterLocalWrite[u][1] if u < len(writer.codes.perIterLocalWrite) else None
-  if _perLW is not None and _perLW.count():
-    LoopModelScaffold.add(_perLW)
+  if perIterLocalWrite is not None and perIterLocalWrite.count():
+    LoopModelScaffold.add(perIterLocalWrite)
   if u == kernel["LoopIters"] - 1:
     # Copies, swaps, and GR increments are GIR leaves, just like reads and
     # WMMA operations.
@@ -138,7 +161,8 @@ def loopModelSteadyIter(writer, kernel, tensorParametersA, tensorParametersB, mo
 
 
 def loopModelDrainIter(writer, kernel, tensorParametersA, tensorParametersB, module,
-                       LoopModelDrainScaffold, u, waitLWCode, syncCode, remainPgr):
+                       LoopModelDrainScaffold, u, waitLWCode, syncCode, remainPgr,
+                       perIterLocalWrite=None):
   """Emit one drain substep."""
   drains = blocks_for_role(
       loopModelGirProgram(writer, kernel), BlockRoleKind.DRAIN)
@@ -151,10 +175,8 @@ def loopModelDrainIter(writer, kernel, tensorParametersA, tensorParametersB, mod
   LoopModelDrainScaffold.add(waitLWCode)
   LoopModelDrainScaffold.add(syncCode)
   # The drain block already carries the copies issued by the peel.
-  _perLW = writer.codes.perIterLocalWrite[u][1] \
-      if (writer.codes.perIterLocalWrite and u < len(writer.codes.perIterLocalWrite)) else None
-  if _perLW is not None and _perLW.count():
-    LoopModelDrainScaffold.add(_perLW)
+  if perIterLocalWrite is not None and perIterLocalWrite.count():
+    LoopModelDrainScaffold.add(perIterLocalWrite)
   if u == kernel["LoopIters"] - 1:
     # GIR places the swap and global-read increment for the drain.
     module.add(girEmitStage(

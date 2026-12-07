@@ -598,3 +598,10 @@ def test_authoritative_quantity_table_matches_frozen_behavior(case, expect):
         for group, value in got["refusal"].items()
     }
     assert got == expect
+
+
+def test_the_copy_leads_the_read_only_at_the_crossed_chunk_with_a_free_buffer():
+    assert Q.copy_leads_read(2, 2, 3)
+    assert not Q.copy_leads_read(2, 2, 2)
+    assert not Q.copy_leads_read(1, 2, 3)
+    assert not Q.copy_leads_read(0, 0, 2)

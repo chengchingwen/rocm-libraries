@@ -232,6 +232,15 @@ def free_tiles(theta, operand) -> int:
     return max(1, product(exts)) if exts else 1
 
 
+def k_substeps(depth_u, mi_k, inner_unroll=1) -> int:
+    """K substeps one iteration holds: ``DepthU // MI_K``, times ``InnerUnroll``.
+
+    This is the count the nest is built from. ``k_tiles`` reads it back as the
+    product of the summation extents.
+    """
+    return max(1, int(depth_u) // int(mi_k)) * max(1, int(inner_unroll or 1))
+
+
 def k_tiles(theta) -> int:
     exts = [int(axis.extent.constant_value) for axis in summation_axes(theta)]
     return max(1, product(exts)) if exts else 1
@@ -588,6 +597,14 @@ def unit_tile_index(theta, operand, coord) -> int:
 def original_prefetch_unit_tiles(theta, operand) -> int:
     """Physical tiles in the global PLR unit, before region or register grouping."""
     return product(extent for _name, extent in original_prefetch_unit_modes(theta, operand))
+
+
+def group_divides_unit(unit, group) -> bool:
+    """True when ``group`` is at most 1 or it divides ``unit``.
+
+    This is the one VgprGroup divisibility predicate. Each caller raises its own message.
+    """
+    return int(group) <= 1 or int(unit) % int(group) == 0
 
 
 def prefetch_unit_tiles(theta, operand) -> int:

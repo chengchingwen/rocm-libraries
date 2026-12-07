@@ -11,7 +11,7 @@ from __future__ import annotations
 import itertools
 
 from dataclasses import dataclass, field, replace
-from typing import Mapping, Optional
+from typing import Mapping, NamedTuple, Optional
 
 from ..LoopModel.loopir import (
     DS_LOAD,
@@ -669,6 +669,20 @@ def _dependency_map(program, profile=None):
     }
 
 
+class ProjectedDependence(NamedTuple):
+    """One projected dependence the GIR instruction carries.
+
+    ``endpoint`` is a ledger endpoint, ``counter`` names the completion,
+    ``kind`` is the hazard (``inplace-WAR``, ``rotation-WAR``, ``crossing-RAW``),
+    and ``scope`` is ``wave`` or ``block``.
+    """
+
+    endpoint: object
+    counter: object
+    kind: str
+    scope: str
+
+
 def _completion_counter(completion):
     return (
         completion.name
@@ -700,7 +714,7 @@ def _build_dependency_ledger(program, profile):
     result = {}
 
     def add(operation, generation, endpoint, counter, kind, scope):
-        record = generation, (endpoint, counter, kind, scope)
+        record = generation, ProjectedDependence(endpoint, counter, kind, scope)
         records = result.setdefault(operation._identity, [])
         if record not in records:
             records.append(record)

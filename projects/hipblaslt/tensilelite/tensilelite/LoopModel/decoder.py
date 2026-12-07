@@ -51,6 +51,50 @@ READ_COMPLETION = CompletionClass("ds", WAVE)
 LOAD_COMPLETION = CompletionClass("load", WAVE)
 
 
+def _axes_bound(expression, bindings) -> bool:
+    return all(
+        axis in bindings or getattr(axis, "name", None) in bindings
+        for axis in expression.free_axes()
+    )
+
+
+def _group_when_named(theta, descriptor, coord) -> int:
+    """Group index, or 0 when the coordinate does not name a divisible group."""
+    labels = tuple(descriptor.fragment.groups()) if descriptor.fragment is not None else ()
+    if len(labels) <= 1:
+        return 0
+    modes = geometry.grouping_modes(theta, descriptor)
+    if not modes:
+        return 0
+    _name, extent = modes[0]
+    groups = len(labels)
+    if extent % groups or extent // groups == 0:
+        return 0
+    expression = geometry.group_index_expr(theta, descriptor)
+    bindings = dict(coord)
+    if not _axes_bound(expression, bindings):
+        return 0
+    return int(expression.evaluate(bindings))
+
+
+def _slot_when_bound(expression, bindings) -> int:
+    """Slot from a bound placement expression, or 0 when an axis is unnamed."""
+    if not _axes_bound(expression, bindings):
+        return 0
+    return int(expression.evaluate(bindings))
+
+
+def _unit_when_placed(theta, operand, coord) -> int:
+    """Unit index, or 0 when grouping does not cut the coordinate into a tile."""
+    if operand.fragment is None:
+        return 0
+    modes = geometry.grouping_modes(theta, operand)
+    groups = max(1, len(operand.fragment.groups()))
+    if modes and groups > 1 and modes[0][1] % groups:
+        return 0
+    return int(geometry.unit_tile_index(theta, operand, dict(coord)))
+
+
 @dataclass(frozen=True)
 class ThetaTargetProfile:
     """Target/lowering context deliberately kept outside LoopIR."""
@@ -150,10 +194,7 @@ class ThetaTargetProfile:
             return 0, 0, 1
         environment = dict(coordinate)
         labels = tuple(descriptor.fragment.groups()) or ("g0",)
-        try:
-            group = int(geometry.group_index(self.theta, descriptor, environment))
-        except Exception:
-            group = 0
+        group = _group_when_named(self.theta, descriptor, environment)
         group = min(max(0, group), len(labels) - 1)
         label = labels[group]
         template_key = (
@@ -209,10 +250,7 @@ class ThetaTargetProfile:
         cached = self._register_locations.get(key)
         if cached is not None:
             return cached
-        try:
-            slot = int(expression.evaluate(bindings))
-        except Exception:
-            slot = 0
+        slot = _slot_when_bound(expression, bindings)
         if carries:
             phase = int(copy_phase or 0)
             slot = (
@@ -239,14 +277,8 @@ class ThetaTargetProfile:
         key = operand, coordinate_key
         if key in self._unit_indices:
             return self._unit_indices[key]
-        try:
-            result = int(geometry.unit_tile_index(
-                self.theta,
-                self.theta.op(operand),
-                dict(coordinate),
-            ))
-        except Exception:
-            result = 0
+        result = _unit_when_placed(
+            self.theta, self.theta.op(operand), coordinate)
         self._unit_indices[key] = result
         return result
 
@@ -413,13 +445,13 @@ class ThetaTargetProfile:
             "mma_inputs": [
                 operand.name
                 for operand in self.theta.operands
-                if operand.is_input and operand.fragment is not None
-            ][:2],
+                if operand.kind == "mma"
+            ],
             "mma_scales": [
                 operand.name
                 for operand in self.theta.operands
-                if operand.is_input and operand.fragment is not None
-            ][2:],
+                if operand.kind == "scale"
+            ],
             "per_region_completion": bool(self.theta.per_region_completion),
             # What a ring must ADVANCE by each trip, which the emitted slots alone cannot say:
             # `verify_dataflow.check_ring_rotation` compares the realized shift against it.
@@ -480,6 +512,13 @@ class ThetaOperationBundle:
     suppressed_reads: object
     register_inplace: frozenset
     shared_inplace: frozenset
+    policies: tuple = (
+        "CopyOrder",
+        "ReadIssueOrder",
+        "ReadGuards",
+        "LeafAxis",
+        "CompletionClasses",
+    )
 
     def seed_program(self) -> Program:
         """Create a phase-free Program containing the emitted iteration nest."""
@@ -651,6 +690,124 @@ def _coverage_anchor(guard_axes, anchor, advance):
             **anchor}
 
 
+class CopyOrder:
+    """Each operand's copy rank. Members of one movement unit share the first."""
+
+    def ranks(self, copy_operands, movement_unit):
+        found = {}
+        for rank, operand in enumerate(copy_operands):
+            key, _members = movement_unit(operand)
+            for name in key:
+                found.setdefault(name, rank)
+        return found
+
+    def ordered(self, operands, movement_unit, read_site, tile_bytes, operand_order):
+        def priority(operand):
+            _key, unit = movement_unit(operand)
+            return (
+                min(read_site(member) for member in unit),
+                sum(tile_bytes(member) for member in unit),
+                operand_order[operand.name],
+            )
+
+        return tuple(sorted(
+            (
+                operand for operand in operands
+                if operand.trajectory.shared_fill is not None
+            ),
+            key=priority,
+        ))
+
+
+class ReadIssueOrder:
+    """Reads issue by first use, then copy rank, size, depth, ring, and theta order."""
+
+    def key(self, descriptor, coordinate, depth, copy_rank, frag_regs, ring_width, operand_order):
+        return (
+            coordinate,
+            copy_rank.get(descriptor.name, len(copy_rank)),
+            frag_regs,
+            depth,
+            ring_width,
+            operand_order[descriptor.name],
+        )
+
+
+class ReadGuards:
+    """The axes and leader condition that gate one shared-to-register read."""
+
+    def axes(self, theta, inner_levels, descriptor, depth):
+        varying = set(geometry.varying_axes(theta, descriptor))
+        values = [
+            (axis.name, 0)
+            for axis in inner_levels[:depth]
+            if axis.name not in varying
+        ]
+        coverage = geometry.read_coverage(theta, descriptor)
+        values.extend(
+            (axis.name, int(coverage[axis.name]))
+            for axis in inner_levels
+            if axis.name in coverage
+        )
+        return tuple(dict(values).items())
+
+    def coverage_leader(self, theta, descriptor, axis_by_name):
+        movement = descriptor.trajectory.fragment_fill
+        coverage = movement.coverage if movement is not None else None
+        named = 1
+        for factor in geometry.coverage_factors(theta, descriptor, coverage).values():
+            named *= int(factor)
+        return geometry.coverage_leader_expr(
+            theta, descriptor, coverage, axis_by_name, named
+        )
+
+    def guard(self, node, guard_axes, values, axis_by_name, leader=None):
+        body = (node,)
+        if leader is not None:
+            body = (Cond(leader == 0, body, ()),)
+        for name, step in reversed(guard_axes):
+            axis = axis_by_name[name]
+            expression = axis % step if step > 1 else axis
+            body = (Cond(expression == int(values.get(name, 0)), body, ()),)
+        return body[0]
+
+
+class LeafAxis:
+    """The innermost level the WMMA iterates, where compute is placed."""
+
+    def select(self, theta, inner_levels):
+        wmma_axes = (
+            {
+                axis
+                for operand in theta.output_operands()
+                for axis in geometry.presence(theta, operand)
+            }
+            | set(geometry.summation_names(theta))
+        )
+        return next(
+            (
+                descriptor.name
+                for descriptor in reversed(inner_levels)
+                if descriptor.name in wmma_axes
+            ),
+            inner_levels[-1].name if inner_levels else None,
+        )
+
+
+class CompletionClasses:
+    """One completion class per copy unit, and per region when theta says so."""
+
+    def for_copy(self, completions, theta, unit, region):
+        key = (
+            tuple(unit),
+            int(region) if theta.per_region_completion else None,
+        )
+        return completions.setdefault(
+            key,
+            CompletionClass("tensor", WAVE),
+        )
+
+
 class ThetaEmitter:
     """Emit theta's phase-free operation and iteration nest.
 
@@ -705,6 +862,11 @@ class ThetaEmitter:
             descriptor.name: index
             for index, descriptor in enumerate(self.inner_levels)
         }
+        self.copy_order = CopyOrder()
+        self.read_issue_order = ReadIssueOrder()
+        self.read_guards = ReadGuards()
+        self.leaf_axis_policy = LeafAxis()
+        self.completion_classes = CompletionClasses()
         self.copy_operands = self._ordered_copy_operands()
         self.copy_rank = self._copy_ranks()
         read_operands = tuple(
@@ -737,55 +899,26 @@ class ThetaEmitter:
     def _ordered_copy_operands(self):
         """Copies in issue order: earlier-read unit, then larger, then theta order."""
 
-        def priority(operand):
-            _key, unit = self._movement_unit(operand)
-            return (
-                min(self._read_site(member) for member in unit),
-                sum(
-                    geometry.operand_tile_bytes(self.theta, member)
-                    // max(1, member.split)
-                    for member in unit
-                ),
-                self._operand_order[operand.name],
-            )
+        def tile_bytes(member):
+            return geometry.operand_tile_bytes(self.theta, member) // max(1, member.split)
 
-        return tuple(sorted(
-            (
-                operand for operand in self.theta.operands
-                if operand.trajectory.shared_fill is not None
-            ),
-            key=priority,
-        ))
+        return self.copy_order.ordered(
+            self.theta.operands,
+            self._movement_unit,
+            self._read_site,
+            tile_bytes,
+            self._operand_order,
+        )
 
     def _copy_ranks(self):
         """Each operand's copy rank; members of one unit share the first."""
 
-        ranks = {}
-        for rank, operand in enumerate(self.copy_operands):
-            key, _members = self._movement_unit(operand)
-            for name in key:
-                ranks.setdefault(name, rank)
-        return ranks
+        return self.copy_order.ranks(self.copy_operands, self._movement_unit)
 
     def _leaf_axis(self):
         """The innermost level the WMMA iterates, where compute is placed."""
 
-        wmma_axes = (
-            {
-                axis
-                for operand in self.theta.output_operands()
-                for axis in geometry.presence(self.theta, operand)
-            }
-            | set(geometry.summation_names(self.theta))
-        )
-        return next(
-            (
-                descriptor.name
-                for descriptor in reversed(self.inner_levels)
-                if descriptor.name in wmma_axes
-            ),
-            self.inner_levels[-1].name if self.inner_levels else None,
-        )
+        return self.leaf_axis_policy.select(self.theta, self.inner_levels)
 
     # --- axes, operands and tiles --------------------------------------------
 
@@ -890,27 +1023,24 @@ class ThetaEmitter:
     def _movement_axes(self, descriptor, movement):
         if movement.op is TENSOR_LOAD:
             return set(descriptor.region_axes)
-        try:
-            return {
-                axis.name
-                for axis in geometry.presence_axes(
-                    self.theta,
-                    descriptor,
-                    hop=movement,
-                )
-            }
-        except Exception:
+        coverage = geometry.transfer_coverage(self.theta, descriptor, movement)
+        if any(
+            axis.name in coverage and axis.extent.constant_value is None
+            for axis in self.theta.inner_axes()
+        ):
             return set(self._operand_axis_names(descriptor))
+        return {
+            axis.name
+            for axis in geometry.presence_axes(
+                self.theta,
+                descriptor,
+                hop=movement,
+            )
+        }
 
     def _copy_completion(self, unit, region):
-        key = (
-            tuple(unit),
-            int(region) if self.theta.per_region_completion else None,
-        )
-        return self.copy_completions.setdefault(
-            key,
-            CompletionClass("tensor", WAVE),
-        )
+        return self.completion_classes.for_copy(
+            self.copy_completions, self.theta, unit, region)
 
     def _read_site(self, descriptor):
         """Where this operand's LDS read sits in the nest; -1 is outside every level.
@@ -1095,13 +1225,14 @@ class ThetaEmitter:
     def _read_order_key(self, descriptor, coordinate, depth):
         """Reads issue by first use, then copy rank, size, depth, ring, theta order."""
 
-        return (
+        return self.read_issue_order.key(
+            descriptor,
             coordinate,
-            self.copy_rank.get(descriptor.name, len(self.copy_rank)),
-            geometry.frag_regs(self.theta, descriptor),
             depth,
+            self.copy_rank,
+            geometry.frag_regs(self.theta, descriptor),
             self._ring_width(descriptor),
-            self._operand_order[descriptor.name],
+            self._operand_order,
         )
 
     def _reads_for_operand(self, descriptor):
@@ -1146,40 +1277,16 @@ class ThetaEmitter:
         return self._read_order_key(descriptor, coordinate, depth)
 
     def _read_guard_axes(self, descriptor, depth):
-        varying = set(geometry.varying_axes(self.theta, descriptor))
-        values = [
-            (axis.name, 0)
-            for axis in self.inner_levels[:depth]
-            if axis.name not in varying
-        ]
-        coverage = geometry.read_coverage(self.theta, descriptor)
-        values.extend(
-            (axis.name, int(coverage[axis.name]))
-            for axis in self.inner_levels
-            if axis.name in coverage
-        )
-        return tuple(dict(values).items())
+        return self.read_guards.axes(self.theta, self.inner_levels, descriptor, depth)
 
     def _read_coverage_guard(self, descriptor):
         """The leader condition the per-axis factors could not state, or None."""
-        movement = descriptor.trajectory.fragment_fill
-        coverage = movement.coverage if movement is not None else None
-        named = 1
-        for factor in geometry.coverage_factors(self.theta, descriptor, coverage).values():
-            named *= int(factor)
-        return geometry.coverage_leader_expr(
-            self.theta, descriptor, coverage, self.axis_by_name, named
-        )
+        return self.read_guards.coverage_leader(
+            self.theta, descriptor, self.axis_by_name)
 
     def _guard_read(self, node, guard_axes, values, leader=None):
-        body = (node,)
-        if leader is not None:
-            body = (Cond(leader == 0, body, ()),)
-        for name, step in reversed(guard_axes):
-            axis = self.axis_by_name[name]
-            expression = axis % step if step > 1 else axis
-            body = (Cond(expression == int(values.get(name, 0)), body, ()),)
-        return body[0]
+        return self.read_guards.guard(
+            node, guard_axes, values, self.axis_by_name, leader)
 
     def _reload_cycle(self, descriptor, groups):
         selected = tuple(groups or descriptor.fragment.groups())
@@ -1415,11 +1522,7 @@ class ThetaEmitter:
                 if carrier in seen:
                     continue
                 seen.add(carrier)
-                try:
-                    group = int(geometry.group_index(
-                        self.theta, descriptor, coordinate))
-                except Exception:
-                    group = 0
+                group = _group_when_named(self.theta, descriptor, coordinate)
                 read = reads[min(max(0, group), len(reads) - 1)]
                 operation = substitute_operation(read, {
                     self.axis_by_name[name]: value
@@ -1553,10 +1656,3 @@ class ThetaEmitter:
         )
         return self._emission
 
-
-def decode_theta(theta, *, verify=True) -> DecodedSchedule:
-    """Build a schedule, checking its Program unless the caller already did."""
-
-    from .skeleton import LoopSkeleton
-
-    return LoopSkeleton(theta).build(verify=verify)
