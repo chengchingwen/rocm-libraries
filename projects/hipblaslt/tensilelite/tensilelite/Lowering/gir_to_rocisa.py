@@ -16,9 +16,9 @@ from .gir.frame_contract import build_contract
 from .gir.nodes import BlockRoleKind, FILL_OPS, Move, frame_contract_basis
 from .gir.render import inst_line
 from .gir_tag import gir_tag
-from .leaves import LeafEmitters
+from .leaves import LeafEmitters, facts_from_writer
+from dataclasses import dataclass
 from ..Components.TDMFuse import tdmFusedGroups, tdmSetOwner
-from ..Common.MxScaleLayout import mxIssueTpList
 from rocisa.instruction import GirActionKind, SSchedulingFence
 
 #: theta's name for the sparsity index operand, which is also its tensorChar.
@@ -47,6 +47,37 @@ def _register_depth(prog, band=None):
     return per_op
 
 
+@dataclass
+class ScaffoldHooks:
+    """Writer helpers the GIR emitter calls. The emitter does not hold the writer."""
+
+    gl2_increment: object
+    gl2_issue: object
+    silence_mask: object
+    increment_mask: object
+    wave_separated: object
+    read_swap: object
+    tdm_swap: object
+    tdm_increment: object
+    descriptor_enable: object
+    region_increment: object
+
+
+def hooks_from_writer(writer) -> ScaffoldHooks:
+    return ScaffoldHooks(
+        gl2_increment=writer.gl2PrefetchIncrementFor,
+        gl2_issue=writer.gl2PrefetchIssueLoad,
+        silence_mask=writer.graPrefetchSilenceMask,
+        increment_mask=writer.graIncrementMask,
+        wave_separated=writer.isTdmWaveSeparated,
+        read_swap=writer.localReadSwapOffsets,
+        tdm_swap=writer.tdmSwapLdsOffset,
+        tdm_increment=writer.tdmIncrementGir,
+        descriptor_enable=writer.tdmDescriptorEnableGir,
+        region_increment=writer.tdmRegionIncrementGir,
+    )
+
+
 class GirToRocisa:
     """Emit a finalized GIR block into a rocisa Module via the L3 `LeafEmitters`.
 
@@ -55,7 +86,7 @@ class GirToRocisa:
     """
 
     def __init__(self, writer, kernel, tPA, tPB, prog):
-        self.writer = writer
+        self.hooks = hooks_from_writer(writer)
         self.kernel = kernel
         self.tPA, self.tPB = tPA, tPB
         # Leaf emitters provide the layer-2-to-3 realization. The register ring
@@ -90,7 +121,8 @@ class GirToRocisa:
         for access in contract.accesses:
             self._actionAccesses.setdefault(access.action, []).append(access)
         band = AnalysisManager().get(RegBandAnalysis(), prog)
-        self._leaf = LeafEmitters(writer, reg_depth=_register_depth(prog, band))
+        self._leaf = LeafEmitters(
+            facts_from_writer(writer), reg_depth=_register_depth(prog, band))
         self._ctxMfma = self._leaf.buildMfmaContext(kernel, tPA, tPB)
         self._ctxRd = {"A": self._leaf.buildLdsReadContext(kernel, tPA),
                        "B": self._leaf.buildLdsReadContext(kernel, tPB)}
@@ -139,25 +171,6 @@ class GirToRocisa:
                 "GIR %s: %s\n  theta's merge and the acts in this block disagree; the emitted "
                 "instruction would write a register whose act lives elsewhere." % (phase, _v))
 
-        # The scaffold's loop body carries two masks GIR does not model; this block IS that body.
-        in_loop = (
-            prog.blocks[phase].block_role.kind
-            is BlockRoleKind.STEADY_COPY
-        )
-        self._maskedCopy = self._maskedInc = not in_loop
-        # One advance of the shared LDS write increment per BLOCK, claimed by the first swap.
-        self._advancedWriteInc = False
-
-        # A gl2_prefetch mark warms its own movement's fetch, so each emits only that movement's
-        # tensors. A tensor no movement names -- the sparse metadata descriptor -- would then be
-        # warmed by nobody, so the block's first mark carries the remainder too.
-        _gl2Claimed = {tc for a in acts if a.kind == "gl2_prefetch"
-                       for tc in (a.at.get("unit") or ())}
-        _gl2Rest = {tp["tensorChar"] for tp in
-                    mxIssueTpList(self.kernel, self._tp["A"], self._tp["B"], includeMetadata=True)
-                    } - _gl2Claimed if _gl2Claimed else set()
-        _gl2Seen = False
-
         for _i, act in enumerate(acts):
             # Every tag this act produces quotes the line `render_gir` prints for the node.
             self._actLine = (
@@ -165,7 +178,7 @@ class GirToRocisa:
                 if getattr(act, "source", None)
                 else act.kind
             )
-            self._emit_loop_masks(out, act.kind)
+            self._emit_loop_masks(out, act)
             before = len(out.flatitems())
             kind, at = act.kind, act.at
             if kind == "wmma":
@@ -210,20 +223,19 @@ class GirToRocisa:
                 # Both hops name a POINTER -- see `gir/nodes.read_pointer_unit` / `copy_unit`.
                 who = at["operand"] if at["hop"] == "ds_load" else at["unit"]
                 self._tag_act(out, phase, act)
-                self._emit_swap(out, at["hop"], who, tpByOperand, internalPointerSwap)
+                self._emit_swap(out, at["hop"], who, tpByOperand, internalPointerSwap,
+                                advance_write=bool(at.get("advance_write")),
+                                swap_parity=at.get("swap_parity"))
             elif kind == "gl2_prefetch":
-                #: GIR chose the POINT and the MOVEMENT; the instructions are the scaffold's own.
-                # Increment BEFORE issue -- the pair is ordered internally (the clamp zeroes
+                #: GIR chose the POINT, the MOVEMENT, and the tensor list.
+                _listed = at.get("tensors", ())
+                _tcs = None if _listed is None else set(_listed)
                 _unit = tuple(at.get("unit") or ())
-                _tcs = None
-                if _unit:
-                    _tcs = set(_unit) | (_gl2Rest if not _gl2Seen else set())
-                _gl2Seen = True
                 _gl2tag = "gl2 %s depth=%s (cache warm, no consumer)" % (
                     self._who(_unit) if _unit else "all", at.get("depth"))
-                _inc = self.writer.gl2PrefetchIncrementFor(
+                _inc = self.hooks.gl2_increment(
                     self.kernel, self._tp["A"], self._tp["B"], _tcs)
-                _issue = self.writer.gl2PrefetchIssueLoad(
+                _issue = self.hooks.gl2_issue(
                     self.kernel, self._tp["A"], self._tp["B"], _tcs)
                 self._append_tag(_inc, _gl2tag + " inc")
                 self._append_tag(_issue, _gl2tag + " issue")
@@ -250,23 +262,19 @@ class GirToRocisa:
         self._drop_mem_tokens(out)
         return out
 
-    def _emit_loop_masks(self, out, kind):
-        """SuppressNoLoadLoop's two in-loop masks, each once per block, ahead of what it silences.
+    def _emit_loop_masks(self, out, act):
+        """Emit a mask the plan marked on this act.
 
-        The scaffold emits both from inside `globalReadDo`/`globalReadIncrementAB`, which the GIR
-        path does not call: the copy mask zeroes the descriptor enable word for every tensor at
-        once, so like the scaffold's `tP["isA"]` arm it belongs to the FIRST copy, not each one.
-        Emitted outside the action-stamping window -- the masks are scaffold state, not GIR acts.
+        The steady block's first copy and first increment carry the marks. The scaffold used to
+        emit both from inside ``globalReadDo`` / ``globalReadIncrementAB``.
         """
-        if kind == "tensor_load" and not self._maskedCopy:
-            self._maskedCopy = True
+        if act.at.get("prefetch_mask"):
             mask = Module("GIR prefetch silence")
-            self.writer.graPrefetchSilenceMask(self.kernel, mask)
+            self.hooks.silence_mask(self.kernel, mask)
             if mask.count():
                 out.add(mask)
-        elif kind == "gr_inc" and not self._maskedInc:
-            self._maskedInc = True
-            mask = self.writer.graIncrementMask(self.kernel, self.tPA, self.tPB)
+        elif act.at.get("increment_mask"):
+            mask = self.hooks.increment_mask(self.kernel, self.tPA, self.tPB)
             if mask is not None and mask.count():
                 out.add(mask)
 
@@ -377,10 +385,10 @@ class GirToRocisa:
         members = tuple(unit)
         # The sets the scaffold aliases, READ FROM THE ONE TABLE (`Components/TDMFuse.py`) theta reads
         pairs = [tuple(g) for g in tdmFusedGroups(self.kernel)]
-        if members not in pairs or not self.writer.isTdmWaveSeparated(self.kernel):
+        if members not in pairs or not self.hooks.wave_separated(self.kernel):
             raise NotImplementedError(
                 f"GIR emitted a fused {what} for movement {members} "
-                f"(isTdmWaveSeparated={self.writer.isTdmWaveSeparated(self.kernel)}).  The scaffold "
+                f"(isTdmWaveSeparated={self.hooks.wave_separated(self.kernel)}).  The scaffold "
                 f"aliases one descriptor per PAIR at NumWaves>1, and this kernel's pairs are "
                 f"{pairs}.  A group outside them (a `paired` MX/data cross, or any fuse at single "
                 f"wave) has no emitter; see task.")
@@ -400,19 +408,8 @@ class GirToRocisa:
         """
         return tpByOperand.get(tdmSetOwner(self.kernel, unit[0]), fallback)
 
-    def _takeWriteAdvance(self) -> bool:
-        """Does THIS descriptor swap carry the shared LDSBufferWriteInc advance?
-
-        At 3+ LDS buffers every descriptor rebuilds its address from one increment register, so
-        the increment must move exactly once a trip and BEFORE any address built from it.  The
-        FIRST swap placed in the block claims it -- whichever operand the solver put first --
-        rather than a fixed "A", which is only right where the scaffold happens to emit A first.
-        """
-        first = not self._advancedWriteInc
-        self._advancedWriteInc = True
-        return first
-
-    def _emit_swap(self, out, hop, who, tpByOperand, internalPointerSwap):
+    def _emit_swap(self, out, hop, who, tpByOperand, internalPointerSwap, advance_write=False,
+                   swap_parity=None):
         """Realize ONE buffer-pointer swap via the scaffold's primitive.
 
         `who` is the POINTER, so a grouped read swap rotates it ONCE and rebuilds each member's
@@ -424,19 +421,19 @@ class GirToRocisa:
                 return
             code = Module("GIR read swap %s" % self._who(who))
             for index, member in enumerate(members):
-                code.add(self.writer.localReadSwapOffsets(
+                code.add(self.hooks.read_swap(
                     self.kernel, internalPointerSwap, tpByOperand[member],
-                    advanceSharedInc=(index == 0)))
+                    advanceSharedInc=(index == 0),
+                    swap_parity=swap_parity))
         elif len(who) > 1:
             tP, _peer = self._fused_tp(who, tpByOperand, "descriptor swap")
-            code = self.writer.tdmSwapLdsOffset(self.kernel, self._ownerTp(who, tpByOperand, tP),
-                                                advanceSharedInc=self._takeWriteAdvance())
+            code = self.hooks.tdm_swap(self.kernel, self._ownerTp(who, tpByOperand, tP),
+                                       advanceSharedInc=advance_write)
         else:
             tP = tpByOperand.get(who[0])
             if tP is None:
                 return
-            code = self.writer.tdmSwapLdsOffset(self.kernel, tP,
-                                                advanceSharedInc=self._takeWriteAdvance())
+            code = self.hooks.tdm_swap(self.kernel, tP, advanceSharedInc=advance_write)
         if code is not None and code.count():
             self._append_tag(code, "swap %s %s-hop" % (self._who(who), hop))
             out.add(code)
@@ -465,7 +462,7 @@ class GirToRocisa:
         pfi = self._wrap_lead(to_chunk, self._M) if to_chunk is not None else 0
         # `tdmIncrementGir`, not `tdmIncrementAB`: the GIR path owns the wrap decision, and the
         # shared function reconstructs it from PGR + phase.  Same emitted instructions today.
-        code = self.writer.tdmIncrementGir(self.kernel, tP, wrapLead=pfi, tPFused=tPFused)
+        code = self.hooks.tdm_increment(self.kernel, tP, wrapLead=pfi, tPFused=tPFused)
         if code is not None and code.count():
             self._append_tag(code, "gr_inc %s ->chunk%s pf=%d"
                                    % (self._who(unit), to_chunk, pfi))
@@ -501,7 +498,7 @@ class GirToRocisa:
         movement does not carry would move too unless it is nulled for the span of the load.
         """
         unit = tuple(at["unit"])
-        absent = self._absent_from_unit(unit, tpByOperand)
+        absent = tuple(at.get("absent") or ())
         for member in absent:
             self._emit_desc_enable(out, unit, member, False, tpByOperand)
         self._emit_copy(out, at["unit"], at.get("gen", 0), tpByOperand,
@@ -509,20 +506,12 @@ class GirToRocisa:
         for member in absent:
             self._emit_desc_enable(out, unit, member, True, tpByOperand)
 
-    def _absent_from_unit(self, unit, tpByOperand):
-        """Members of this movement's DESCRIPTOR group that the movement does not carry."""
-        tc = next((m for m in unit if tpByOperand.get(m) is not None), None)
-        if tc is None:
-            return ()
-        members, _ranges = self.writer.tdmFuseGroupOf(self.kernel, tc)
-        return tuple(m for m in (members or ()) if m not in unit)
-
     def _emit_desc_enable(self, out, unit, member, enabled, tpByOperand):
         """Null (count=0) or restore the descriptor for the waves carrying `member`."""
         tP = tpByOperand.get(member)
         if tP is None:
             return
-        code = self.writer.tdmDescriptorEnableGir(self.kernel, tP, enabled)
+        code = self.hooks.descriptor_enable(self.kernel, tP, enabled)
         if code is not None and code.count():
             self._append_tag(code, "desc_%s %s in %s"
                              % ("enable" if enabled else "null", member, self._who(unit)))
@@ -549,7 +538,7 @@ class GirToRocisa:
                 return
         back = steps < 0
         for _ in range(abs(steps)):
-            code = self.writer.tdmRegionIncrementGir(self.kernel, tP, back=back)
+            code = self.hooks.region_increment(self.kernel, tP, back=back)
             if code is not None and code.count():
                 self._append_tag(code, "region_inc %s %s"
                                  % (self._who(unit), "back" if back else "fwd"))

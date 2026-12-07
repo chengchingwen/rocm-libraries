@@ -7,7 +7,7 @@ Emit plan -- the PURE half of GIR -> rocisa (L3).
 from __future__ import annotations
 from dataclasses import dataclass, replace
 
-from .nodes import AbsolutePhase, Mark, Mma, Move, RelativePhase
+from .nodes import AbsolutePhase, BlockRoleKind, Mark, Mma, Move, RelativePhase
 from .analyses.region_increment import region_of, walk_ref, _flat, _n_regions
 from .nodes import copy_unit, covered_coords, first_shared_ref, frame_contract_basis
 
@@ -284,8 +284,58 @@ def plan_block(prog, phase):
         if label == phase:
             break
         base += len(_plan_block_raw(prog, label))
+    raw = _plan_block_raw(prog, phase)
+    _annotate_l3(prog, phase, raw)
     return [replace(action, action_id=base + i)
-            for i, action in enumerate(_plan_block_raw(prog, phase))]
+            for i, action in enumerate(raw)]
+
+
+def _descriptor_absent(prog, unit) -> tuple:
+    """Members of this movement's descriptor group that the movement does not carry.
+
+    The group is the one ``fused_copy_groups`` already recorded. Emit does not ask the writer.
+    """
+    if not unit:
+        return ()
+    for group in prog.meta.get("fused_copy_groups") or ():
+        if unit[0] in group:
+            return tuple(member for member in group if member not in unit)
+    return ()
+
+
+def _annotate_l3(prog, phase, actions) -> None:
+    """State the four facts emit used to re-decide, on the acts that carry them."""
+    steady = prog.blocks[phase].block_role.kind is BlockRoleKind.STEADY_COPY
+    claimed = set()
+    for act in actions:
+        if act.kind == "gl2_prefetch":
+            claimed.update(act.at.get("unit") or ())
+    rest = (set(prog.meta.get("gl2_tensors") or ()) - claimed) if claimed else set()
+    seen_copy = seen_inc = seen_swap = seen_gl2 = False
+    for act in actions:
+        at = act.at
+        if steady and act.kind == "tensor_load" and not seen_copy:
+            at["prefetch_mask"] = True
+            seen_copy = True
+        if steady and act.kind == "gr_inc" and not seen_inc:
+            at["increment_mask"] = True
+            seen_inc = True
+        if act.kind == "swap" and at.get("hop") == "ds_load" and "gen_to" in at:
+            at["swap_parity"] = int(at["gen_to"]) % 2
+        if act.kind == "swap" and at.get("hop") != "ds_load" and not seen_swap:
+            at["advance_write"] = True
+            seen_swap = True
+        if act.kind == "gl2_prefetch":
+            unit = tuple(at.get("unit") or ())
+            if not unit:
+                at["tensors"] = None
+            elif not seen_gl2:
+                at["tensors"] = tuple(dict.fromkeys(unit + tuple(rest)))
+            else:
+                at["tensors"] = unit
+            seen_gl2 = True
+        if act.kind == "tensor_load":
+            at["absent"] = _descriptor_absent(prog, tuple(at.get("unit") or ()))
 
 
 def plan_program(prog):
@@ -297,6 +347,7 @@ def plan_program(prog):
     plans, base = {}, 0
     for phase in prog.blocks:
         raw = _plan_block_raw(prog, phase)
+        _annotate_l3(prog, phase, raw)
         plans[phase] = [replace(action, action_id=base + i)
                         for i, action in enumerate(raw)]
         base += len(raw)

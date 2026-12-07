@@ -679,6 +679,16 @@ def test_rap_checks_the_k_remainder_against_the_final_asem(
             "ReuseAcrossPersistent is not implemented for the subtile path",
             id="with_subtile",
         ),
+        pytest.param(
+            {"UseLoopModel": True},
+            "UseLoopModel not supported with ReuseAcrossPersistent",
+            id="with_loop_model",
+        ),
+        pytest.param(
+            {"UseLoopModel": True, "PrefetchGlobalRead": 1, "ExpandPointerSwap": True},
+            "UseLoopModel not supported with ExpandPointerSwap",
+            id="loop_model_with_expand_pointer_swap",
+        ),
     ],
 )
 def test_rap_rejects_unsupported_combinations(

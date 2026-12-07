@@ -1742,3 +1742,8 @@ class LoopSkeleton:
         program = shape.construct(program, self.phases)
         program.shape = type(shape).__name__
         return self.profile_factory.finalize(program, verify=verify)
+
+
+def decode_theta(theta, *, verify=True) -> DecodedSchedule:
+    """Build a schedule, checking its Program unless the caller already did."""
+    return LoopSkeleton(theta).build(verify=verify)

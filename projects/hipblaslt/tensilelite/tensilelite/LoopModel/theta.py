@@ -38,6 +38,8 @@ class Fragment:
     vgpr_group: int = 1               #: VG -- the factor the prefetch unit is DIVIDED by
     coverage_tiles: int = 0           #: tiles the parent operand's ring covers, 0 when it is one
     read_lead: int = -1               #: PLR in THIS operand's units, -1 when it is the parent's
+    agent_axis: object = None          #: free axis this fragment's agent walks, or None
+    carrier_slot: int = 0              #: placed carrier width; 0 asks geometry for the capacity
 
     space = REGISTER
 
@@ -247,6 +249,21 @@ class Operand:
     @property
     def is_input(self) -> bool:
         return self.role == "input"
+
+    @property
+    def kind(self) -> str:
+        """``mma``, ``scale``, or ``output``.
+
+        The two matrix inputs are ``mma``. Every other fragment input, including
+        MX scales and metadata, is ``scale``.
+        """
+        if self.is_output:
+            return "output"
+        if self.name in ("A", "B"):
+            return "mma"
+        if self.is_input and self.fragment is not None:
+            return "scale"
+        return "other"
 
     @property
     def movements(self) -> tuple:

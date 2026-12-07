@@ -38,9 +38,9 @@ _MODULE_EXPORTS = {
     "render": ("render_geometry", "render_operand_facts"),
     "decoder": (
         "DecodedSchedule", "ThetaTargetProfile",
-        "profile_for_program", "decode_theta",
+        "profile_for_program",
     ),
-    "skeleton": ("LoopSkeleton",),
+    "skeleton": ("LoopSkeleton", "decode_theta"),
     "quantities": (
         "QuantityTable", "build_S", "derive_S", "group_live_peak", "group_register_buffers",
     ),

@@ -187,7 +187,9 @@ def test_scaffold_stage_routing_uses_roles_with_opaque_block_ids(monkeypatch, se
     writer = _Writer(numItersPLR=0)
 
     Emit.loopModelPrologue(
-        writer, _kernel(), None, None, _Module(), {}, {})
+        writer, _kernel(), None, None, _Module(), {}, {},
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore,
+        writer.states.numItersPLR)
     Emit.loopModelSteadyIter(
         writer, _kernel(LoopIters=1), None, None, _Module(), _Module(),
         0, "w", "s")
@@ -208,7 +210,10 @@ def test_scaffold_stage_routing_uses_roles_with_opaque_block_ids(monkeypatch, se
 def test_guard_ladder_emits_nothing_without_a_prefetch_guard(monkeypatch, seam):
     _program(monkeypatch, meta={})
     module = _Module()
-    Emit._prologueGuardLadder(_Writer(), _kernel(), None, None, module)
+    writer = _Writer()
+    Emit._prologueGuardLadder(
+        writer, _kernel(), None, None, module,
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore)
     assert seam == [] and module.added == []
 
 
@@ -218,7 +223,8 @@ def test_guard_ladder_brackets_the_block_and_joins_after_every_close(monkeypatch
     module = _Module()
 
     Emit._prologueGuardLadder(
-        writer, _kernel(PrefetchGlobalRead=9), None, None, module)
+        writer, _kernel(PrefetchGlobalRead=9), None, None, module,
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore)
 
     assert [p for p, _k, _s in seam] == ["g", "j"]
     # The PROLOGUE role owns peel depth 2; the legacy kernel PGR value is ignored.
@@ -231,7 +237,10 @@ def test_guard_ladder_emits_the_skip_block_after_the_single_trip_close(monkeypat
              meta={"prefetch_guard": {"gen": 1, "block": "g", "join": "j", "skip": "sk"}})
     module = _Module()
 
-    Emit._prologueGuardLadder(_Writer(), _kernel(PrefetchGlobalRead=2), None, None, module)
+    writer = _Writer()
+    Emit._prologueGuardLadder(
+        writer, _kernel(PrefetchGlobalRead=2), None, None, module,
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore)
 
     assert [p for p, _k, _s in seam] == ["g", "sk", "j"]
     assert module.added.index("emit:sk") == module.added.index("close1") + 1
@@ -245,7 +254,10 @@ def test_prologue_emits_the_whole_block_and_the_ladder_without_half_plr(monkeypa
     writer = _Writer(numItersPLR=3)
     module, pack, packPre = _Module(), {}, {}
 
-    Emit.loopModelPrologue(writer, _kernel(), None, None, module, pack, packPre)
+    Emit.loopModelPrologue(
+        writer, _kernel(), None, None, module, pack, packPre,
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore,
+        writer.states.numItersPLR)
 
     assert [p for p, _k, _s in seam] == ["prologue", "g", "j"]
     assert seam[0][1] is None, "no kind filter: the one site emits everything"
@@ -257,18 +269,25 @@ def test_prologue_routing_does_not_read_legacy_half_plr_state(monkeypatch, seam)
     _program(monkeypatch, meta={"prefetch_guard": {"gen": 1, "block": "g", "join": "j"}})
     module, pack, packPre = _Module(), {}, {}
 
-    Emit.loopModelPrologue(_Writer(), _kernel(_HalfPLR=1), None, None, module, pack, packPre)
+    writer = _Writer()
+    Emit.loopModelPrologue(
+        writer, _kernel(_HalfPLR=1), None, None, module, pack, packPre,
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore,
+        writer.states.numItersPLR)
 
     assert [phase for phase, _kinds, _swap in seam] == ["prologue", "g", "j"]
     assert seam[0][1] is None
 
 
-def test_prologue_advances_the_subtile_index_modulo_the_count(monkeypatch, seam):
+def test_prologue_leaves_the_subtile_index_to_kernelwriter(monkeypatch, seam):
     _program(monkeypatch, meta={})
     writer = _Writer()
     writer.states.SubTileIdx = 1
-    Emit.loopModelPrologue(writer, _kernel(numSubTiles=2), None, None, _Module(), {}, {})
-    assert writer.states.SubTileIdx == 0
+    Emit.loopModelPrologue(
+        writer, _kernel(numSubTiles=2), None, None, _Module(), {}, {},
+        writer.openPrefetchGlobalRead2orMore, writer.closePrefetchGlobalRead2orMore,
+        writer.states.numItersPLR)
+    assert writer.states.SubTileIdx == 1
 
 
 # --- loopModelSteadyIter / loopModelDrainIter -----------------------------
@@ -283,13 +302,13 @@ def test_steady_iter_accumulates_the_scaffold_and_emits_at_the_last_substep(monk
 
     # u = 0: scaffold only, nothing emitted yet.
     Emit.loopModelSteadyIter(writer, _kernel(LoopIters=2), None, None, module, scaffold,
-                             0, "waitLW0", "sync0")
+                             0, "waitLW0", "sync0", perIterLocalWrite=writer.codes.perIterLocalWrite[0][1])
     assert seam == [] and module.added == []
     assert scaffold.added == ["waitLW0", "sync0"]
 
     # u = 1: the last substep emits the block, then the accumulated scaffold.
     Emit.loopModelSteadyIter(writer, _kernel(LoopIters=2), None, None, module, scaffold,
-                             1, "waitLW1", "sync1")
+                             1, "waitLW1", "sync1", perIterLocalWrite=perLW)
     assert seam == [("steady", None, False)]
     assert scaffold.added == ["waitLW0", "sync0", "waitLW1", "sync1", perLW]
     assert module.added == ["emit:steady", scaffold]
@@ -306,8 +325,9 @@ def test_steady_iter_skips_an_empty_per_iteration_local_write(monkeypatch, seam)
     _program(monkeypatch, chain=("steady",))
     writer = _Writer(perIterLocalWrite=[(None, _Module())])
     scaffold = _Module()
-    Emit.loopModelSteadyIter(writer, _kernel(LoopIters=1), None, None, _Module(), scaffold,
-                             0, "w", "s")
+    Emit.loopModelSteadyIter(
+        writer, _kernel(LoopIters=1), None, None, _Module(), scaffold,
+        0, "w", "s", perIterLocalWrite=writer.codes.perIterLocalWrite[0][1])
     assert scaffold.added == ["w", "s"]
 
 

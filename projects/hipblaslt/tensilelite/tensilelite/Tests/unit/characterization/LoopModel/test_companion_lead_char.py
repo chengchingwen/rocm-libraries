@@ -17,6 +17,7 @@ them: their lead is the parameter itself.
 import pytest
 
 from tensilelite.LoopModel import adapter
+import tensilelite.Components.LoopModel.Theta  # installs solution-fact resolution
 from tensilelite.LoopModel import quantities
 from tensilelite.LoopModel.loopir import Axis
 from tensilelite.LoopModel.geometry import TransferCoverage
@@ -54,8 +55,16 @@ def _theta(plr):
         kernel["MIInputPerThread" + tc] = per_thread
         kernel["MIInputPerThreadMXS" + tc] = (
             per_thread // kernel["ProblemType"]["MXBlock" + tc] * (32 // mn))
-    Order.calculate(kernel)
-    Registers.calculate(kernel)
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+    _Sol.assignLoopModelOrder(kernel, Order.calculate(kernel))
+    stated = any(
+        kernel.get(name) not in (None, -1)
+        for side in ("A", "B")
+        for name in ("VgprGroup" + side, "VgprAlloc" + side)
+    )
+    _Sol.assignLoopModelRegisters(kernel, Registers.calculate(kernel))
+    if stated:
+        kernel["SuppressNoLoadLoop"] = True
     target = {"ReadVectorElems": {"MXSA": 8, "MXSB": 8},
               "ReadCoverage": {"MXSA": _two_tile_fold(), "MXSB": _two_tile_fold()}}
     return adapter.params_to_theta(adapter.kernel_to_params(kernel, target=target))

@@ -33,7 +33,7 @@ def split_of(kernel, tc) -> tuple:
     `not MXS and not Sparse` guard from being re-spelled at each site — it was, at nine, and they
     had already drifted (some also excluded metadata, some did not).  The shorthand `TDMSplit`
     is read as the pair it stands for, so a kernel that has not been through
-    `assignProblemIndependentDerivedParameters` — which expands it and pops it — answers the same
+    `assignProblemIndependentDerivedParameters` — which expands it and leaves the scalar in place — answers the same
     as one that has."""
     if "MXS" in tc or tc == "Metadata" \
             or (kernel.get("ProblemType") or {}).get("Sparse", 0):
@@ -208,20 +208,6 @@ def derive(factor: int, axis, *, tlu: bool, mt: int, du: int, bpe: float,
     )
 
 
-def seg_component_fold(waveCount: int, numComp: int, perWaveBytes: int, strideBytes: int):
-    """`(wavesPerComp, withinBytes)` -- the write-side twin of `lds_geometry.component_fold`.
-
-    `writeStrideBytes` is the jump between LDS COMPONENTS, so it may only be multiplied by a
-    component index.  An operand carried by more waves than there are components has several waves
-    inside one component; those step by `withinBytes`.  `(1, 0)` means one wave per component, where
-    the flat `wId * strideBytes` is already correct.
-    """
-    wavesPerComp = max(1, int(waveCount) // max(1, int(numComp)))
-    if wavesPerComp <= 1:
-        return (1, 0)
-    return (wavesPerComp, int(perWaveBytes))
-
-
 @dataclass(frozen=True)
 class _FreeAxisCtx:
     """Exactly the fields `lds_geometry.free_position` reads, so this module can ask it."""
@@ -229,26 +215,6 @@ class _FreeAxisCtx:
     MIWaveGroupShape: tuple
     tile01: int
     segRowShape: int
-
-
-def seg_interleave_row_shape(kernel, tc: str, tile01: int, groupShape: int) -> int:
-    """The LDS row stride under `LDSSegmentInterleave`, or 0 for the baseline layout.
-
-    The interleave rides the segment jump on the wave stride, so a wave's tiles land on different
-    rows than `groupShape` -- which is what decides whether its share crosses a TDMSplit region.
-    """
-    if kernel.get("LDSSegmentInterleave") != 1:
-        return 0
-    off = kernel.get("LDSSegInterleaveOffsets") or {}
-    vw = int(kernel.get("VectorWidth%s" % tc) or 0)
-    if vw <= 0 or int(kernel["MIWaveTile"][tile01]) // vw <= 1:
-        return 0
-    wg = max(1, int(kernel["MIWaveGroup"][tile01]))
-    if off.get("portSplit%s" % tc, False):
-        return groupShape // wg
-    if off.get("componentSplit", False) and off.get("activeTC") == tc:
-        return groupShape // max(1, wg // max(1, int(kernel["NumWaves"]) // 2))
-    return 0
 
 
 def wave_region_span(kernel, tc: str) -> int:
@@ -297,6 +263,8 @@ def wave_region_span(kernel, tc: str) -> int:
             vw //= 2
     macroTile = wt * wg * miDim * max(1, miBlk)
     groupShape = miDim * max(1, miBlk) * wg * vw
+    # Imported in the body: `lds_geometry` imports this module.
+    from ..Lowering.lds_geometry import free_position, seg_interleave_row_shape
     segShape = seg_interleave_row_shape(kernel, tc, t01, groupShape)
     if segShape:
         # portSplit/componentSplit move the component jump onto the wave base and stack the
@@ -310,10 +278,6 @@ def wave_region_span(kernel, tc: str) -> int:
         rowsPerRegion = max(1, macroTile // mt // numVectorsPerTile)
     else:
         rowsPerRegion = max(1, macroTile // mt)
-    # The free position is `lds_geometry`'s to state -- its docstring names this function as one of
-    # the three callers that must get ONE answer, and the hand copy that stood here had already
-    # drifted from it.  Imported in the body: `lds_geometry` imports this module.
-    from ..Lowering.lds_geometry import free_position
     ctx = _FreeAxisCtx(vw, (groupShape, groupShape), t01, segShape)
     rows = {free_position(ctx, t) // rowsPerRegion for t in range(max(1, wt))}
     return max(1, min(mt, len(rows)))

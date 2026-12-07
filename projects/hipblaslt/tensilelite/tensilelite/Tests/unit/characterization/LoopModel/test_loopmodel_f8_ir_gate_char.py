@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from tensilelite.LoopModel import QuantityTable, adapter, build_S
-from tensilelite.LoopModel.decoder import decode_theta
+from tensilelite.LoopModel.skeleton import decode_theta
 from tensilelite.Lowering.gir import check_plan
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 from test_loopmodel import theta as _theta

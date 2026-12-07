@@ -233,6 +233,16 @@ def prefetch_capacity(operand, depths) -> int:
     )
 
 
+def copy_leads_read(copy_offset, crossed, shared) -> bool:
+    """The tensor load has reached the chunk this read crosses, and one LDS buffer is free.
+
+    ``shared`` is the buffer count. ``copy_offset`` is how many chunks the load has moved.
+    """
+    return (int(crossed) >= 1
+            and int(copy_offset) == int(crossed)
+            and int(shared) > int(copy_offset))
+
+
 def _staged_prefetch_cap(theta, operand, want) -> int:
     """Deepest local-read lead whose source chunk has reached LDS."""
     outer = theta.summation_chunk_name()
@@ -246,7 +256,7 @@ def _staged_prefetch_cap(theta, operand, want) -> int:
         crossed = chunks_crossed(theta, operand, steps)
         if crossed <= 0:
             return steps
-        can_lead = copy_offset == crossed and shared > copy_offset
+        can_lead = copy_leads_read(copy_offset, crossed, shared)
         need = crossed if can_lead else crossed + 1
         if copy_offset >= need:
             return steps
@@ -973,7 +983,7 @@ def build_S(theta):
 
 
 @dataclass(frozen=True)
-class OperandGeometry:
+class OperandWalk:
     """Structural facts for one operand (walk geometry, not a schedule choice)."""
 
     prefetch_unit_positions: int  # U — walk-positions per prefetch-unit
@@ -1019,6 +1029,168 @@ class OperandRing:
     trip_copies: int  # VA / gcd(VA, P) for this group
 
 
+def solution_dials(kernel, shape):
+    """PLR, CLR, VG, and VA for the two data operands, from an ``Order.axes`` walk.
+
+    ``group_register_buffers`` places a ring after these dials are written. It
+    answers a later question, so this function stays the dial authority.
+    """
+
+    def value(name, default=-1):
+        result = kernel.get(name, default)
+        if result is None:
+            return int(default)
+        try:
+            return int(result)
+        except (TypeError, ValueError):
+            return int(default)
+
+    axes = shape["axes"]
+    extents = dict(axes)
+    walked = tuple(
+        (name, extent)
+        for name, extent in axes
+        if extent > 1
+        or extents.get(name[:-1] + "o" if name.endswith("i") else name, 1) > 1
+    )
+    factor_axes = shape.get("factor_axes") or shape["regions"]
+    all_regions = set(factor_axes["A"]) | set(factor_axes["B"])
+    global_outer = next(
+        (name[:1] for name, _extent in walked if name not in all_regions),
+        walked[0][0][:1],
+    )
+    read_axes = {"A": frozenset(("M", "K")), "B": frozenset(("N", "K"))}
+    requested_plr = max(0, value("PrefetchLocalRead", 0))
+    scalar_clr = max(0, value("ClusterLocalRead", 0))
+    values = {}
+
+    for side in ("A", "B"):
+        roles = read_axes[side]
+        regions = set(factor_axes[side])
+        varying = tuple(
+            (name, extent) for name, extent in walked if name[:1] in roles)
+        role_modes = tuple(item for item in varying if item[0] not in regions) or varying
+        outer_role = role_modes[0][0][:1]
+        inner_role = role_modes[-1][0][:1]
+        reloads = outer_role != global_outer
+        original_unit = tuple(
+            item for item in varying if item[0][:1] == inner_role)
+        unit_modes = tuple(item for item in original_unit if item[0] not in regions)
+        unit = geometry.product(extent for _name, extent in unit_modes)
+        original_tiles = geometry.product(
+            extent for _name, extent in original_unit)
+        split_unit = max(1, original_tiles // max(1, unit))
+
+        vg_name, va_name = "VgprGroup" + side, "VgprAlloc" + side
+        explicit_va = value(va_name) != -1
+        vg = max(1, value(vg_name, 1))
+        if not geometry.group_divides_unit(unit, vg):
+            raise RuntimeError(
+                "VgprGroup%s=%d does not divide %s's %d-tile prefetch unit"
+                % (side, vg, side, unit))
+
+        role_extents = {
+            role: geometry.product(
+                extent for name, extent in role_modes
+                if name[:1] == role
+            )
+            for role in roles
+        }
+        cap_role = next(
+            (name[:1] for name, _extent in role_modes
+             if role_extents[name[:1]] > 1),
+            outer_role,
+        )
+        cap = max(1, role_extents[cap_role] * split_unit * vg)
+        plr_name = "PrefetchLocalRead" + side
+        plr = value(plr_name)
+        if plr == -1:
+            plr = min(requested_plr, cap)
+        elif plr > cap:
+            raise RuntimeError(
+                "%s=%d exceeds %d, the most %s can run ahead"
+                % (plr_name, plr, cap, side))
+
+        clr_name = "ClusterLocalRead" + side
+        clr = value(clr_name)
+        auto_clr = clr == -1
+        if auto_clr:
+            clr = 0 if explicit_va else scalar_clr
+        if reloads and auto_clr and not explicit_va:
+            clr = 1
+
+        va = value(va_name)
+        if va == -1:
+            rotation = varying if reloads else tuple(
+                item for item in varying if item[0][:1] != outer_role)
+            summation = tuple(item for item in varying if item[0][:1] == "K")
+            enumerator = tuple(
+                item for item in varying if item[0][:1] == outer_role)
+            unpacked = geometry.product(
+                extent for name, extent in unit_modes
+                if name not in {mode for mode, _extent in rotation})
+            level = next(
+                (name for name, _extent in walked if name not in all_regions),
+                None,
+            )
+            reduction_ring = tuple(
+                item for item in rotation if item[0][:1] == "K"
+            ) if level and level.startswith("K") and unpacked > 1 else ()
+            ring = reduction_ring or (summation if reloads else enumerator)
+            rotation_regions = regions & {name for name, _extent in rotation}
+            positions = max(
+                1,
+                geometry.product(
+                    extent for name, extent in ring
+                    if name not in rotation_regions
+                ),
+            )
+            if clr == 0:
+                if split_unit > 1 or vg > 1:
+                    va = plr + 1
+                else:
+                    read_instances = kernel.get("ReadInstances") or {}
+                    folded = int(read_instances.get(side, 1) or 1) > 1
+                    broadcast_role = "N" if side == "A" else "M"
+                    positions_by_name = {
+                        name: index for index, (name, _extent) in enumerate(walked)
+                    }
+                    ring_at = [positions_by_name[name] for name, _extent in ring]
+                    unit_at = [positions_by_name[name] for name, _extent in unit_modes]
+                    folded_across_broadcast = folded and ring_at and unit_at and any(
+                        min(ring_at) < index < max(unit_at)
+                        for index, (name, _extent) in enumerate(walked)
+                        if name[:1] == broadcast_role
+                    )
+                    floor = positions if folded_across_broadcast else 1
+                    want = max(plr + 1, floor)
+                    va = next(
+                        (width for width in range(want, positions + 1)
+                         if positions % width == 0),
+                        positions,
+                    )
+            else:
+                resident_tiles = geometry.product(
+                    extent for _name, extent in varying)
+                if resident_tiles % unit:
+                    raise RuntimeError(
+                        "%s's %d resident tiles do not divide into %d-tile "
+                        "prefetch units" % (side, resident_tiles, unit))
+                va = max(1, resident_tiles // unit * vg)
+        if va < 1:
+            raise RuntimeError("%s=%d must be positive" % (va_name, va))
+
+        values[side] = (max(0, plr), max(0, clr), vg, int(va), explicit_va)
+
+    if not values:
+        return None
+    return {
+        "operands": values,
+        "PrefetchLocalRead": max(value[0] for value in values.values()),
+        "ClusterLocalRead": min(value[1] for value in values.values()),
+    }
+
+
 class QuantityTable:
     """The named quantities of one ``(theta, depths)`` pair.
 
@@ -1026,6 +1198,17 @@ class QuantityTable:
     staging.  The operand-level cap is group independent, so a group's realized lead differs
     from its siblings only by the refusal it reports.
     """
+
+    @staticmethod
+    def validate_register_depths(theta, kernel):
+        """Reject a stated ring that cannot hold the prefetch it was given."""
+        from .adapter import _validate_register_depths
+        _validate_register_depths(theta, kernel)
+
+    @staticmethod
+    def solution_dials(kernel, shape):
+        """The PLR/CLR/VG/VA dials of one ``Order.axes`` walk. See ``solution_dials``."""
+        return solution_dials(kernel, shape)
 
     def __init__(self, theta, depths=None):
         self.theta = theta
@@ -1064,14 +1247,14 @@ class QuantityTable:
         """Register buffers (VA) of one group."""
         return self.depths.register_buffers(op.name, group)
 
-    def geometry(self, op) -> OperandGeometry:
+    def geometry(self, op) -> OperandWalk:
         coverage = None
         read = op.trajectory.fragment_fill
         if read is not None:
             coverage = getattr(read, "coverage", None)
         modes = geometry.reload_modes(self.theta, op)
         _strides, span = geometry.axis_strides(self.theta, modes)
-        return OperandGeometry(
+        return OperandWalk(
             prefetch_unit_positions=geometry.group_prefetch_unit_positions(self.theta, op),
             carrier_walk_step=geometry.carrier_walk_step(self.theta, op),
             reload_span=int(span),
@@ -1135,8 +1318,7 @@ class QuantityTable:
             self.theta, op, self.realized_lead(op, self.selected_lead(op))
         ) if op.fragment.groups() else 0
         copy_offset = self.theta.off_at(op.name, TENSOR_LOAD, outer)
-        distinct_slot = lds_buffers(self.theta, op) > copy_offset
-        return crossed >= 1 and copy_offset == crossed and distinct_slot
+        return copy_leads_read(copy_offset, crossed, lds_buffers(self.theta, op))
 
     def copy_first_operands(self) -> frozenset:
         """Operands whose shared copy must precede this trip's reads."""

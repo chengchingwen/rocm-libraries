@@ -8,6 +8,7 @@ descriptor looks plausible while half the macro tile is never fetched and the ro
 fetched land on the unsplit pitch.
 """
 import pytest
+from rocisa.code import Module
 
 from tensilelite.Components import TDMSplit as _tdm_split
 from tensilelite.KernelWriterAssembly import KernelWriterAssembly
@@ -96,3 +97,49 @@ def test_halving_both_divisors_misplaces_the_second_pad_block():
     walk = (m // halved_dim1) * (lbspp + pad) + (m % halved_dim1) * rowBytes
     read = m * rowBytes + (m * rowBytes // lbspp) * pad
     assert (walk, read) == (2064, 1024) and walk != read
+
+
+def _split_writer(assignments_b):
+    """The fields `strideRef` and `tdmSplitGlobalInc` read. Index 1 is B's free axis."""
+    writer = KernelWriterAssembly.__new__(KernelWriterAssembly)
+    writer.states = type("S", (), {})()
+    writer.states.indexChars = ["I", "J", "K", "L"]
+    writer.states.kernel = {
+        "ProblemType": {
+            "UseInitialStridesAB": False,
+            "IndexAssignmentsA": [0, 3],
+            "IndexAssignmentsB": list(assignments_b),
+        },
+        "TDMSplitA": 0,
+        "TDMSplitB": 1,
+        "MacroTile0": 128,
+        "MacroTile1": 128,
+        "DepthU": 64,
+        "LdsBlockSizePerPadA": 0,
+        "LdsBlockSizePerPadB": 0,
+        "LdsPadA": 0,
+        "LdsPadB": 0,
+    }
+    return writer
+
+
+def test_a_tlu_free_split_passes_the_unit_stride_as_a_string():
+    """ulm_gfx1250 includes TDMSplit 1 on TN and NT. The free axis of a tlu operand is the
+    unit stride, so `strideRef` is the constStride name and the region step is a move."""
+    writer = _split_writer([1, 3])
+    t_p = {"tensorChar": "B", "idx": 1, "tlu": True, "bpeGR": 1.0, "isM": False}
+    ref, const = writer.tdmSplitGlobalInc(writer.states.kernel, t_p)
+    assert ref == "constStrideBJ"
+    assert const == 64
+    mod = Module()
+    writer._splitIncOperand(mod, 4, ref, const, "region step")
+    text = str(mod)
+    assert "s_mov_b32" in text
+    assert "s_mul_i32" not in text
+
+
+def test_a_strided_free_split_keeps_the_sgpr_stride():
+    writer = _split_writer([3, 1])
+    t_p = {"tensorChar": "B", "idx": 1, "tlu": False, "bpeGR": 1.0, "isM": False}
+    ref, _const = writer.tdmSplitGlobalInc(writer.states.kernel, t_p)
+    assert not isinstance(ref, str)

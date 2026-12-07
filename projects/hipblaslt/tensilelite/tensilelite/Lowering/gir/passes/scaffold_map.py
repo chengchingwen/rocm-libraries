@@ -25,7 +25,8 @@ _SCAFFOLD_LABEL = {
     "short_entry":   "toPGR1",     # ...and with a CHAIN (M > 1) the name belongs to the arm that
                                    # skips every NGLL for the deepest drain step, which is the
                                    # branch TensileLite actually spells `toPGR1`.
-    "back_edge":     "LoopEndL",   # steady loop-exit compare
+    "back_edge":     "LoopEndL",   # steady loop-exit compare; loop_end plus the summation index char
+    "loop_end":      "LoopEnd",    # KernelWriterAssembly appends the index char and NTA/NTB suffixes
     # a multi-exit header's guarded exits: typed early-exits taken before the loop is
     # entered, each landing in a progressively-more-drained variant.  Indexed by ARM POSITION.
     "early_exit":    "NoGlobalLoadLoop",
@@ -33,6 +34,39 @@ _SCAFFOLD_LABEL = {
     # `open/closePrefetchGlobalRead2orMore` own both labels.
     "prefetch_guard": "skipPGR",
 }
+
+
+def prefetch_guard_label(pgr, idx) -> str:
+    """``skipPGR<pgr>_<idx>``, the pair ``open/closePrefetchGlobalRead2orMore`` emit."""
+    return "%s%d_%d" % (_SCAFFOLD_LABEL["prefetch_guard"], int(pgr), int(idx))
+
+
+def loop_end_label(loop_char, nta_suffix="", ntb_suffix="") -> str:
+    """``LoopEnd<char>`` plus the adaptive NTA/NTB suffixes. ``rapLabel`` adds the reuse copy."""
+    return "%s%s%s%s" % (_SCAFFOLD_LABEL["loop_end"], loop_char, nta_suffix, ntb_suffix)
+
+
+def loop_end_exit_label(loop_char, parity, nta_suffix="", ntb_suffix="") -> str:
+    """``LoopEnd<char>_<parity>exit`` plus the adaptive suffixes. ``parity`` is ``odd`` or ``even``."""
+    return "%s_%sexit%s%s" % (loop_end_label(loop_char), parity, nta_suffix, ntb_suffix)
+
+
+def peel_entry_label() -> str:
+    """The prologue-to-steady guard. TensileLite spells it ``toPGR1``."""
+    return _SCAFFOLD_LABEL["peel_validity"]
+
+
+def peel_entry_end_label(suffix) -> str:
+    """``toPGR1end_<suffix>``, the label after the peel guard's drain."""
+    return "%send_%s" % (peel_entry_label(), suffix)
+
+
+def early_exit_label(index=None) -> str:
+    """``NoGlobalLoadLoop``, or ``NoGlobalLoadLoop_<index>`` when the drain chain is indexed."""
+    base = _SCAFFOLD_LABEL["early_exit"]
+    if index is None:
+        return base
+    return "%s_%d" % (base, int(index))
 
 
 def _label_guard_arms(cfg, back_headers):

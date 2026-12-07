@@ -108,10 +108,7 @@ class TensorDataMoverLoad(TensorDataMover):
         assert bpe > 0, "bpe must > 0"
         tileStride: str | RegisterContainer = writer.strideRef(tc, tIdx)
         unrollSummation = [i for i in tp["ia"] if i in kernel["ProblemType"]["IndicesSummation"]]
-        # Waves keep the descriptor's dim1 axis. Moving the offset to the
-        # free axis fails multi-wave NT, both split and unsplit.
-        tdmSeparateStride: str | RegisterContainer = (
-            writer.strideRef(tc, unrollSummation[-1]) if tlu else tileStride)
+        tdmSeparateStride: str | RegisterContainer = writer.strideRef(tc, unrollSummation[-1]) if tlu else writer.strideRef(tc, tIdx)
         if tp["isM"]:
             ia = kernel["ProblemType"]["IndexAssignmentsMetadata"]
             sgprStrideName: str = f"Stride{tc}{writer.states.indexChars[ia[1]]}"
@@ -236,9 +233,7 @@ class TensorDataMoverLoad(TensorDataMover):
         assert bpe > 0, "bpe must > 0"
         tileStride: str | RegisterContainer = writer.strideRef(tc, tIdx)
         unrollSummation = [i for i in tp["ia"] if i in kernel["ProblemType"]["IndicesSummation"]]
-        # The WAVE offset keeps the descriptor's dim1 axis — same reasoning as `calculateStartAddr`.
-        tdmSeparateStride: str | RegisterContainer = (
-            writer.strideRef(tc, unrollSummation[-1]) if tlu else tileStride)
+        tdmSeparateStride: str | RegisterContainer = writer.strideRef(tc, unrollSummation[-1]) if tlu else writer.strideRef(tc, tIdx)
         sgprWorkgroupName: str = f"WorkGroup{tIdx}"
         vgprThreadIdName: str = "Serial"
         #TODO: temp hack
@@ -253,7 +248,7 @@ class TensorDataMoverLoad(TensorDataMover):
         _geo = writer.tdmSplitGeometry(kernel, tp)
         tdmSplit: int = _geo.factor
         waveSplitDiv: int = _geo.rowCountDivisor
-        if tlu and ((kernel["ProblemType"]["Sparse"] == 1 and tc.endswith("A")) or (kernel["ProblemType"]["Sparse"] == 2 and tc.endswith("B"))):
+        if tlu and ((kernel["ProblemType"]["Sparse"] == 1 and tp["isA"]) or (kernel["ProblemType"]["Sparse"] == 2 and tp["isB"])):
             tile1Size = tile1Size // 2
         if ("MXS" in tc):
             subTc = tc[3]

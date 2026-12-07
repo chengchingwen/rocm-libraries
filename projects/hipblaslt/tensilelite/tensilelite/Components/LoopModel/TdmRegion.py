@@ -8,7 +8,7 @@ that reconstruction, so these expose the same work one region at a time.  `tdmGi
 walk needs too, so they have two callers and one derivation.
 """
 
-import contextlib
+from typing import NamedTuple, Optional
 
 from rocisa.code import Module
 from rocisa.container import sgpr
@@ -22,193 +22,192 @@ from ..TDMFuse import TDM_SCALE_TENSORS, tdmKDimField, tdmSetIncsSgpr, tdmSetOwn
     tdmTailFoldKDimField, tdmTailFoldKDimInRows
 
 
-def tdmIncrementGir(writer, kernel, tP, wrapLead=None, tPFused=None) -> Module:
-  """Advance the TDM descriptor by one chunk: delta, then a 64-bit `addr += delta`.
+class TdmIncrementPlan(NamedTuple):
+  """Which SGPRs one chunk advance holds, and the flags the emit reads.
 
-  The delta is the per-iteration stride, or `WrapU` on the wrap iteration.  `wrapLead` is the
-  offset between the chunk this advance produces and the frame the loop counter denotes; `None`
-  means no StaggerU wrap on this path.  GIR supplies it directly, where `tdmIncrementAB`
-  reconstructs the same thing from `PrefetchGlobalRead` and the pipeline phase.
-
-  `tPFused` is the peer of a Φ-fused movement, where one descriptor register set serves both
-  operands.  One movement is still one advance, so only the stride (`tdm{tc}{tcPeer}Incs`, the
-  per-operand `GlobalReadIncs*` having been returned to the pool) and the parity-selected
-  `WrapU` differ.  Sparse is rejected under UseLoopModel.
-
-  Under `_TailFolding` the advance also SHRINKS the descriptor's K extent by the k-tile it just
-  stepped, the way `KernelWriterAssembly.tdmIncrementABWaveSperated` does: a folded kernel has no
-  tail loop, and the partial last k-tile zero-fills only while K, measured from the moving base,
-  shrinks in step.  WHICH members shrink WHICH field, and by what step, is the scaffold's split
-  read from the same predicates: a mixed set (data + MX scale) and a split pair (members whose K
-  fields or units differ) update on their own waves, a dim1 K dim counts k-tiles and takes the
-  StaggerU wrap itself, and only the uniform byte-stepped set reads its step off the selected
-  delta.  An unfused advance is one wave's whole descriptor, so its own increment is the step.
+  ``outer_count`` lives for the staggered address step and the shrink that reads
+  that delta. ``wave_tmp`` lives only for the wrap select and is released before
+  the shrink, which allocates temps of its own.
   """
-  fused: bool = tPFused is not None
-  if not (kernel.get("UseSubtileImpl") or fused):
-    # The invariant is register independence, not wave count, and it holds per-operand: under
-    # `A_MX` the group is {A, MXSA, MXSB} while B keeps its own descriptor.
-    _tcHere = tP["tensorChar"]
-    _owner = writer.tdmDescriptorOwners(kernel).get(_tcHere, _tcHere)
-    assert _owner == _tcHere, \
-        (f"unfused advance requested for {_tcHere} while it aliases {_owner}'s descriptor "
-         f"(TDMFuse={kernel['TDMFuse']}) — two independent advances against one aliased set")
-  comp: TensorDataMoverLoad = TensorDataMoverLoad.find(writer)
-  tc: str = tP['tensorChar']
-  mod = Module("TDM increment (GIR, fused)" if fused else "TDM increment (GIR)")
-  tdmGroup0 = f"tdm{tc}Group0"
-  if fused:
-    tcPeer: str = tPFused['tensorChar']
-    incSgprName = tdmSetIncsSgpr(kernel, tc)
-  else:
-    incSgprName = f"GlobalReadIncs{tc}"
+  fused: bool
+  staggered: bool
+  outer_count: int
+  tf_step: bool
+  wave_tmp: bool
+  module_name: str
+  tc: str
+  tc_peer: Optional[str]
+  inc_sgpr: str
+  tf_group1: str
+  tf_wrap: bool
+  tf_mixed: bool
+  tf_split: bool
+  tf_rows: bool
+  tail_fold: bool
+  members: tuple
+  ranges: object
 
-  staggered: bool = bool(writer.states.staggerUCode) and wrapLead is not None
-  tailFold: bool = bool(kernel.get("_TailFolding", False))
-  # The scaffold's split: the stagger path owns the shrink because only it knows which increment
-  # the wrap selected; RAP's K dim steps by a constant and takes the plain form either way.
-  tfWrap: bool = tailFold and staggered and not kernel["ReuseAcrossPersistent"]
-  # Which member of this set shrinks which K field, and by what step: the same four rows
-  # `tdmIncrementABWaveSperated` splits on, taken from the same predicates.  A MIXED set (a data
-  # tensor seated with MX scale(s): TDMFuse 1 paired, 2/3 block) and a SPLIT pair (members whose
-  # K fields or units differ) each update on their own waves; a dim1 K dim (an MX scale, NN / NT
-  # / TT data) counts k-tiles rather than address bytes, so it takes the StaggerU wrap itself
-  # rather than reading the step off the delta.
-  _fold: bool = tailFold and fused and not kernel["ReuseAcrossPersistent"]
-  _members = (writer.tdmFuseGroupOf(kernel, tc)[0] or ()) if fused else ()
-  tfMixed: bool = _fold and any(m in TDM_SCALE_TENSORS for m in _members) \
-      and any(m not in TDM_SCALE_TENSORS for m in _members)
-  tfSplit: bool = _fold and not tfMixed \
+
+def tdm_increment_plan(writer, kernel, tP, wrapLead=None, tPFused=None, *,
+                        stagger_u) -> TdmIncrementPlan:
+  """The temps and flags for one GIR chunk advance. Does not allocate.
+
+  ``stagger_u`` is the writer's StaggerU fact. The advance is staggered only when a wrap lead
+  is also present.
+  """
+  fused = tPFused is not None
+  if not (kernel.get("UseSubtileImpl") or fused):
+    tc_here = tP["tensorChar"]
+    owner = writer.tdmDescriptorOwners(kernel).get(tc_here, tc_here)
+    assert owner == tc_here, \
+        (f"unfused advance requested for {tc_here} while it aliases {owner}'s descriptor "
+         f"(TDMFuse={kernel['TDMFuse']}) — two independent advances against one aliased set")
+  tc = tP["tensorChar"]
+  tc_peer = tPFused["tensorChar"] if fused else None
+  inc_sgpr = tdmSetIncsSgpr(kernel, tc) if fused else f"GlobalReadIncs{tc}"
+  staggered = bool(stagger_u) and wrapLead is not None
+  tail_fold = bool(kernel.get("_TailFolding", False))
+  tf_wrap = tail_fold and staggered and not kernel["ReuseAcrossPersistent"]
+  fold = tail_fold and fused and not kernel["ReuseAcrossPersistent"]
+  members = (writer.tdmFuseGroupOf(kernel, tc)[0] or ()) if fused else ()
+  tf_mixed = fold and any(m in TDM_SCALE_TENSORS for m in members) \
+      and any(m not in TDM_SCALE_TENSORS for m in members)
+  tf_split = fold and not tf_mixed \
       and not writer.tailFoldPairUniform(kernel, tc, tPFused["tensorChar"])
-  tfRows: bool = _fold and not tfMixed and not tfSplit and tdmTailFoldKDimInRows(kernel, tc)
-  # Only this row reads the step off the selected delta, so only it owes the extra SGPR pair.
-  tfStep: bool = tfWrap and fused and not (tfMixed or tfSplit or tfRows)
-  if tailFold and not fused and kernel["ReuseAcrossPersistent"]:
-    # RAP folds only a set that keeps K in one field for every member (tdmKDimTrackable), which is
-    # the paired set.  A gap between that gate and this emitter is an error, never a silently
-    # unshrunk K dim.
+  tf_rows = fold and not tf_mixed and not tf_split and tdmTailFoldKDimInRows(kernel, tc)
+  tf_step = tf_wrap and fused and not (tf_mixed or tf_split or tf_rows)
+  if tail_fold and not fused and kernel["ReuseAcrossPersistent"]:
     raise RuntimeError(
         f"tail folding: unfused RAP GIR advance for {tc}, which has no paired K dim to shrink")
-  tfGroup1 = "tdm%sGroup1" % (writer._tdmPairedParityOrder(kernel, tP, tPFused)[0]["tensorChar"]
-                              if fused else tc)
+  ranges = None
+  wave_tmp = False
+  if fused and staggered:
+    members, ranges = writer.tdmFuseGroupOf(kernel, tc)
+    members = members or ()
+    if ranges is None:
+      wave_tmp = not writer.isTdmWaveIdxLive(kernel)
+    else:
+      wave_tmp = bool(writer._tdmWaveIdxNeedsTmp(kernel))
+  return TdmIncrementPlan(
+      fused=fused,
+      staggered=staggered,
+      outer_count=(4 if fused else 2) if staggered else 0,
+      tf_step=tf_step,
+      wave_tmp=wave_tmp,
+      module_name="TDM increment (GIR, fused)" if fused else "TDM increment (GIR)",
+      tc=tc,
+      tc_peer=tc_peer,
+      inc_sgpr=inc_sgpr,
+      tf_group1="tdm%sGroup1" % (
+          writer._tdmPairedParityOrder(kernel, tP, tPFused)[0]["tensorChar"] if fused else tc),
+      tf_wrap=tf_wrap,
+      tf_mixed=tf_mixed,
+      tf_split=tf_split,
+      tf_rows=tf_rows,
+      tail_fold=tail_fold,
+      members=tuple(members),
+      ranges=ranges,
+  )
 
-  if staggered:
-    # A fused advance needs two more temps: the parity compare and the wrap-lead compare both
-    # land in SCC, so the wrap is materialized before the second compare overwrites it.
-    with writer.allocTmpSgpr(4 if fused else 2, tag="tdmIncrementGir_tmpSgprInfo") as tmpSgprInfo, \
-         (writer.allocTmpSgpr(2, 2, tag="tdmIncrementGir_tailFoldStep")
-          if tfStep else contextlib.nullcontext()) as kStep:
-      incTmpLo = tmpSgprInfo.idx
-      incTmpHi = tmpSgprInfo.idx + 1
-      if fused:
-        # Each operand walks back to its own base, so the wrap is per-operand even though the
-        # descriptor is shared, and it is selected before the wrap-lead compare takes SCC.
-        wrapTmpLo = tmpSgprInfo.idx + 2
-        wrapTmpHi = tmpSgprInfo.idx + 3
-        _members, _ranges = writer.tdmFuseGroupOf(kernel, tc)
-        if _ranges is None:
-          # Two members: a 2-instruction s_cselect.  `tdmWaveSelect` would emit a branch chain.
-          if writer.isTdmWaveIdxLive(kernel):
-            writer._emitTdmWaveParitySCC(mod, kernel, comment="check wave parity")
-          else:
-            with writer.allocTmpSgpr(1, tag="tdmIncrementGir_waveIdTmp") as waveIdTmp:
-              writer._emitTdmWaveParitySCC(mod, kernel, waveIdTmp.idx, "check wave parity")
-          mod.add(SCSelectB32(dst=sgpr(wrapTmpLo), src0=sgpr(f"WrapU{tcPeer}+0"),
-                              src1=sgpr(f"WrapU{tc}+0"),
-                              comment="select WrapU by wave parity (lo)"))
-          mod.add(SCSelectB32(dst=sgpr(wrapTmpHi), src0=sgpr(f"WrapU{tcPeer}+1"),
-                              src1=sgpr(f"WrapU{tc}+1"),
-                              comment="select WrapU by wave parity (hi)"))
-        else:
-          # The ranges are ascending and contiguous, so a cselect chain settles on the right member,
-          # each wrap overwriting the running value for every wave at or above its first.  It compares
-          # the wave index rather than a parity bit.
-          if not writer._tdmWaveIdxNeedsTmp(kernel):
-            writer._emitTdmWrapUSelectChain(mod, _members, _ranges,
-                                          sgpr(writer._emitTdmWaveIdx(mod, kernel)),
-                                          wrapTmpLo, wrapTmpHi)
-          else:
-            with writer.allocTmpSgpr(1, tag="tdmIncrementGir_waveIdTmp") as waveIdTmp:
-              _wid = writer._emitTdmWaveIdx(mod, kernel, waveIdTmp.idx)
-              writer._emitTdmWrapUSelectChain(mod, _members, _ranges,
-                                            sgpr(_wid), wrapTmpLo, wrapTmpHi)
-        wrapLo, wrapHi = sgpr(wrapTmpLo), sgpr(wrapTmpHi)
-      else:
-        wrapLo, wrapHi = sgpr(f"WrapU{tc}+0"), sgpr(f"WrapU{tc}+1")
-      # (1) DELTA: WrapU on the wrap iteration, else the plain stride.  `wrapLead` shifts the
-      # compare to the frame the advance runs in: issued n chunks ahead, compare `counter + n`.
-      if wrapLead:
-        # A negative lead: a steady advance runs one chunk behind the counter's frame.  `SAddU32`
-        # takes no negative literal, so it subtracts instead.
-        if wrapLead > 0:
-          mod.add(SAddU32(dst=sgpr(incTmpLo),
-                          src0=writer.loopCounter(kernel, writer.states.unrollIdx),
-                          src1=wrapLead, comment="GIR wrap lead(+%u)" % wrapLead))
-        else:
-          mod.add(SSubU32(dst=sgpr(incTmpLo),
-                          src0=writer.loopCounter(kernel, writer.states.unrollIdx),
-                          src1=-wrapLead, comment="GIR wrap lead(-%u)" % -wrapLead))
-        mod.add(SCmpEQU32(src0=sgpr("StaggerUIter"), src1=sgpr(incTmpLo),
-                          comment="Is this wrapIter? (GIR lead)"))
-      else:
-        mod.add(SCmpEQU32(src0=writer.loopCounter(kernel, writer.states.unrollIdx),
-                          src1=sgpr("StaggerUIter"), comment="Is this the wrapIter? (GIR)"))
-      mod.add(SCSelectB32(dst=sgpr(incTmpLo), src0=wrapLo, src1=sgpr(incSgprName),
-                          comment="select WrapU or normal inc (lo)"))
-      mod.add(SCSelectB32(dst=sgpr(incTmpHi), src0=wrapHi, src1=0,
-                          comment="select WrapU or normal inc (hi)"))
-      if tfStep:
-        # Read the step off the delta before (2) consumes it: on the wrapIter the address walks
-        # back by -(splitIters-1)*inc, and the K dim owes exactly that same move.
-        _shift = writer.tailFoldStepShift(kernel)
-        mod.add(SLShiftLeftB64(dst=sgpr(kStep.idx, 2), shiftHex=hex(_shift), src=sgpr(incTmpLo, 2),
-                               comment="TailFolding: K dim step = (wrapIter ? WrapU : inc) << %u" % _shift))
-      # (2) APPLY
-      mod.add(SAddU64(dst=sgpr(f"{tdmGroup0}+2", 2), src0=sgpr(f"{tdmGroup0}+2", 2),
-                      src1=sgpr(incTmpLo, 2), comment="TDM addr += inc (with wrap, 64-bit)"))
-      if tfStep:
-        mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused,
-                                                (sgpr(kStep.idx), sgpr(kStep.idx + 1))))
-      elif tfMixed:
-        mod.add(writer.tailFoldMixedSet(kernel, tfGroup1, tdmSetOwner(kernel, tc),
-                                        incSel=incTmpLo, wrapPrefetchIndex=wrapLead))
-      elif tfSplit:
-        mod.add(writer.tailFoldSplitPair(kernel, tfGroup1, tc, tPFused["tensorChar"],
-                                         incSel=incTmpLo, wrapPrefetchIndex=wrapLead))
-      elif tfWrap and not fused:
-        # One wave holds this operand's whole descriptor, so its own increment is the whole step.
-        mod.add(writer.tailFoldTensorKDim(kernel, tfGroup1, tc, incSel=incTmpLo,
-                                          wrapPrefetchIndex=wrapLead))
-    if tfRows:
-      # Outside the temps above, as the scaffold does: a dim1 K dim steps by k-tiles, not by the
-      # delta, so it needs its own pair and none of the ones the address step held.
-      mod.add(writer.tailFoldScaleKDim(kernel, tfGroup1, tdmTailFoldKDimField(kernel, tc), None,
-                                       "step", wrapLead, fromInc=tc in TDM_SCALE_TENSORS))
+
+def tdm_increment_select_wrap(writer, mod, kernel, plan, outer_idx, wave_idx) -> None:
+  """Materialise the per-operand WrapU into the upper half of the outer temps."""
+  wrap_lo = outer_idx + 2
+  wrap_hi = outer_idx + 3
+  tc, tc_peer = plan.tc, plan.tc_peer
+  if plan.ranges is None:
+    if writer.isTdmWaveIdxLive(kernel):
+      writer._emitTdmWaveParitySCC(mod, kernel, comment="check wave parity")
+    else:
+      writer._emitTdmWaveParitySCC(mod, kernel, wave_idx, "check wave parity")
+    mod.add(SCSelectB32(dst=sgpr(wrap_lo), src0=sgpr(f"WrapU{tc_peer}+0"),
+                        src1=sgpr(f"WrapU{tc}+0"),
+                        comment="select WrapU by wave parity (lo)"))
+    mod.add(SCSelectB32(dst=sgpr(wrap_hi), src0=sgpr(f"WrapU{tc_peer}+1"),
+                        src1=sgpr(f"WrapU{tc}+1"),
+                        comment="select WrapU by wave parity (hi)"))
+    return
+  if not writer._tdmWaveIdxNeedsTmp(kernel):
+    writer._emitTdmWrapUSelectChain(mod, plan.members, plan.ranges,
+                                    sgpr(writer._emitTdmWaveIdx(mod, kernel)),
+                                    wrap_lo, wrap_hi)
   else:
-    # `incSgprName` is the fused stride when fused; `GlobalReadIncs{tc}` is back in the pool.
-    mod.add(comp.incrementGlobalAddr(writer, tdmGroup0, incSgprName))
+    wid = writer._emitTdmWaveIdx(mod, kernel, wave_idx)
+    writer._emitTdmWrapUSelectChain(mod, plan.members, plan.ranges,
+                                    sgpr(wid), wrap_lo, wrap_hi)
 
-  if tailFold and not tfWrap:
-    # No stagger delta to read: the set's own stride is the whole advance, so the K dim steps by it.
+
+def tdm_increment_stagger_body(writer, mod, kernel, tP, wrapLead, tPFused, plan, outer_idx,
+                               kstep_idx, loop_counter) -> None:
+  """Select the delta, add it to the descriptor, and shrink K from that delta."""
+  inc_lo = outer_idx
+  inc_hi = outer_idx + 1
+  if plan.fused:
+    wrap_lo, wrap_hi = sgpr(outer_idx + 2), sgpr(outer_idx + 3)
+  else:
+    wrap_lo, wrap_hi = sgpr(f"WrapU{plan.tc}+0"), sgpr(f"WrapU{plan.tc}+1")
+  if wrapLead:
+    if wrapLead > 0:
+      mod.add(SAddU32(dst=sgpr(inc_lo),
+                      src0=loop_counter,
+                      src1=wrapLead, comment="GIR wrap lead(+%u)" % wrapLead))
+    else:
+      mod.add(SSubU32(dst=sgpr(inc_lo),
+                      src0=loop_counter,
+                      src1=-wrapLead, comment="GIR wrap lead(-%u)" % -wrapLead))
+    mod.add(SCmpEQU32(src0=sgpr("StaggerUIter"), src1=sgpr(inc_lo),
+                      comment="Is this wrapIter? (GIR lead)"))
+  else:
+    mod.add(SCmpEQU32(src0=loop_counter,
+                      src1=sgpr("StaggerUIter"), comment="Is this the wrapIter? (GIR)"))
+  mod.add(SCSelectB32(dst=sgpr(inc_lo), src0=wrap_lo, src1=sgpr(plan.inc_sgpr),
+                      comment="select WrapU or normal inc (lo)"))
+  mod.add(SCSelectB32(dst=sgpr(inc_hi), src0=wrap_hi, src1=0,
+                      comment="select WrapU or normal inc (hi)"))
+  if plan.tf_step:
+    shift = writer.tailFoldStepShift(kernel)
+    mod.add(SLShiftLeftB64(dst=sgpr(kstep_idx, 2), shiftHex=hex(shift), src=sgpr(inc_lo, 2),
+                           comment="TailFolding: K dim step = (wrapIter ? WrapU : inc) << %u" % shift))
+  tdm_group0 = f"tdm{plan.tc}Group0"
+  mod.add(SAddU64(dst=sgpr(f"{tdm_group0}+2", 2), src0=sgpr(f"{tdm_group0}+2", 2),
+                  src1=sgpr(inc_lo, 2), comment="TDM addr += inc (with wrap, 64-bit)"))
+  if plan.tf_step:
+    mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused,
+                                            (sgpr(kstep_idx), sgpr(kstep_idx + 1))))
+  elif plan.tf_mixed:
+    mod.add(writer.tailFoldMixedSet(kernel, plan.tf_group1, tdmSetOwner(kernel, plan.tc),
+                                    incSel=inc_lo, wrapPrefetchIndex=wrapLead))
+  elif plan.tf_split:
+    mod.add(writer.tailFoldSplitPair(kernel, plan.tf_group1, plan.tc, tPFused["tensorChar"],
+                                     incSel=inc_lo, wrapPrefetchIndex=wrapLead))
+  elif plan.tf_wrap and not plan.fused:
+    mod.add(writer.tailFoldTensorKDim(kernel, plan.tf_group1, plan.tc, incSel=inc_lo,
+                                      wrapPrefetchIndex=wrapLead))
+
+
+def tdm_increment_plain(writer, mod, plan) -> None:
+  """One stride add when this advance has no StaggerU wrap."""
+  comp = TensorDataMoverLoad.find(writer)
+  mod.add(comp.incrementGlobalAddr(writer, f"tdm{plan.tc}Group0", plan.inc_sgpr))
+
+
+def tdm_increment_after(writer, mod, kernel, tP, tPFused, plan, wrap_lead, unroll_idx) -> None:
+  """The shrink that does not read the stagger delta. Runs after those temps are released."""
+  if plan.staggered and plan.tf_rows:
+    mod.add(writer.tailFoldScaleKDim(kernel, plan.tf_group1, tdmTailFoldKDimField(kernel, plan.tc),
+                                     None, "step", wrap_lead, fromInc=plan.tc in TDM_SCALE_TENSORS))
+  if plan.tail_fold and not plan.tf_wrap:
     if kernel["ReuseAcrossPersistent"]:
       mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused))
-    elif not fused:
+    elif not plan.fused:
       mod.add(writer.tailFoldTensorKDim(
-          kernel, tfGroup1, tc,
-          incOperand=writer.globalReadIncsOperand(tc, writer.states.unrollIdx)))
-    elif tfMixed:
-      mod.add(writer.tailFoldMixedSet(kernel, tfGroup1, tdmSetOwner(kernel, tc),
-                                      incOperand=sgpr(incSgprName)))
+          kernel, plan.tf_group1, plan.tc,
+          incOperand=writer.globalReadIncsOperand(plan.tc, unroll_idx)))
+    elif plan.tf_mixed:
+      mod.add(writer.tailFoldMixedSet(kernel, plan.tf_group1, tdmSetOwner(kernel, plan.tc),
+                                      incOperand=sgpr(plan.inc_sgpr)))
     else:
       mod.add(writer.tailFoldingShrinkTdmKDim(kernel, tP, tPFused))
-
-  # (3) No TDMSplit correction: GIR walks the regions itself and closes the walk with
-  # `back=True`, so the descriptor sits at the chunk base and the stride above is the whole
-  # advance.  `(#fwd - #back)*splitInc + duInc == stride` is checked as G-WALK in gir/verify.py.
-  return mod
-
-# The TDMSplit primitives follow.  `globalReadDo` leaves the descriptor one region ahead for
-# `tdmIncrementGir` to subtract back; GIR walks the regions itself instead.
 
 
 def tdmGirIsIter(writer, kernel, tc) -> bool:
@@ -227,7 +226,20 @@ def tdmGirIsIter(writer, kernel, tc) -> bool:
   return bool(isIter)
 
 
-def tdmSplitDim1ForRegion(writer, mod, kernel, tP, hrIdx, h0Idx, h1Idx):
+def tdm_split_dim1_needs_wave_tmp(writer, kernel, tP) -> bool:
+  """A shared A/B descriptor with unequal spans selects halfRows by parity.
+
+  The parity compare needs one SGPR when the wave index is not already live.
+  """
+  members, _ = writer.tdmFuseGroupOf(kernel, tP["tensorChar"])
+  if not (members and "A" in members and "B" in members):
+    return False
+  half_a = writer.tdmSplitGeometry(kernel, writer.tPA).dim1SpanPerRegion
+  half_b = writer.tdmSplitGeometry(kernel, writer.tPB).dim1SpanPerRegion
+  return half_a != half_b and not writer.isTdmWaveIdxLive(kernel)
+
+
+def tdmSplitDim1ForRegion(writer, mod, kernel, tP, hrIdx, h0Idx, h1Idx, wave_tmp=None):
   """Recompute (H0, H1), the full and second-half dim1 extents, from the live descriptor.
 
   Multi-wave only.  A split tile's two storage regions differ along dim1: region 1 covers
@@ -250,8 +262,10 @@ def tdmSplitDim1ForRegion(writer, mod, kernel, tP, hrIdx, h0Idx, h1Idx):
     if writer.isTdmWaveIdxLive(kernel):
       writer._emitTdmWaveParitySCC(mod, kernel)
     else:
-      with writer.allocTmpSgpr(1, tag="tdmSplitDim1ParityGir") as waveIdTmp:
-        writer._emitTdmWaveParitySCC(mod, kernel, waveIdTmp.idx)
+      if wave_tmp is None:
+        raise RuntimeError(
+            "tdmSplitDim1ForRegion: the caller allocates the parity SGPR (tdmSplitDim1ParityGir)")
+      writer._emitTdmWaveParitySCC(mod, kernel, wave_tmp)
     mod.add(SMovB32(sgpr(hrIdx), halfRowsA, "halfRows = A"))
     mod.add(SCSelectB32(sgpr(hrIdx), halfRowsB, sgpr(hrIdx), "halfRows = parity ? B : A"))
   mod.add(SLShiftRightB32(sgpr(h0Idx), hex(16), sgpr(f"{group1}+2"), "H0 = dim1 lo"))
@@ -262,12 +276,8 @@ def tdmSplitDim1ForRegion(writer, mod, kernel, tP, hrIdx, h0Idx, h1Idx):
   return group1
 
 
-def tdmLoadRegionGir(writer, kernel, tP, memToken, region: int = 0) -> Module:
-  """One `tensor_load_to_lds` for one region, carrying the token GIR assigned to it.
-
-  No region loop and no descriptor mutation: the caller has already placed the descriptor via
-  `tdmRegionIncrementGir`, and `globalReadDo`'s internal load-advance-load would double-walk.
-  `memToken` is this region's buffer, so each region gets its own token.
+def tdm_load_region_open(writer, kernel, tP, memToken, in_tail_loop):
+  """Checks and the memory token. Returns the load component and the iterate groups.
 
   The persistent/Stream-K tail LDS bank select and the `enableTDM{A,B}` guard raise rather than
   being dropped: both lie outside what GIR models, and a load against the wrong bank is silent.
@@ -278,34 +288,73 @@ def tdmLoadRegionGir(writer, kernel, tP, memToken, region: int = 0) -> Module:
         f"tdmLoadRegionGir({tc}): enableTDM{tc} is off, so the scaffold's arm emits nothing "
         f"while this primitive would emit a load (#236).")
   # Two separate strategies, neither supported here; name both rather than let one stand in.
-  if (writer.states.inTailLoop and not kernel["1LDSBuffer"]
+  if (in_tail_loop and not kernel["1LDSBuffer"]
           and (isPersistent(kernel) or isStreamK(kernel))):
     raise NotImplementedError(
         f"tdmLoadRegionGir({tc}): a persistent or Stream-K grid selects the tail's LDS bank per "
         f"tile (PAP bank select), which GIR does not model, and both are rejected under "
         f"UseLoopModel (#236).  The ordinary tail rebinds both pointers itself.")
   comp: TensorDataMoverLoad = TensorDataMoverLoad.find(writer)
-  comp.setMemToken([int(t) for t in memToken] if memToken is not None
-                   else [writer.states.ldsTensorTokenIdx])
-  isIter = tdmGirIsIter(writer, kernel, tc)
-  g2 = f"tdm{tc}Group2" if isIter else None
-  g3 = f"tdm{tc}Group3" if isIter else None
+  comp.setMemToken([int(t) for t in memToken])
+  is_iter = tdmGirIsIter(writer, kernel, tc)
+  g2 = f"tdm{tc}Group2" if is_iter else None
+  g3 = f"tdm{tc}Group3" if is_iter else None
+  return comp, g2, g3
+
+
+def tdm_load_region_issue(comp, mod, writer, tc, g2, g3, group1, h0, h1) -> None:
+  """Narrow dim1, load, restore dim1. The parity SGPR is already released."""
+  mod.add(comp.setTensorDim1(group1, h1, writer))
+  mod.add(comp.issueLoad(f"tdm{tc}Group0", f"tdm{tc}Group1", g2, g3))
+  mod.add(comp.setTensorDim1(group1, h0, writer))
+
+
+def tdmLoadRegionGir(writer, kernel, tP, memToken, region: int = 0, split_tmp=None, *,
+                     in_tail_loop) -> Module:
+  """One `tensor_load_to_lds` for one region, carrying the token GIR assigned to it.
+
+  No region loop and no descriptor mutation: the caller has already placed the descriptor via
+  `tdmRegionIncrementGir`, and `globalReadDo`'s internal load-advance-load would double-walk.
+  `memToken` is this region's buffer, so each region gets its own token. A multi-wave load of
+  region > 0 narrows dim1 with three SGPRs the caller allocated (`split_tmp`).
+
+  When the dim1 spans differ and the wave index is dead, the writer method brackets the parity
+  SGPR around the narrow and releases it before this issue. This function does not allocate.
+  """
+  tc = tP["tensorChar"]
+  comp, g2, g3 = tdm_load_region_open(writer, kernel, tP, memToken, in_tail_loop)
   if kernel["NumWaves"] > 1 and region:
     # A non-zero region has its own dim1 under multi-wave, so the load is bracketed: narrow to
     # H1, issue, restore H0.  The descriptor is loop-carried, so leaving it narrowed would
     # shrink every later load, region 0 included.
+    if split_tmp is None:
+      raise RuntimeError(
+          "tdmLoadRegionGir: the caller allocates the 3 split SGPRs (tdmSplitDim1Gir)")
+    if tdm_split_dim1_needs_wave_tmp(writer, kernel, tP):
+      raise RuntimeError(
+          "tdmLoadRegionGir: the writer allocates the parity SGPR around the narrow "
+          "(tdmSplitDim1ParityGir) and releases it before the load")
     mod = Module(f"GIR region {region} load {tc}")
-    with writer.allocTmpSgpr(3, tag="tdmSplitDim1Gir") as t:
-      h0, h1, hr = t.idx, t.idx + 1, t.idx + 2
-      group1 = tdmSplitDim1ForRegion(writer, mod, kernel, tP, hr, h0, h1)
-      mod.add(comp.setTensorDim1(group1, h1, writer))
-      mod.add(comp.issueLoad(f"tdm{tc}Group0", f"tdm{tc}Group1", g2, g3))
-      mod.add(comp.setTensorDim1(group1, h0, writer))
+    h0, h1, hr = split_tmp, split_tmp + 1, split_tmp + 2
+    group1 = tdmSplitDim1ForRegion(writer, mod, kernel, tP, hr, h0, h1)
+    tdm_load_region_issue(comp, mod, writer, tc, g2, g3, group1, h0, h1)
     return mod
   return comp.issueLoad(f"tdm{tc}Group0", f"tdm{tc}Group1", g2, g3)
 
 
-def tdmDescriptorEnableGir(writer, kernel, tP, enabled: bool) -> Module:
+def tdm_descriptor_enable_needs_tmp(writer, kernel, tP) -> bool:
+  """The range form materialises a wave index when it is not already live, or biases it."""
+  if not writer.isTdmWaveSeparated(kernel):
+    return False
+  members, ranges = writer.tdmFuseGroupOf(kernel, tP["tensorChar"])
+  if not members or ranges is None:
+    return False
+  tc = tP["tensorChar"]
+  first, _count = next((f, c) for _mi, f, c in ranges if members[_mi] == tc)
+  return not (writer.isTdmWaveIdxLive(kernel) and not first)
+
+
+def tdmDescriptorEnableGir(writer, kernel, tP, enabled: bool, wave_tmp=None) -> Module:
   """Set the descriptor `count` for the waves carrying `tP`: 0 NULLs the load, 1 leaves it valid.
 
   A fused group whose members own different region counts NULLs the short member on the steps it
@@ -349,12 +398,15 @@ def tdmDescriptorEnableGir(writer, kernel, tP, enabled: bool) -> Module:
     mod.add(SCmpLtU32(src0=sgpr("WaveIdx"), src1=count, comment=owns))
     mod.add(_select(True))
     return mod
-  with writer.allocTmpSgpr(1, tag="tdmDescriptorEnableGir_waveIdTmp") as tmp:
-    wid = writer._emitTdmWaveIdx(mod, kernel, tmp.idx)
-    if first or wid != tmp.idx:
-      mod.add(SSubU32(dst=sgpr(tmp.idx), src0=sgpr(wid), src1=first, comment=f"wId - {first}"))
-    mod.add(SCmpLtU32(src0=sgpr(tmp.idx), src1=count, comment=owns))
-    mod.add(_select(True))
+  if wave_tmp is None:
+    raise RuntimeError(
+        "tdmDescriptorEnableGir: the caller allocates the wave-index SGPR "
+        "(tdmDescriptorEnableGir_waveIdTmp)")
+  wid = writer._emitTdmWaveIdx(mod, kernel, wave_tmp)
+  if first or wid != wave_tmp:
+    mod.add(SSubU32(dst=sgpr(wave_tmp), src0=sgpr(wid), src1=first, comment=f"wId - {first}"))
+  mod.add(SCmpLtU32(src0=sgpr(wave_tmp), src1=count, comment=owns))
+  mod.add(_select(True))
   return mod
 
 
@@ -372,11 +424,11 @@ def tdmMaskShortMembers(writer, mod, kernel, tc: str, region: int, enabled: bool
   members, _ = writer.tdmFuseGroupOf(kernel, tc)
   for m in (members or ()):
     if _tdm_split.split_of(kernel, m)[0] <= region:
-      mod.add(tdmDescriptorEnableGir(writer, kernel, writer.tdmTpByChar(m), enabled))
+      mod.add(writer.tdmDescriptorEnableGir(kernel, writer.tdmTpByChar(m), enabled))
   return mod
 
 
-def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool) -> None:
+def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> None:
   """Move the folded K dim with the region step, for the members whose split cuts K.
 
   Tail folding measures the K extent from the descriptor's CURRENT base, so every move of that
@@ -391,39 +443,79 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool) -> None:
   # and move the two halves with a borrow.  The inverse on the way back closes the walk.  The
   # step comes FIRST because an MT split moves no K at all, and a set that owes no K move owes no
   # K field either.
-  with writer.allocTmpSgpr(3, tag="tdmRegionIncrementGir_tailFoldK") as t:
-    if not writer.tdmSplitUnrollRegionStep(mod, kernel, t.idx + 2, t.idx + 1, tc):
-      return
-    fields = tdmKDimField(kernel, tc, allowIterate=not kernel["ReuseAcrossPersistent"])
-    shift = writer.tailFoldStepShift(kernel)
-    if fields is None or shift is None:
-      # The region step is a BYTE count, so a K dim that counts dim1 rows or MatrixInstK groups
-      # has no conversion for it; `Solution.loopModelCarriesFoldedKRegionWalk` keeps the tail loop
-      # for exactly this shape.  Say so rather than walk the extent by a wrong unit.
-      raise RuntimeError(
-          f"tail folding: {tc}'s K dim does not step by its address increment, so a DU split's "
-          f"region walk has no K step to move it by")
-    dword = fields[0]
-    group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
-    lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
-    what = "region step (back)" if back else "region step"
-    mod.add(SLShiftLeftB32(dst=sgpr(t.idx), shiftHex=hex(shift), src=sgpr(t.idx + 2),
-                           comment="TailFolding: K dim %s << %u (low half)" % (what, shift)))
-    mod.add(SLShiftRightB32(dst=sgpr(t.idx + 1), shiftHex=hex(32 - shift), src=sgpr(t.idx + 2),
-                            comment="TailFolding: K dim %s << %u (high half)" % (what, shift)))
+  if fold_tmp is None:
+    raise RuntimeError(
+        "tdmRegionIncrementGir: the caller allocates the 3 K-dim SGPRs "
+        "(tdmRegionIncrementGir_tailFoldK)")
+  if not writer.tdmSplitUnrollRegionStep(mod, kernel, fold_tmp + 2, fold_tmp + 1, tc):
+    return
+  fields = tdmKDimField(kernel, tc, allowIterate=not kernel["ReuseAcrossPersistent"])
+  shift = writer.tailFoldStepShift(kernel)
+  if fields is None or shift is None:
+    # The region step is a BYTE count, so a K dim that counts dim1 rows or MatrixInstK groups
+    # has no conversion for it; `Solution.loopModelCarriesFoldedKRegionWalk` keeps the tail loop
+    # for exactly this shape.  Say so rather than walk the extent by a wrong unit.
+    raise RuntimeError(
+        f"tail folding: {tc}'s K dim does not step by its address increment, so a DU split's "
+        f"region walk has no K step to move it by")
+  dword = fields[0]
+  group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
+  lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
+  what = "region step (back)" if back else "region step"
+  mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp), shiftHex=hex(shift), src=sgpr(fold_tmp + 2),
+                         comment="TailFolding: K dim %s << %u (low half)" % (what, shift)))
+  mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=sgpr(fold_tmp + 2),
+                          comment="TailFolding: K dim %s << %u (high half)" % (what, shift)))
+  if back:
+    mod.add(SAddU32(dst=lo, src0=lo, src1=sgpr(fold_tmp),
+                    comment="TailFolding: K dim += region step (low half)"))
+    mod.add(SAddCU32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1),
+                     comment="TailFolding: K dim += region step (high half)"))
+  else:
+    mod.add(SSubU32(dst=lo, src0=lo, src1=sgpr(fold_tmp),
+                    comment="TailFolding: K dim -= region step (low half)"))
+    mod.add(SSubBU32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1),
+                     comment="TailFolding: K dim -= region step (high half)"))
+
+
+def tdm_region_increment_temp_count(kernel, tP) -> int:
+  """SGPRs the multi-wave address step holds. Released before the K-dim fold."""
+  tc = tP["tensorChar"]
+  if "MXS" in tc or kernel["ProblemType"]["Sparse"]:
+    return 0
+  return 2 if kernel["NumWaves"] > 1 else 0
+
+
+def tdm_region_address_step(writer, mod, kernel, tP, back: bool, inc_tmp):
+  """Add or subtract one region step. ``inc_tmp`` is the 2-SGPR base when multi-wave."""
+  tc = tP["tensorChar"]
+  g0 = f"tdm{tc}Group0"
+  if kernel["NumWaves"] > 1:
+    gIncIdx, scratchIdx = inc_tmp, inc_tmp + 1
+    ldsIncOp = writer._tdmSplitGroupInc(mod, kernel, gIncIdx, scratchIdx, tc)
     if back:
-      mod.add(SAddU32(dst=lo, src0=lo, src1=sgpr(t.idx),
-                      comment="TailFolding: K dim += region step (low half)"))
-      mod.add(SAddCU32(dst=hi, src0=hi, src1=sgpr(t.idx + 1),
-                       comment="TailFolding: K dim += region step (high half)"))
+      mod.add(SSubU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), ldsIncOp, f"tdm{tc} region -= lds"))
+      mod.add(SSubU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), sgpr(gIncIdx), f"tdm{tc} region -= glb"))
+      mod.add(SSubBU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region borrow"))
     else:
-      mod.add(SSubU32(dst=lo, src0=lo, src1=sgpr(t.idx),
-                      comment="TailFolding: K dim -= region step (low half)"))
-      mod.add(SSubBU32(dst=hi, src0=hi, src1=sgpr(t.idx + 1),
-                       comment="TailFolding: K dim -= region step (high half)"))
+      mod.add(SAddU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), ldsIncOp, f"tdm{tc} region += lds"))
+      mod.add(SAddU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), sgpr(gIncIdx), f"tdm{tc} region += glb"))
+      mod.add(SAddCU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region carry"))
+    return
+  lds = sgpr(f"tdm{tc}LdsSplitIncs")
+  glb = sgpr(f"tdm{tc}GlobalSplitIncs")
+  if back:
+    mod.add(SSubU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), lds, f"tdm{tc} region -= lds split"))
+    mod.add(SSubU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), glb, f"tdm{tc} region -= global split"))
+    mod.add(SSubBU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region borrow"))
+  else:
+    mod.add(SAddU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), lds, f"tdm{tc} region += lds split"))
+    mod.add(SAddU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), glb, f"tdm{tc} region += global split"))
+    mod.add(SAddCU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region carry"))
 
 
-def tdmRegionIncrementGir(writer, kernel, tP, back: bool = False) -> Module:
+def tdmRegionIncrementGir(writer, kernel, tP, back: bool = False, inc_tmp=None,
+                          fold_tmp=None) -> Module:
   """Move the TDM descriptor by one storage region; `back=True` for the inverse.
 
   The per-region step `globalReadDo` performs inline between its two loads, lifted out for GIR to
@@ -437,33 +529,20 @@ def tdmRegionIncrementGir(writer, kernel, tP, back: bool = False) -> Module:
   if "MXS" in tc or kernel["ProblemType"]["Sparse"]:
     raise NotImplementedError(
         f"tdmRegionIncrementGir({tc}): MX-scale / sparse region splits are out of scope (#106).")
-  g0 = f"tdm{tc}Group0"
   mod = Module(f"GIR region {'back' if back else 'fwd'} {tc}")
   if kernel["NumWaves"] > 1:
-    # Multi-wave increments are not persistent SGPRs: each parity moves its own member off one
-    # aliased descriptor, so both steps are per-tensor and recomputed by wave parity.  `back`
-    # recomputes and subtracts, since the temps do not survive the loads in between.
-    with writer.allocTmpSgpr(2, tag="tdmSplitIncGir") as incTmp:
-      gIncIdx, scratchIdx = incTmp.idx, incTmp.idx + 1
-      ldsIncOp = writer._tdmSplitGroupInc(mod, kernel, gIncIdx, scratchIdx, tc)
-      if back:
-        mod.add(SSubU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), ldsIncOp, f"tdm{tc} region -= lds"))
-        mod.add(SSubU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), sgpr(gIncIdx), f"tdm{tc} region -= glb"))
-        mod.add(SSubBU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region borrow"))
-      else:
-        mod.add(SAddU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), ldsIncOp, f"tdm{tc} region += lds"))
-        mod.add(SAddU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), sgpr(gIncIdx), f"tdm{tc} region += glb"))
-        mod.add(SAddCU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region carry"))
-    _tailFoldRegionKDim(writer, kernel, tP, mod, back)
+    # The 2 step SGPRs must be released before the K-dim fold allocates its own 3.
+    if inc_tmp is None:
+      raise RuntimeError(
+          "tdmRegionIncrementGir: the caller allocates the 2 step SGPRs (tdmSplitIncGir)")
+    tdm_region_address_step(writer, mod, kernel, tP, back, inc_tmp)
+    if kernel.get("_TailFolding", False):
+      # Released only after the step temps are gone. The writer method allocates these.
+      if fold_tmp is None:
+        raise RuntimeError(
+            "tdmRegionIncrementGir: the caller allocates the 3 K-dim SGPRs "
+            "(tdmRegionIncrementGir_tailFoldK)")
+      _tailFoldRegionKDim(writer, kernel, tP, mod, back, fold_tmp)
     return mod
-  lds = sgpr(f"tdm{tc}LdsSplitIncs")
-  glb = sgpr(f"tdm{tc}GlobalSplitIncs")
-  if back:
-    mod.add(SSubU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), lds, f"tdm{tc} region -= lds split"))
-    mod.add(SSubU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), glb, f"tdm{tc} region -= global split"))
-    mod.add(SSubBU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region borrow"))
-  else:
-    mod.add(SAddU32(sgpr(f"{g0}+1"), sgpr(f"{g0}+1"), lds, f"tdm{tc} region += lds split"))
-    mod.add(SAddU32(sgpr(f"{g0}+2"), sgpr(f"{g0}+2"), glb, f"tdm{tc} region += global split"))
-    mod.add(SAddCU32(sgpr(f"{g0}+3"), sgpr(f"{g0}+3"), 0, f"tdm{tc} region carry"))
+  tdm_region_address_step(writer, mod, kernel, tP, back, None)
   return mod
