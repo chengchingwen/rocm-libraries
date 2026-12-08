@@ -612,6 +612,11 @@ def prefetch_unit_tiles(theta, operand) -> int:
     return product(extent for _name, extent in prefetch_unit_modes(theta, operand))
 
 
+def register_unit_tiles(theta, operand) -> int:
+    """Physical tiles in the unit the REGISTER FILE indexes -- what `register_layout` lays out."""
+    return product(extent for _name, extent in register_unit_modes(theta, operand))
+
+
 def group_prefetch_unit_tiles(theta, operand) -> int:
     """Physical tiles in one group's prefetch unit.
 

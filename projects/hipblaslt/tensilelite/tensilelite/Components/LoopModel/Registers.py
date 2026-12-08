@@ -70,7 +70,9 @@ def operandValuPuVaVg(writer, kernel, tc, bpe, *, bpr, pack_a, pack_b) -> ValuAl
   side = _parentSide(kernel, tc)
   from .Theta import loopModelTheta
   theta, _depths = loopModelTheta(writer, kernel)
-  pu = _geometry.prefetch_unit_tiles(theta, theta.op(str(tc)))
+  # The unit the LAYOUT indexes; sizing the buffer from the narrower prefetch unit lets a read
+  # overrun its slot (`verify_dataflow.check_unit_index_fits_its_buffer`).
+  pu = _geometry.register_unit_tiles(theta, theta.op(str(tc)))
   vg = max(1, int(kernel["VgprGroup" + side]))
   iptName = "MIInputPerThread" + (tc if bpe is None else side)
   ipt = kernel[iptName]
