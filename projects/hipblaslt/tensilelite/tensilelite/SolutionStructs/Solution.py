@@ -1260,7 +1260,7 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
   return False
 
 
-def deriveLoopModelDepthUParameters(state, printRejectionReason):
+def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   """Apply Registers once LoopIters is known, then restore the scalar prefetch.
 
   Returns True when derivation must stop. The read-leaf gates and the LDS-ring
@@ -1283,6 +1283,26 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason):
     return True
   # HalfPLR was decided before the nest derived from it; this only undoes the raise.
   Solution.halfPlrRestoreGlobalPlr(state, stated_plr)
+  # A register ring one trip does not close gives one steady copy per phase, and the single
+  # no-load loop continues only one of them, so the last trips stay in the steady copies.
+  if (not state["SuppressNoLoadLoop"] and state["BufferLoad"]
+      and state["KernelLanguage"] == "Assembly" and state["PrefetchGlobalRead"] > 0
+      and state["GlobalSplitU"] in (1, -1)):
+    from ..Components.LocalRead import LocalReadMFMA
+    from ..Components.LoopModel.Theta import thetaFromState
+    from ..LoopModel.quantities import ring_trip_copies
+    spans = {
+        tc: LocalReadMFMA.getMxsTileSpanInfo(state, tc, tile01, asmCaps)
+        for tc, tile01 in (("MXSA", 0), ("MXSB", 1))
+        if state["ProblemType"]["MXBlock" + tc[-1]]
+    }
+    try:
+      theta, depths = thetaFromState(state, {"asmCaps": asmCaps}, mxsSpans=spans)
+    except (RuntimeError, ValueError) as error:
+      reject(state, printRejectionReason, str(error))
+      return True
+    if ring_trip_copies(theta, depths) > 1:
+      state["SuppressNoLoadLoop"] = True
   return False
 
 
@@ -4044,7 +4064,8 @@ class Solution(collections.abc.Mapping):
         state["SuppressNoLoadLoop"] = False
 
     # Stated VgprGroup/VgprAlloc force the no-load loop off only when the guard above allows it.
-    # This is the only assignment. Registers.calculate must not set the flag again.
+    # Registers.calculate must not set the flag. A derived ring that carries is decided once the
+    # dials are known, in deriveLoopModelDepthUParameters.
     _statedLoopModelRegisters = [
         name
         for side in ("A", "B")
@@ -5528,6 +5549,7 @@ class Solution(collections.abc.Mapping):
     resetLocalReadVectorWidthB = state["LocalReadVectorWidthB"]
     resetGlobalReadVectorWidthA = state["GlobalReadVectorWidthA"]
     resetGlobalReadVectorWidthB = state["GlobalReadVectorWidthB"]
+    resetSuppressNoLoadLoop = state["SuppressNoLoadLoop"]
     tuning = (state.get("SolutionIndex", -1) == -1)
 
     while True:
@@ -5538,6 +5560,7 @@ class Solution(collections.abc.Mapping):
       state["LocalReadVectorWidthB"] = resetLocalReadVectorWidthB
       state["GlobalReadVectorWidthA"] = resetGlobalReadVectorWidthA
       state["GlobalReadVectorWidthB"] =  resetGlobalReadVectorWidthB
+      state["SuppressNoLoadLoop"] = resetSuppressNoLoadLoop
       state["Valid"] = True
       ########################################
       # Initial DepthU
@@ -9232,7 +9255,7 @@ class Solution(collections.abc.Mapping):
         return
       state["ClusterLocalRead"] = 0
       state["PrefetchLocalRead"] = 0
-    if deriveLoopModelDepthUParameters(state, printRejectionReason):
+    if deriveLoopModelDepthUParameters(state, printRejectionReason, isaInfoMap[isa].asmCaps):
       return
     if not state["EnableMatrixInstruction"]:
       state["ClusterLocalRead"] = 0
