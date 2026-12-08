@@ -1137,6 +1137,12 @@ def solution_dials(kernel, shape):
                 item for item in rotation if item[0][:1] == "K"
             ) if level and level.startswith("K") and unpacked > 1 else ()
             ring = reduction_ring or (summation if reloads else enumerator)
+            if not reloads and not reduction_ring:
+                # VA is sized against `geometry.ring_axes` -- the varying modes the unit does
+                # not index.  The enumerator is the unit itself once the free axes are all
+                # degenerate, and buying buffers for it would ring on a single position.
+                unit_names = {name for name, _extent in unit_modes}
+                ring = tuple(item for item in ring if item[0] not in unit_names)
             rotation_regions = regions & {name for name, _extent in rotation}
             positions = max(
                 1,
