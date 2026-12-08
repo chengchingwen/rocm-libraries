@@ -913,10 +913,15 @@ def _expected_agent_facts(params):
     wr = list(params.get("TDMSplitWaveRegions", []) or []) + [0, 0]
     waveA = max(1, min(aMT, int(wr[0]) or aMT))
     waveB = max(1, min(bMT, int(wr[1]) or bMT))
+    # A cut is agent-relative once more than one agent executes the read.  Whether the tiles
+    # actually straddle is `ceil(free_tiles / split) % (VW * WG)`, which these params do not
+    # state -- with no MIWaveTile the layout takes its conservative arm, so this sweep pins
+    # that arm and the alignment term is exercised by the shape tests instead.
+    waves = max(1, int(params.get("NumWaves", 1) or 1))
     relative = set()
-    if waveA < aMT:
+    if waveA < aMT or (aMT > 1 and waves > 1):
         relative.update(("A", "MXSA"))
-    if waveB < bMT:
+    if waveB < bMT or (bMT > 1 and waves > 1):
         relative.update(("B", "MXSB"))
     spans = {n: int(v or 0) for n, v in (params.get("ReadAgentGroup", {}) or {}).items() if int(v or 0) > 1}
     return relative, spans
