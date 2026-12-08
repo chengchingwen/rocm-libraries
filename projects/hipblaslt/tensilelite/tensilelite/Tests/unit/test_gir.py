@@ -765,6 +765,81 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
     } <= set(contract.generations)
 
 
+def _wide_mi_kernel(mx_block, valloc_a, rotate):
+    """An MT128x160 fp8 KNMNM shape, with A on a whole ring (VA2) or one and a half (VA3).
+
+    The 1.5 ring is what unrolls the body: the half buffer only comes back round every third
+    trip, so the steady block is emitted three times.  VA2 keeps one block.
+    """
+    kernel = _kernel(_mxf8(mx_block), (16, 16, 128, 1, 1, 8, 10, 2, 2),
+                     2, 1, loopOrder(2, 3, 0, 0), 0, 0, 1)
+    kernel.update(WmmaInnerOrder=2, WmmaOuterOrder=3, WmmaFactorM=2, WmmaFactorN=2,
+                  TDMFuse=1, TDMInst=3, HalfPLR=0, _HalfPLR=0,
+                  PrefetchLocalReadA=2, PrefetchLocalReadB=1,
+                  ClusterLocalRead=0, ClusterLocalReadA=0, ClusterLocalReadB=0,
+                  LDSSegmentInterleave=1, LDSSegmentBRotate=rotate,
+                  VectorWidthA=8, VectorWidthB=1,
+                  VgprGroupA=1, VgprGroupB=1, VgprAllocA=valloc_a, VgprAllocB=2)
+    return kernel
+
+
+@pytest.mark.parametrize("mx_block,valloc_a,rotate,chain", [
+    (None, 3, 1, ["steady", "steady1", "steady2"]),
+    (32, 2, 0, []),
+    (32, 3, 0, ["steady", "steady1", "steady2"]),
+])
+def test_unrolled_body_gets_a_control_state_its_buffers_cannot_carry(
+        mx_block, valloc_a, rotate, chain):
+    """Three shapes that differ only in how far A's ring reaches, and the state that follows.
+
+    The buffer frames are back where they started every `ring` copies, so they cannot say whether
+    the header was ENTERED or WRAPPED to.  A body unrolled over several blocks therefore owns one
+    more generation, walking the copies one way; a body of one block owns none.  The guard is
+    separate and present either way.
+    """
+    from tensilelite.Lowering.gir.frame_contract import GUARD_UNDECIDED
+
+    prog = build_gir(adapter.params_to_theta(
+        kernel_to_params(_wide_mi_kernel(mx_block, valloc_a, rotate))))
+    assert set(prog.blocks) == {
+        "prologue", "prefetch_peel", "prefetch_skip", "prologue_join"} | set(chain or ["steady"])
+
+    plans = plan_program(prog)
+    anchors = {label: actions[0].action_id for label, actions in plans.items() if actions}
+    contract = build_contract(prog)
+    extra = {gen_id: fact for gen_id, fact in contract.generations.items()
+             if gen_id not in {gen.id for gen in prog.gens.values()}}
+    # The branch has two arms, so its guard rings over them plus `undecided`.
+    guards = [gen_id for gen_id, fact in extra.items() if fact.ring == 3]
+    assert len(guards) == 1
+    assert len(extra) == 1 + bool(chain)
+
+    edges = {(edge.src, edge.dst, edge.gen): (edge.value, edge.relative)
+             for edge in contract.edges}
+    required = {(need.src, need.dst, need.gen): tuple(need.values)
+                for need in contract.requires}
+    if chain:
+        chain_gen = next(gen_id for gen_id in extra if gen_id != guards[0])
+        assert (extra[chain_gen].ring, extra[chain_gen].entry, extra[chain_gen].advance) \
+            == (len(chain) + 1, 0, 0)
+        # Entering is state 0 and wrapping is state 1; the copies take the rest, in order.
+        walk = [("prologue_join", chain[0], 0, (0,))]
+        walk += [(source, chain[index + 1], index + 2, (0, 1) if index == 0 else (index + 1,))
+                 for index, source in enumerate(chain[:-1])]
+        walk.append((chain[-1], chain[0], 1, (len(chain),)))
+        assert {key for key in edges if key[2] == chain_gen} \
+            == {(anchors[src], anchors[dst], chain_gen) for src, dst, _v, _a in walk}
+        for source, destination, value, allowed in walk:
+            key = (anchors[source], anchors[destination], chain_gen)
+            assert edges[key] == (value, False)
+            assert required[key] == allowed
+
+    # `undecided` belongs to the branch's own arms and nowhere past them.
+    for (src, _dst, gen_id), values in required.items():
+        if gen_id == guards[0]:
+            assert (GUARD_UNDECIDED in values) == (src == anchors["prologue"])
+
+
 @pytest.mark.parametrize("vg,va,plr", [(1, 6, 4), (2, 12, 8)])
 def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr):
     """A 1.5-ring refills only slots whose old logical value has finished.
