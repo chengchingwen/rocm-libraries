@@ -66,6 +66,9 @@ class RegionLayout:
     span: dict = field(default_factory=dict)
     free_split: int = 1
     wave_span: int = 1
+    agents: int = 1                   #: waves executing one instruction; 1 is no agent variation
+    free_tiles: int = 0               #: free TILES the operand spans, MIWaveTile * MIWaveGroup
+    wave_granule: int = 0             #: tiles one wave group covers before it repeats, VW * WG
     #: The extra axes a WmmaFactor makes, a superset of `axes` -- every storage region is one
     #: value of such an axis, but a factor need not have storage behind it.  Empty means the
     #: two coincide, which is every kernel whose factors come from TDMSplit.
@@ -78,7 +81,24 @@ class RegionLayout:
 
     @property
     def wave_relative(self) -> bool:
-        return max(1, int(self.wave_span)) < max(1, int(self.free_split))
+        """Whether ONE instruction's region depends on the agent that executes it.
+
+        One wave group covers `VW * WG` tiles before it repeats, so a region holding a whole
+        number of those groups holds the same tiles for every agent.  A region that does not --
+        `ceil(free_tiles / free_split) % wave_granule != 0` -- cuts a group in half, and the
+        agents of one read then land on opposite sides of the boundary.  A wave confined to
+        fewer regions than exist is the same statement, so `wave_span < free_split` is kept:
+        never wrong, only too narrow.
+        """
+        if max(1, int(self.wave_span)) < max(1, int(self.free_split)):
+            return True
+        split = max(1, int(self.free_split))
+        if split <= 1 or max(1, int(self.agents)) <= 1:
+            return False
+        tiles, granule = int(self.free_tiles), int(self.wave_granule)
+        if tiles <= 0 or granule <= 0:
+            return True        # unmeasured: assume the cut aliases rather than miss a hazard
+        return (-(-tiles // split)) % granule != 0
 
     def index(self, coord) -> tuple:
         at = dict(coord)

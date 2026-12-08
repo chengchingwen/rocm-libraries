@@ -356,11 +356,20 @@ def _build_operands(configure_read, elem_bytes, frags, movements, kernel, matrix
     """Build tensor identities and placement paths."""
     def region_layout(parent):
         is_a = parent == "A"
+        side = 0 if is_a else 1
+        # The two tile counts `wave_relative` compares.  TILES, not rows: the instruction
+        # extent divides out of both sides of its modulo.
+        group = max(1, int((kernel.get("MIWaveGroup") or [1, 1])[side]))
+        tiles = max(1, int((kernel.get("MIWaveTile") or [1, 1])[side])) * group
+        width = max(1, int(kernel.get("VectorWidth" + parent, 1) or 1))
         return RegionLayout(
             axes=nest.aRegions if is_a else nest.bRegions,
             span=(nest.regionSpan or {}).get(parent, {}),
             free_split=max(1, splits.aMT if is_a else splits.bMT),
             wave_span=splits.waveRegionsA if is_a else splits.waveRegionsB,
+            agents=max(1, int(kernel.get("NumWaves", 1) or 1)),
+            free_tiles=tiles,
+            wave_granule=width * group,
             factor_axes=(nest.factorAxes or {}).get(parent, ()))
 
     def input_operand(name, free_mode, direct, copy_width, parent):
