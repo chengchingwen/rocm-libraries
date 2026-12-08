@@ -163,11 +163,40 @@ def derive_edge_flags(prog) -> dict:
     return semantics
 
 
+def _spent_before_latch(edge_semantics: Mapping, gen, source, header) -> int:
+    """Advance this gen already made on the way from `header` to `source`.
+
+    The projection states a trip ONCE, on the body that closes the loop; the bodies between the
+    header and it each state their own step as well.  Those steps are spent before the closing
+    edge is taken, so what it still owes is the trip less them.  Derived from the edge set and
+    the latch flags, both of which `derive_edge_flags` reads off the CFG.
+    """
+    forward = {}
+    for (src, dst), meaning in edge_semantics.items():
+        if not meaning.latch:
+            forward.setdefault(src, []).append(dst)
+    spent, seen = {header: 0}, [header]
+    while seen:
+        label = seen.pop()
+        for dst in forward.get(label, ()):
+            if dst in spent:
+                continue
+            bind = edge_semantics[(label, dst)].phase_bind.get(gen)
+            if not isinstance(bind, Relative):
+                continue
+            spent[dst] = spent[label] + int(bind.delta)
+            seen.append(dst)
+    return spent.get(source, 0)
+
+
 def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
     """Pure: EdgeSemantics × gens → complete per-Gen EdgeAttr per edge.
 
     A bind is keyed by the ``Gen`` it moves.  An absent bind is ``Identity``;
     any other bind type is a structural error, never a silent identity.
+
+    A latch's advance is reduced by what its loop already spent, so one trip round the cycle is
+    the trip the projection stated -- and on a ring of that many positions, the identity.
     """
     out = {}
     for edge, semantics in edge_semantics.items():
@@ -185,7 +214,11 @@ def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
             elif isinstance(bind, Absolute):
                 transfers[gen] = Assign(int(bind.expr))
             elif isinstance(bind, Relative):
-                transfers[gen] = Advance(int(bind.delta))
+                delta = int(bind.delta)
+                if semantics.latch:
+                    delta -= _spent_before_latch(
+                        edge_semantics, gen, edge[0], edge[1])
+                transfers[gen] = Advance(delta)
             else:
                 raise TypeError(
                     f"{edge}: unknown phase bind {type(bind).__name__}"
