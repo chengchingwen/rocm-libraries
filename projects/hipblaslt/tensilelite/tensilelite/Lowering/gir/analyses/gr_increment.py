@@ -17,6 +17,7 @@ from ..nodes import (
     peel_unit_skew,
     reference_origin,
     RelativePhase,
+    successor_labels,
 )
 from ..nodes import copy_unit, Region, PendingMark, EARLIEST
 from .value_placement import RequiredValue, ValuePlacementSolver
@@ -26,6 +27,35 @@ from .swap_regions import _unemitted_edges
 # IMPORTED, not re-derived: a second reading of how many regions a movement has is exactly
 # how this analysis and the walk that produces the copies would drift apart.
 from .region_increment import _n_movements, _canonical_unit, walk_ref
+
+
+def _edge_chunks(prog, src, dst):
+    """Chunks one CFG edge advances, or None when it carries no advance."""
+    attrs = prog.edge_attrs.get((src, dst))
+    deltas = [transfer.delta for transfer in getattr(attrs, "transfers", {}).values()
+              if isinstance(transfer, Advance)]
+    return max(deltas) if deltas else None
+
+
+def _trip_chunks(prog, be, back_set):
+    """Chunks ONE trip of this loop covers -- the whole cycle, not its closing edge.
+
+    Every edge states only its own advance, so a trip split across several blocks spends it a
+    piece at a time; reading the back edge alone is the trip only while the loop is one block.
+    """
+    offset, frontier = {be.header: 0}, [be.header]
+    while frontier:
+        label = frontier.pop()
+        for succ in successor_labels(prog.blocks[label]):
+            if succ not in prog.blocks or (label, succ) in back_set or succ in offset:
+                continue
+            step = _edge_chunks(prog, label, succ)
+            if step is None:
+                continue
+            offset[succ] = offset[label] + step
+            frontier.append(succ)
+    closing = _edge_chunks(prog, be.src, be.header)
+    return offset.get(be.src, 0) + (1 if closing is None else closing)
 
 
 def _copy_of(inst, prog):
@@ -153,21 +183,8 @@ class GrIncrementRegions(Analysis):
 
         accesses = {lab: [RequiredValue(lab, inst, chunk) for inst, chunk in reqs.get(lab, ())]
                     for lab in prog.blocks}
-        adv_of = {
-            be.src: max(
-                (
-                    transfer.delta
-                    for transfer in prog.edge_attrs.get(
-                        (be.src, be.header),
-                        (),
-                    ).transfers.values()
-                    if isinstance(transfer, Advance)
-                ),
-                default=1,
-            )
-            for be in back
-        }
         back_set = {(be.src, be.header) for be in back}
+        adv_of = {be.src: _trip_chunks(prog, be, back_set) for be in back}
 
         def delta(a, b):
             # Requirements are ABSOLUTE chunks, so forward edges need no re-framing.  The back edge
