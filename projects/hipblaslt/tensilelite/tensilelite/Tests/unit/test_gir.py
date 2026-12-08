@@ -7,7 +7,10 @@ region increment), the frame contract, and the dataflow checker.  The theta
 each test starts from is a means; `test_loopmodel.py` owns what the model derives.
 """
 
+import collections
+import hashlib
 import inspect
+import json
 import pytest
 from test_halfplr_streamk_rejects import _gp_gfx1250  # noqa: F401
 from test_loopmodel import BF16_NT_KMN, calculate_registers, mi_inputs, theta
@@ -838,6 +841,327 @@ def test_unrolled_body_gets_a_control_state_its_buffers_cannot_carry(
     for (src, _dst, gen_id), values in required.items():
         if gen_id == guards[0]:
             assert (GUARD_UNDECIDED in values) == (src == anchors["prologue"])
+
+
+def _canon(value):
+    """JSON-able form of an emit payload: dicts sorted, anything else by value or by name."""
+    if isinstance(value, dict):
+        return {str(k): _canon(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canon(item) for item in value]
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    return str(value)
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def wide_mi_facts(mx_block, valloc_a, rotate):
+    """Everything the model settles for one kernel, as the two layers below it receive it.
+
+    `plan` is a digest per block of the ORDERED emit payloads -- the pure half of GIR -> rocisa,
+    so it moves whenever an instruction, its operand or its offset would.  `accesses`, `edges` and
+    `requires` are the whole frame contract, the other thing a kernel is built from.  Between them
+    an unintended model change cannot reach the assembly without one of these moving first.
+    """
+    from tensilelite.LoopModel.quantities import BufferDepths
+
+    theta = adapter.params_to_theta(
+        kernel_to_params(_wide_mi_kernel(mx_block, valloc_a, rotate)))
+    prog = build_gir(theta)
+    depths = BufferDepths(theta)
+    plans = plan_program(prog)
+    contract = build_contract(prog)
+    anchors = {label: actions[0].action_id for label, actions in plans.items() if actions}
+    block_of = {action: label for label, action in anchors.items()}
+    return {
+        "dials": {
+            operand.name: {
+                "lds": quantities.lds_buffers(theta, operand),
+                "va": {str(group): depth
+                       for group, depth in sorted(depths.groups_of(operand.name).items())},
+                "distance": quantities.selected_distance(theta, operand),
+                "ring_positions": quantities.ring_positions(theta, operand),
+                "free_tiles": quantities.resident_free_tiles(theta, operand),
+            }
+            for operand in theta.operands if not operand.is_output
+        },
+        "copies": quantities.ring_trip_copies(theta, depths),
+        "blocks": list(prog.blocks),
+        "kinds": {label: dict(collections.Counter(action.kind for action in actions))
+                  for label, actions in plans.items()},
+        "generations": {gen.id: [gen.ring, gen.entry, gen.advance]
+                        for gen in contract.generations.values()},
+        "plan": {label: [len(actions),
+                         _digest([[action.kind, _canon(action.at)] for action in actions])]
+                 for label, actions in plans.items()},
+        "accesses": [len(contract.accesses),
+                     _digest(sorted(
+                         [access.action, access.is_write, access.operand, access.ring,
+                          access.gen, access.gdelta, access.absolute, access.cross_agent]
+                         for access in contract.accesses))],
+        "edges": sorted([block_of.get(edge.src, edge.src), block_of.get(edge.dst, edge.dst),
+                         edge.gen, edge.value, edge.relative] for edge in contract.edges),
+        "requires": sorted([block_of.get(need.src, need.src), block_of.get(need.dst, need.dst),
+                            need.gen, list(need.values)] for need in contract.requires),
+    }
+
+_WIDE_MI_SHAPES = {
+    "plain_half_ring": dict(mx_block=None, valloc_a=3, rotate=1),
+    "mx_whole_ring": dict(mx_block=32, valloc_a=2, rotate=0),
+    "mx_half_ring": dict(mx_block=32, valloc_a=3, rotate=0),
+}
+
+
+#: Regenerate by printing `wide_mi_facts(**_WIDE_MI_SHAPES[name])`; every entry is derived.
+_WIDE_MI_FACTS = {
+    "plain_half_ring": {
+        "dials":
+            {'A': {'distance': 8,
+                   'free_tiles': 8,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 3}},
+             'B': {'distance': 5,
+                   'free_tiles': 10,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 2}}},
+        "copies": 3,
+        "blocks":
+            ['prologue',
+             'steady',
+             'steady1',
+             'steady2',
+             'prefetch_peel',
+             'prefetch_skip',
+             'prologue_join'],
+        "kinds":
+            {'prefetch_peel': {'tensor_load': 2},
+             'prefetch_skip': {'guard_anchor': 1},
+             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue_join': {'ds_load': 13, 'gr_inc': 2, 'swap': 2},
+             'steady': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160},
+             'steady1': {'ds_load': 36,
+                         'gr_inc': 2,
+                         'swap': 4,
+                         'tensor_load': 2,
+                         'wmma': 160},
+             'steady2': {'ds_load': 36,
+                         'gr_inc': 2,
+                         'swap': 4,
+                         'tensor_load': 2,
+                         'wmma': 160}},
+        "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [3, 0, 0], 3: [4, 0, 0]},
+        "plan":
+            {'prefetch_peel': [2, 'de880a38b974'],
+             'prefetch_skip': [1, '36af1e7852c0'],
+             'prologue': [6, '4938ba635ff7'],
+             'prologue_join': [17, 'b260c580ecbc'],
+             'steady': [204, 'f9a679a13089'],
+             'steady1': [204, '5abb3ff37dcc'],
+             'steady2': [204, '6e683db7a08e']},
+        "accesses": [131, 'd15b1d5cfb27'],
+        "edges":
+            [['prologue', 'prefetch_peel', 2, 2, False],
+             ['prologue', 'prefetch_skip', 2, 1, False],
+             ['prologue_join', 'steady', 0, 0, False],
+             ['prologue_join', 'steady', 1, 0, False],
+             ['prologue_join', 'steady', 3, 0, False],
+             ['steady', 'steady1', 0, 1, True],
+             ['steady', 'steady1', 1, 1, True],
+             ['steady', 'steady1', 3, 2, False],
+             ['steady1', 'steady2', 0, 1, True],
+             ['steady1', 'steady2', 1, 1, True],
+             ['steady1', 'steady2', 3, 3, False],
+             ['steady2', 'steady', 0, 1, True],
+             ['steady2', 'steady', 1, 1, True],
+             ['steady2', 'steady', 3, 1, False]],
+        "requires":
+            [['prefetch_peel', 'prologue_join', 2, [2]],
+             ['prologue', 'prefetch_peel', 2, [0, 2]],
+             ['prologue', 'prefetch_skip', 2, [0, 1]],
+             ['prologue_join', 'steady', 2, [2]],
+             ['prologue_join', 'steady', 3, [0]],
+             ['steady', 'steady1', 2, [2]],
+             ['steady', 'steady1', 3, [0, 1]],
+             ['steady1', 'steady2', 2, [2]],
+             ['steady1', 'steady2', 3, [2]],
+             ['steady2', 'steady', 3, [3]]],
+    },
+    "mx_whole_ring": {
+        "dials":
+            {'A': {'distance': 8,
+                   'free_tiles': 8,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 2}},
+             'B': {'distance': 5,
+                   'free_tiles': 10,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 2}},
+             'MXSA': {'distance': 8,
+                      'free_tiles': 8,
+                      'lds': 2,
+                      'ring_positions': 4,
+                      'va': {'g0': 2}},
+             'MXSB': {'distance': 5,
+                      'free_tiles': 10,
+                      'lds': 2,
+                      'ring_positions': 4,
+                      'va': {'g0': 2}}},
+        "copies": 1,
+        "blocks": ['prologue', 'steady', 'prefetch_peel', 'prefetch_skip', 'prologue_join'],
+        "kinds":
+            {'prefetch_peel': {'tensor_load': 2},
+             'prefetch_skip': {'guard_anchor': 1},
+             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue_join': {'ds_load': 26, 'gr_inc': 2, 'swap': 2},
+             'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160}},
+        "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0]},
+        "plan":
+            {'prefetch_peel': [2, 'f6642e2b9b3e'],
+             'prefetch_skip': [1, '36af1e7852c0'],
+             'prologue': [6, 'd02dec85ae5e'],
+             'prologue_join': [30, '76a95c733238'],
+             'steady': [242, '17127ea347a5']},
+        "accesses": [110, 'b4ca9788e6a8'],
+        "edges":
+            [['prologue', 'prefetch_peel', 4, 2, False],
+             ['prologue', 'prefetch_skip', 4, 1, False],
+             ['prologue_join', 'steady', 0, 0, False],
+             ['prologue_join', 'steady', 1, 0, False],
+             ['prologue_join', 'steady', 2, 0, False],
+             ['prologue_join', 'steady', 3, 0, False],
+             ['steady', 'steady', 0, 1, True],
+             ['steady', 'steady', 1, 1, True],
+             ['steady', 'steady', 2, 1, True],
+             ['steady', 'steady', 3, 1, True]],
+        "requires":
+            [['prefetch_peel', 'prologue_join', 4, [2]],
+             ['prefetch_skip', 'prologue_join', 4, [1]],
+             ['prologue', 'prefetch_peel', 4, [0, 2]],
+             ['prologue', 'prefetch_skip', 4, [0, 1]],
+             ['steady', 'steady', 4, [2]]],
+    },
+    "mx_half_ring": {
+        "dials":
+            {'A': {'distance': 8,
+                   'free_tiles': 8,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 3}},
+             'B': {'distance': 5,
+                   'free_tiles': 10,
+                   'lds': 2,
+                   'ring_positions': 4,
+                   'va': {'g0': 2}},
+             'MXSA': {'distance': 8,
+                      'free_tiles': 8,
+                      'lds': 2,
+                      'ring_positions': 4,
+                      'va': {'g0': 3}},
+             'MXSB': {'distance': 5,
+                      'free_tiles': 10,
+                      'lds': 2,
+                      'ring_positions': 4,
+                      'va': {'g0': 2}}},
+        "copies": 3,
+        "blocks":
+            ['prologue',
+             'steady',
+             'steady1',
+             'steady2',
+             'prefetch_peel',
+             'prefetch_skip',
+             'prologue_join'],
+        "kinds":
+            {'prefetch_peel': {'tensor_load': 2},
+             'prefetch_skip': {'guard_anchor': 1},
+             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue_join': {'ds_load': 26, 'gr_inc': 2, 'swap': 2},
+             'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
+             'steady1': {'ds_load': 72,
+                         'gr_inc': 2,
+                         'swap': 6,
+                         'tensor_load': 2,
+                         'wmma': 160},
+             'steady2': {'ds_load': 72,
+                         'gr_inc': 2,
+                         'swap': 6,
+                         'tensor_load': 2,
+                         'wmma': 160}},
+        "generations":
+            {0: [2, 0, 1],
+             1: [2, 0, 1],
+             2: [2, 0, 1],
+             3: [2, 0, 1],
+             4: [3, 0, 0],
+             5: [4, 0, 0]},
+        "plan":
+            {'prefetch_peel': [2, 'f6642e2b9b3e'],
+             'prefetch_skip': [1, '36af1e7852c0'],
+             'prologue': [6, 'd02dec85ae5e'],
+             'prologue_join': [30, '76a95c733238'],
+             'steady': [242, 'e6a0ce830f0b'],
+             'steady1': [242, '9be6f4c445ff'],
+             'steady2': [242, 'a13b36264560']},
+        "accesses": [262, 'f1c3009e74e7'],
+        "edges":
+            [['prologue', 'prefetch_peel', 4, 2, False],
+             ['prologue', 'prefetch_skip', 4, 1, False],
+             ['prologue_join', 'steady', 0, 0, False],
+             ['prologue_join', 'steady', 1, 0, False],
+             ['prologue_join', 'steady', 2, 0, False],
+             ['prologue_join', 'steady', 3, 0, False],
+             ['prologue_join', 'steady', 5, 0, False],
+             ['steady', 'steady1', 0, 1, True],
+             ['steady', 'steady1', 1, 1, True],
+             ['steady', 'steady1', 2, 1, True],
+             ['steady', 'steady1', 3, 1, True],
+             ['steady', 'steady1', 5, 2, False],
+             ['steady1', 'steady2', 0, 1, True],
+             ['steady1', 'steady2', 1, 1, True],
+             ['steady1', 'steady2', 2, 1, True],
+             ['steady1', 'steady2', 3, 1, True],
+             ['steady1', 'steady2', 5, 3, False],
+             ['steady2', 'steady', 0, 1, True],
+             ['steady2', 'steady', 1, 1, True],
+             ['steady2', 'steady', 2, 1, True],
+             ['steady2', 'steady', 3, 1, True],
+             ['steady2', 'steady', 5, 1, False]],
+        "requires":
+            [['prefetch_peel', 'prologue_join', 4, [2]],
+             ['prologue', 'prefetch_peel', 4, [0, 2]],
+             ['prologue', 'prefetch_skip', 4, [0, 1]],
+             ['prologue_join', 'steady', 4, [2]],
+             ['prologue_join', 'steady', 5, [0]],
+             ['steady', 'steady1', 4, [2]],
+             ['steady', 'steady1', 5, [0, 1]],
+             ['steady1', 'steady2', 4, [2]],
+             ['steady1', 'steady2', 5, [2]],
+             ['steady2', 'steady', 5, [3]]],
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(_WIDE_MI_SHAPES))
+def test_wide_mi_shape_derives_the_same_model_facts(name):
+    """Characterise one shape end to end, so a model change cannot reach the assembly unseen.
+
+    The named facts say WHAT moved -- a dial, the copy count, a block, an instruction count, a
+    generation, the contract.  The two digests cover what no reasonable list could: every emit
+    payload in block order, and every shared access.  Deterministic across runs, so a difference
+    is a real one.
+    """
+    facts = wide_mi_facts(**_WIDE_MI_SHAPES[name])
+    expected = _WIDE_MI_FACTS[name]
+    assert set(facts) == set(expected)
+    for key in expected:
+        assert facts[key] == expected[key], key
 
 
 @pytest.mark.parametrize("vg,va,plr", [(1, 6, 4), (2, 12, 8)])
