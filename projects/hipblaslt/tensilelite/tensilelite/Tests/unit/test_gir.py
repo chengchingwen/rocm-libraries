@@ -742,12 +742,24 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
         assert incoming
         assert all(edge.value == 1 for edge in incoming)
 
-    # The real CFG and EdgeAttr transitions are the one-way chain contract;
-    # no synthetic steady-copy generation is invented.
-    assert not any(
-        generation.ring == 4
-        for generation in contract.generations.values()
-    )
+    # The chain's own control state: a one-way walk over the copies that keeps the one-time entry
+    # into the header apart from the header reached by wrapping.  The buffer frames cannot say it
+    # -- they are back where they started every two copies -- so the finite frame graph would
+    # alias the two, and a fence that has to tell them apart has no state to name.
+    chain = [gen for gen, fact in contract.generations.items()
+             if (fact.ring, fact.entry, fact.advance) == (4, 0, 0)]
+    assert len(chain) == 1
+    assert chain[0] not in {gen.id for gen in prog.gens.values()}
+    required = {(need.dst, need.src, need.gen): need.values for need in contract.requires}
+    for (source, destination), value, allowed in (
+            (("steady", "steady1"), 2, (0, 1)),
+            (("steady1", "steady2"), 3, (2,)),
+            (("steady2", "steady"), 1, (3,))):
+        assert any(edge.value == value and not edge.relative
+                   for edge in contract.edges
+                   if edge.gen == chain[0] and edge.src == anchors[source]
+                   and edge.dst == anchors[destination])
+        assert required[(anchors[destination], anchors[source], chain[0])] == allowed
     assert {
         gen.id for gen in prog.gens.values()
     } <= set(contract.generations)
@@ -1545,8 +1557,9 @@ def test_frame_contract_keeps_three_folded_main_loop_exit_frames():
     assert required[(anchors["drain1"], anchors["prologue_join"], guard_gen)] == (0, 1)
     assert required[(anchors["steady"], anchors["prologue_join"], guard_gen)] == (0, 2)
     assert required[(anchors["drain0"], anchors["prologue_join"], guard_gen)] == (0, 3)
-    assert required[(anchors["steady"], anchors["steady"], guard_gen)] == (0, 2)
-    assert required[(anchors["drain0"], anchors["steady"], guard_gen)] == (0, 2)
+    # Past the branch `undecided` is not a state the program can be in, so these do not admit it.
+    assert required[(anchors["steady"], anchors["steady"], guard_gen)] == (2,)
+    assert required[(anchors["drain0"], anchors["steady"], guard_gen)] == (2,)
 
 
 def test_lds_read_folds_on_the_read_stride(_gp_gfx1250, gfx1250_iim, assembler):
