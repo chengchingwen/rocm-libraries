@@ -30,7 +30,7 @@ from ..nodes import (
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors
-from ..edge_state import Advance
+from ..edge_state import trip_advance
 
 
 # The pointer value the scaffold establishes before the kernel body runs: both the TDM descriptor
@@ -132,7 +132,7 @@ def _unemitted_edges(prog, headers=None):
 
 
 def _edge_delta(prog, src, dst, back_pairs, unit):
-    """Pointer-generation delta from roles, with latch advance from EdgeAttr."""
+    """Pointer-generation delta from roles, with the loop's trip advance from EdgeAttr."""
     if (
         is_prologue_role(prog.blocks[src].block_role.kind)
         and prog.blocks[dst].block_role.kind is BlockRoleKind.DRAIN
@@ -144,19 +144,13 @@ def _edge_delta(prog, src, dst, back_pairs, unit):
     )
     if (src, dst) not in back_pairs:
         return delta
-    attrs = prog.edge_attrs.get((src, dst))
+    # The chunk indices already count what the unrolled bodies spent, so what the back edge owes
+    # is the WHOLE trip -- the latch's own delta is what is left after them, and adding that
+    # instead subtracts the spent copies twice.
     members = set(unit) if isinstance(unit, tuple) else {unit}
-    advance = max(
-        (
-            transfer.delta
-            for (operand, _region), gen in prog.gens.items()
-            if operand in members
-            for transfer in (attrs.get(gen),)
-            if isinstance(transfer, Advance)
-        ),
-        default=1,
-    )
-    return delta + int(advance)
+    gens = {int(gen.id) for (operand, _region), gen in prog.gens.items()
+            if operand in members}
+    return delta + trip_advance(prog, src, dst, gens)
 
 
 class SwapRegions(Analysis):

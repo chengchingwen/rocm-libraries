@@ -189,6 +189,25 @@ def _spent_before_latch(edge_semantics: Mapping, gen, source, header) -> int:
     return spent.get(source, 0)
 
 
+def trip_advance(prog, source, header, gens=None) -> int:
+    """How far ONE trip of this loop advances -- the whole cycle, not just its closing edge.
+
+    The latch states what it still OWES, the bodies before it having spent the rest, so anything
+    re-framing a value across the back edge owes the sum of the two.  Reading the latch alone is
+    the trip only while the loop is one block.
+    """
+    attrs = prog.edge_attrs.get((source, header))
+    owed = getattr(attrs, "transfers", {})
+    totals = [
+        int(transfer.delta) + _spent_before_latch(
+            prog.edge_semantics, gen, source, header)
+        for gen, transfer in owed.items()
+        if isinstance(transfer, Advance)
+        and (gens is None or int(gen.id) in gens)
+    ]
+    return max(totals) if totals else 1
+
+
 def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
     """Pure: EdgeSemantics × gens → complete per-Gen EdgeAttr per edge.
 

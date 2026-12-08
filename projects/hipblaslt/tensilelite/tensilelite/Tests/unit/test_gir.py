@@ -768,6 +768,50 @@ def test_three_copy_frame_contract_has_backedge_incoming_and_guard_requirements(
     } <= set(contract.generations)
 
 
+def _ring3_chain_kernel(valloc_a, valloc_b):
+    """A TN bf16 MT384x192 shape: an LDS ring of three, and a body unrolled into three copies.
+
+    The pair is what discriminates.  The copies spend two of the ring's three positions before the
+    back edge, and 2 is not 0 modulo 3, so a back edge re-framed by anything but the WHOLE trip
+    lands on the wrong buffer.  At ring 2 the same mistake is invisible: 2 is 0 modulo 2.
+    """
+    kernel = _kernel({"ProblemType": {**_BASE["ProblemType"],
+                                      "TransposeA": True, "TransposeB": False}},
+                     _mi("bf16", (6, 12), (4, 1)), 2, 1, loopOrder(1, 2, 0, 0), 0, 0, 2)
+    kernel.update(WmmaInnerOrder=1, WmmaOuterOrder=2, TDMInst=3, NumLdsBlk=3,
+                  PrefetchLocalReadA=1, PrefetchLocalReadB=2,
+                  ClusterLocalRead=0, ClusterLocalReadA=0, ClusterLocalReadB=0,
+                  VectorWidthA=2, VectorWidthB=4,
+                  VgprGroupA=1, VgprGroupB=1, VgprAllocA=valloc_a, VgprAllocB=valloc_b)
+    return kernel
+
+
+def test_unrolled_chain_rotates_each_read_pointer_once_per_copy():
+    """One swap per copy, so one trip of the chain walks the ring exactly once round.
+
+    The copy blocks carry their own position, so what the back edge owes is the whole trip; the
+    latch states only what is LEFT after them, and adding that instead charges the copies twice
+    and leaves the solver to repay the difference with a second swap in the last copy.
+    """
+    from tensilelite.Lowering.gir.nodes import Mark
+
+    prog = build_gir(adapter.params_to_theta(kernel_to_params(_ring3_chain_kernel(3, 2))))
+    copies = ["steady", "steady1", "steady2"]
+    assert set(copies) <= set(prog.blocks)
+    assert {gen.ring for gen in prog.gens.values()} == {len(copies)}
+
+    swaps = {}
+    for label, block in prog.blocks.items():
+        for inst in block.body:
+            if isinstance(inst, Mark) and inst.kind == "swap" \
+                    and inst.at.get("hop") == "ds_load":
+                swaps.setdefault(label, []).append(
+                    (inst.at.get("operand"), int(inst.at["steps"])))
+    assert set(swaps) == set(copies)
+    for label in copies:
+        assert sorted(swaps[label]) == [(("A",), 1), (("B",), 1)], label
+
+
 def _wide_mi_kernel(mx_block, valloc_a, rotate):
     """An MT128x160 fp8 KNMNM shape, with A on a whole ring (VA2) or one and a half (VA3).
 
