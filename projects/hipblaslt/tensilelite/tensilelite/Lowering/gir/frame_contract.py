@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from .analysis import AnalysisManager
 from .analyses.lds_buffers import LdsBufferIds
-from .analyses.cfg import predecessors, reachable, successors
+from .analyses.cfg import BackEdges, predecessors, reachable, successors
 from .analyses.trip_domains import TripDomains
 from .edge_state import Advance, Assign
 from .emit_plan import plan_program
@@ -319,6 +319,24 @@ def _edges_of(prog, plans, live):
 GUARD_UNDECIDED = 0
 
 
+def _reachable_without(prog, blocked):
+    """Blocks some execution reaches from the entry without running `blocked`.
+
+    Every block, when the program names no entry: without one nothing is proven unreachable.
+    """
+    if prog.entry not in prog.blocks:
+        return set(prog.blocks)
+    succ = successors(prog)
+    seen, stack = set(), [prog.entry]
+    while stack:
+        label = stack.pop()
+        if label in seen or label == blocked:
+            continue
+        seen.add(label)
+        stack.extend(succ.get(label, ()))
+    return seen
+
+
 def _guards_of(prog, plans, domains, first_free_gen):
     """Guard generations for the branches whose ARM CHOICE some later edge can refuse.
 
@@ -368,15 +386,81 @@ def _guards_of(prog, plans, domains, first_free_gen):
                     requires.append(Requires(
                         int(destination), int(source), gen_id,
                         (GUARD_UNDECIDED, index)))
+        # `undecided` says the branch has not run yet, so a source reachable only THROUGH it
+        # cannot be in that state; only one reachable around it keeps the value.
+        bypass = _reachable_without(prog, label)
         for src, dst, edge in refusers:
             allowed = tuple(sorted(
-                [GUARD_UNDECIDED] + [i for i, (_t, d) in enumerate(arms, start=1) if d & edge]))
+                ([GUARD_UNDECIDED] if src in bypass else [])
+                + [i for i, (_t, d) in enumerate(arms, start=1) if d & edge]))
             for source in _anchor_actions(prog, plans, src, False):
                 for destination in _anchor_actions(prog, plans, dst, True):
                     requires.append(Requires(int(destination), int(source), gen_id, allowed))
     guard_gens = {gen_id: Generation(gen_id, len(arms) + 1, GUARD_UNDECIDED, 0)
                   for gen_id, arms in generations.values()}
     return guard_gens, incomings, requires
+
+
+def _one_way_cycle(prog):
+    """The loop's block cycle, when the CFG makes it a straight line, header first.
+
+    Read off the BRANCHING alone: a step is the only way out of its source and the only way into
+    its destination, and the walk closes on the header.  Nothing asks what a block CONTAINS, so
+    two blocks that merely resemble each other are still two states, and a body that branches
+    part-way is not a chain -- its state space is not the one below.
+    """
+    back = AnalysisManager().get(BackEdges(), prog)
+    preds = predecessors(prog)
+    for edge in back:
+        header, latch = edge.header, edge.src
+        if header not in prog.blocks or latch not in prog.blocks:
+            continue
+        chain, label = [header], header
+        while label != latch:
+            out = [succ for succ in successor_labels(prog.blocks[label]) if succ in prog.blocks]
+            if len(out) != 1 or out[0] in chain or len(preds.get(out[0], ())) != 1:
+                chain = []
+                break
+            chain.append(out[0])
+            label = out[0]
+        if len(chain) > 1 and header in successor_labels(prog.blocks[latch]):
+            return chain
+    return []
+
+
+def _steady_copy_guard(prog, plans, gen_id):
+    """One-way control state for an unrolled copy chain.
+
+    State 0 is the ONE-TIME entry into the header; state 1 is the header reached by wrapping.
+    The frame graph is finite, so without that distinction those two are one node, and a fence
+    that has to tell them apart is placed against a state space missing a state.
+    """
+    chain = _one_way_cycle(prog)
+    if len(chain) <= 1:
+        return {}, [], []
+
+    incomings, requires = [], []
+    preds = predecessors(prog)
+
+    def edge(source_label, destination_label, source_values, destination_value):
+        if destination_label not in successor_labels(prog.blocks[source_label]):
+            return
+        for source in _anchor_actions(prog, plans, source_label, False):
+            for destination in _anchor_actions(prog, plans, destination_label, True):
+                incomings.append(
+                    Edge(int(destination), int(source), gen_id, int(destination_value), False))
+                requires.append(
+                    Requires(int(destination), int(source), gen_id,
+                             tuple(int(value) for value in source_values)))
+
+    first = chain[0]
+    for predecessor in preds.get(first, ()):
+        if predecessor not in chain:
+            edge(predecessor, first, (0,), 0)
+    for index, source in enumerate(chain[:-1]):
+        edge(source, chain[index + 1], (0, 1) if index == 0 else (index + 1,), index + 2)
+    edge(chain[-1], first, (len(chain),), 1)
+    return {gen_id: Generation(gen_id, len(chain) + 1, 0, 0)}, incomings, requires
 
 
 def build_contract(prog) -> Contract:
@@ -417,6 +501,11 @@ def build_contract(prog) -> Contract:
     contract.generations.update(guard_gens)
     contract.edges = list(contract.edges) + guard_incomings
     contract.requires = guard_requires
+    chain_gens, chain_incomings, chain_requires = _steady_copy_guard(
+        prog, plans, max(contract.generations, default=-1) + 1)
+    contract.generations.update(chain_gens)
+    contract.edges = list(contract.edges) + chain_incomings
+    contract.requires = list(contract.requires) + chain_requires
     return contract
 
 
