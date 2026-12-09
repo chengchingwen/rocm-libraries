@@ -239,12 +239,22 @@ def check_register_dataflow(prog, entry=None, loop=None, plans=None,
     succ = successors(prog)
     work = [(label, regs.clone(), (chain[-1],))
             for label in succ.get(chain[-1], ()) if label not in chain]
-    seen_exit_blocks = set()
+    # Every path on its own, NOT every block once: a join reached by two exit paths carries a
+    # different register state on each, and claiming it for the first one leaves the second
+    # unchecked.  `label in path` already bounds the walk to acyclic paths; the budget only
+    # catches an exit region that is not the handful of blocks a drain is, and it raises rather
+    # than truncating, because a verifier that silently stops is worse than one that is absent.
+    budget = 64 * max(1, len(blocks))
     while work:
+        if budget <= 0:
+            raise RuntimeError(
+                "verify_dataflow: the loop-exit region has more acyclic paths than %u walks; "
+                "it is meant to be a drain of a few blocks, so this is a CFG shape to look at, "
+                "not a limit to raise" % (64 * max(1, len(blocks))))
+        budget -= 1
         label, state, path = work.pop()
-        if label in path or label not in blocks or label in seen_exit_blocks:
+        if label in path or label not in blocks:
             continue
-        seen_exit_blocks.add(label)
         _walk(prog, label, state, viol, get(label), raise_wrong_source)
         for target in succ.get(label, ()):
             if target != loop:
