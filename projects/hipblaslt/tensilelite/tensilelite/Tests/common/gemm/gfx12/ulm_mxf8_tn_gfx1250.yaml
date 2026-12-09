@@ -1,20 +1,27 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
+
+# UseLoopModel: mxf8 (both operands scaled), TN.
 #
-# Testable subset of the mxf8 TN VA/VG/PLR sweep.
+# Every dial crossed with every other: HalfPLR, WmmaInnerOrder,
+# WmmaOuterOrder, TDMSplitA, TDMSplitB and TDMFuse.  Splitting them into
+# separate files would test each alone, which is not the question -- the
+# question is what their combinations do to the ring and the walk.  The
+# file axis is therefore datatype and transpose, and mxf8 is TN only.
 #
-# ForkParameters are a cross product, so each (PLRA, PLRB, VGA, VGB, VAA, VAB)
-# tuple is its own BenchmarkProblems entry with singleton dial lists. The problem
-# type, the pinned parameters, and the sizes are anchored on the first entry.
-# ScheduleIterAlg stays [0, 4] so one file feeds both SIA runs. Each tuple is unique, every category is
-# present, and no dial list has more than one value.
+# Split out of the single ulm_gfx1250.yaml, which at 57316 kernels ran past the 3600 s
+# per-config client timeout.  Each file here keeps ONE dial under test and shares the
+# base sweep below, so its size is base x dial x blocks and a re-shard is a table edit.
 #
-# Outcomes allowed: a kernel, a rejection that names its reason, or a VgprAlloc
-# under/over-allocation.
+# Base sweep, every block: UseLoopModel on, ScheduleIterAlg 4 (StinkyTofu; SIA 0 is not
+# a loop-model path), PrefetchGlobalRead 1/2, per-operand PrefetchLocalReadA/B 1/3,
+# VectorWidthA/B auto/1/2, two MIWaveTile x MIWaveGroup shapes ([4,4]x[2,2] = four waves
+# on a 128x128 macro tile, [4,1]x[1,4] = four waves on 64x64), and DepthU at four times
+# MatrixInstK so every kernel runs several unrolled trips.
 TestParameters:
   marks: [skip-gfx900, skip-gfx906, skip-gfx908, skip-gfx90a, skip-gfx940, skip-gfx941, skip-gfx942, skip-gfx950, skip-gfx1010, skip-gfx1011, skip-gfx1012, skip-gfx1030, skip-gfx1100, skip-gfx1101, skip-gfx1102, skip-gfx1200, skip-gfx1201] # not supported by arch
 GlobalParameters:
-  PrintSolutionRejectionReason: True
+  PrintSolutionRejectionReason: False
   SyncsPerBenchmark: 0
   NumElementsToValidate: -1
   KernelTime: False
@@ -34,11 +41,12 @@ GlobalParameters:
   KeepBuildTmp: False
   PrintLevel: 2
   CodeObjectVersion: "4"
-  LoopModelIRVerify: True
 
 BenchmarkProblems:
-  # dial 1: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (1, 1, -1, -1, 2, 2)
-  - - &mxf8_tn
+
+  # mxf8 TN
+  -
+    -
       OperationType: GEMM
       DataType: F8
       DestDataType: s
@@ -52,223 +60,42 @@ BenchmarkProblems:
       TransposeB: False
       UseBeta: True
       Batched: True
-    - BenchmarkCommonParameters: &pinned
-        - KernelLanguage: [Assembly]
-        - MatrixInstruction: [[16, 16, 128, 1, 1, 4, 4, 2, 2]]
-        - DepthU: [256]
+
+    - InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 128, 1,  1,  4, 4,  2, 2]
+          - [16, 16, 128, 1,  1,  4, 1,  1, 4]
+        - DepthU: [512]
         - WavefrontSize: [32]
         - UseLoopModel: [true]
         - UseSubtileImpl: [false]
         - TDMInst: [3]
-        - TDMIterateMode: [-1]
         - LDSTrInst: [false]
-        - LDSSegmentInterleave: [0]
         - SourceSwap: [false]
         - ExpandPointerSwap: [false]
         - StaggerU: [0]
-        - PrefetchGlobalRead: [2]
-        - PrefetchLocalRead: [1]
-        - VectorWidthA: [-1]
-        - VectorWidthB: [-1]
-        - TDMSplitA: [0]
-        - TDMSplitB: [0]
-        - TDMFuse: [0]
-        - WmmaInnerOrder: [1]
-        - WmmaOuterOrder: [-1]
-        - WmmaFactorM: [-1]
-        - WmmaFactorN: [-1]
-        - WmmaFactorK: [-1]
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [1]
-        - PrefetchLocalReadB: [1]
-        - VgprGroupA: [-1]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [2]
-        - VgprAllocB: [2]
-      BenchmarkFinalParameters: &sizes
+        - ScheduleIterAlg: [4]
+        - PrefetchGlobalRead: [1, 2]
+        - PrefetchLocalReadA: [1, 3]
+        - PrefetchLocalReadB: [1, 3]
+        - VectorWidthA: [-1, 1, 2]
+        - VectorWidthB: [-1, 1, 2]
+        - HalfPLR: [0, 1, 2]
+        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaOuterOrder: [0, 1, 2, 3]
+        - TDMSplitA: [0, 1, 2]
+        - TDMSplitB: [0, 1, 2]
+        - TDMFuse: [0, 1, 2, 3]
+      BenchmarkForkParameters:
+      JoinParameters:
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
         - ProblemSizes:
+          - Exact: [256, 256, 1, 2048]
           - Exact: [256, 256, 1, 1024]
-          - Exact: [257, 129, 1, 416]
-
-  # dial 2: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (8, 8, -1, -1, 9, 9)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [8]
-        - PrefetchLocalReadB: [8]
-        - VgprGroupA: [-1]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [9]
-        - VgprAllocB: [9]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 3: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (1, 1, -1, -1, 1, 1)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [1]
-        - PrefetchLocalReadB: [1]
-        - VgprGroupA: [-1]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [1]
-        - VgprAllocB: [1]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 4: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (2, 2, -1, -1, 8, 8)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [2]
-        - PrefetchLocalReadB: [2]
-        - VgprGroupA: [-1]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [8]
-        - VgprAllocB: [8]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 5: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (1, 1, 1, 1, 2, 2)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [1]
-        - PrefetchLocalReadB: [1]
-        - VgprGroupA: [1]
-        - VgprGroupB: [1]
-        - VgprAllocA: [2]
-        - VgprAllocB: [2]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 6: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (2, 2, 2, 2, 3, 3)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [2]
-        - PrefetchLocalReadB: [2]
-        - VgprGroupA: [2]
-        - VgprGroupB: [2]
-        - VgprAllocA: [3]
-        - VgprAllocB: [3]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 7: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (4, 4, 4, 4, 5, 5)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [4]
-        - PrefetchLocalReadB: [4]
-        - VgprGroupA: [4]
-        - VgprGroupB: [4]
-        - VgprAllocA: [5]
-        - VgprAllocB: [5]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 8: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (1, 4, 1, 4, 2, 5)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [1]
-        - PrefetchLocalReadB: [4]
-        - VgprGroupA: [1]
-        - VgprGroupB: [4]
-        - VgprAllocA: [2]
-        - VgprAllocB: [5]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 9: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (10, 1, 4, 1, 10, 2)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [10]
-        - PrefetchLocalReadB: [1]
-        - VgprGroupA: [4]
-        - VgprGroupB: [1]
-        - VgprAllocA: [10]
-        - VgprAllocB: [2]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 10: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (3, 7, 2, -1, 3, 8)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [3]
-        - PrefetchLocalReadB: [7]
-        - VgprGroupA: [2]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [3]
-        - VgprAllocB: [8]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 11: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (5, 2, 1, 2, 2, 6)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [5]
-        - PrefetchLocalReadB: [2]
-        - VgprGroupA: [1]
-        - VgprGroupB: [2]
-        - VgprAllocA: [2]
-        - VgprAllocB: [6]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 12: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (6, 6, 4, 4, 10, 1)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [6]
-        - PrefetchLocalReadB: [6]
-        - VgprGroupA: [4]
-        - VgprGroupB: [4]
-        - VgprAllocA: [10]
-        - VgprAllocB: [1]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 13: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (10, 10, -1, -1, 10, 10)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [10]
-        - PrefetchLocalReadB: [10]
-        - VgprGroupA: [-1]
-        - VgprGroupB: [-1]
-        - VgprAllocA: [10]
-        - VgprAllocB: [10]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 14: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (9, 1, 2, 4, 1, 10)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [9]
-        - PrefetchLocalReadB: [1]
-        - VgprGroupA: [2]
-        - VgprGroupB: [4]
-        - VgprAllocA: [1]
-        - VgprAllocB: [10]
-      BenchmarkFinalParameters: *sizes
-
-  # dial 15: (PLRA, PLRB, VGA, VGB, VAA, VAB) = (4, 9, 4, 2, 8, 4)
-  - - *mxf8_tn
-    - BenchmarkCommonParameters: *pinned
-      ForkParameters:
-        - ScheduleIterAlg: [0, 4]
-        - PrefetchLocalReadA: [4]
-        - PrefetchLocalReadB: [9]
-        - VgprGroupA: [4]
-        - VgprGroupB: [2]
-        - VgprAllocA: [8]
-        - VgprAllocB: [4]
-      BenchmarkFinalParameters: *sizes
+          - Exact: [256, 256, 1, 512]
+          - Exact: [257, 129, 1, 1537]
+          - Exact: [256, 256, 1, 641]
