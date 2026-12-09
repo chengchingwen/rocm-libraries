@@ -20,7 +20,7 @@ from .lds_geometry import (tile_row, region_bytes, region_row_elems, component_f
                            addr_coord_on_split_axis, read_fragments,
                            mx_scale_substep_stride, seg_interleave_row_shape, BPR)
 from ..Components.TDMSplit import split_of, AXIS_MT
-from ..Common.MxScaleLayout import mxSegmentSplit
+from ..Common.MxScaleLayout import mxFreeTile, mxSegmentSplit
 from .gir_tag import gir_tag
 
 #: Per-tensor Solution and LDSSegInterleaveOffsets keys: (vector width, port split, baseline).
@@ -547,13 +547,12 @@ class LeafEmitters:
             # The per-SUBSTEP and per-TILE strides above.  `UnrollStride` is 1 because the fragment
             # displacement (there is one fragment, at 0) is already in elements.
             UnrollStride=1, tileStrideElems=mxUnit,
-            # A SUBSTEP STEPS THE ROWS THIS SEGMENT HOLDS, not the whole macro tile.  When the
-            # scale is split into M-halves across the interleaved components (`mxSegmentSplit`,
-            # which the wave base already jumps between) a half holds MT/2 rows, so a substep
-            # stride taken from the full MT lands the second one at the END of the half.
+            # A SUBSTEP STEPS THE SCALE ROWS THIS SEGMENT HOLDS, not the macro tile.  A 2D tile
+            # packs MT/MXBlockFree rows, and `mxSegmentSplit` halves them again across the
+            # interleaved components (which the wave base already jumps between).
             substepStrideBytes=mx_scale_substep_stride(
                 kernel["MacroTile%s" % mxTc], mxUnit, tP["bpeDS"],
-                mxSegmentSplit(kernel, tc)),
+                mxSegmentSplit(kernel, tc), mxFreeTile(kernel, tc)),
             MIWaveGroupShape=MIWaveGroupShape, localReadOffset=tP["localReadOffset"],
             wtRegStride=int(ceil(blockWidth)), fragments=((0, 0),), tilePerRead=tilePerRead,
             unitRegStride=int(ceil(kernel["MIInputPerThread%s" % tc]

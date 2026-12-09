@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from ..Common.MxScaleLayout import mxLdsKStride, mxTdmTileM
 from ..Components.TDMSplit import AXIS_MT, split_packs_lds
 
 # Bytes per register.
@@ -166,21 +167,31 @@ def tile_row(ctx, t: int) -> int:
     return inRow
 
 
-def mx_scale_segment_rows(macroTile: int, split: bool) -> int:
-    """Free-axis rows of its parent that ONE SEGMENT of a scale tensor holds.
+def mx_scale_segment_rows(macroTile: int, split: bool, mxTile: int = 1) -> int:
+    """Free-axis SCALE rows that ONE SEGMENT of a scale tensor holds.
 
     A SUBSTEP STEPS THE SEGMENT, NOT THE MACRO TILE.  When `LDSSegmentInterleave` cuts MXSA into
     M-halves -- one per interleaved component, which the wave base jumps between -- a segment
     holds half the rows, and a substep stride taken from the whole tile lands the second substep
     at the END of the half instead of inside it.  `SolutionStructs.segment_interleave` sizes that
     half as `MacroTile0 * (DepthU // MXBlock) // 2`, so the halving has to appear here too.
+
+    Rows are the SCALE's, not its parent's: a 2D tile packs `MacroTile / MXBlockFree` of them
+    (`Solution._validateMX2DFreeTile`, and the TDM loads exactly that many), so stepping the
+    macro tile overshoots by MXBlockFree.  1D is `mxTile == 1`, where the two agree.
     """
-    return max(1, int(macroTile) // (2 if split else 1))
+    return max(1, mxTdmTileM(int(macroTile), max(1, int(mxTile))) // (2 if split else 1))
 
 
-def mx_scale_substep_stride(macroTile: int, mxUnit: int, bpeDS, split: bool) -> int:
-    """Bytes between one scale substep and the next, over the rows its segment holds."""
-    return int(mx_scale_segment_rows(macroTile, split) * int(mxUnit) * bpeDS)
+def mx_scale_substep_stride(macroTile: int, mxUnit: int, bpeDS, split: bool,
+                            mxTile: int = 1) -> int:
+    """Bytes between one scale substep and the next, over the rows its segment holds.
+
+    The row pitch is the scaffold's `mxLdsKStride`, so the reader and the writer cannot drift;
+    only the segment halving is this side's.
+    """
+    rowPitch = mxLdsKStride(int(macroTile), max(1, int(mxTile)), int(mxUnit), swizzled=True)
+    return int(max(1, rowPitch // (2 if split else 1)) * bpeDS)
 
 
 def component_fold(ctx, row: int) -> tuple:
