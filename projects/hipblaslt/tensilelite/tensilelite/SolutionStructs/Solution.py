@@ -1177,8 +1177,6 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
   if Solution.halfPlrLoopModelDials(state, printRejectionReason):
     return True
   state["_HalfPLR"] = 0 if state.get("UseLoopModel", False) else int(state["HalfPLR"])
-  state["HalfPLRA"] = bool(state["_HalfPLR"] & 0x01)
-  state["HalfPLRB"] = bool(state["_HalfPLR"] & 0x02)
 
   isa = tuple(state["ISA"])
 
@@ -4847,6 +4845,14 @@ class Solution(collections.abc.Mapping):
     # each DepthU attempt should start from the original auto-derived VW.
     _savedVWA = state["VectorWidthA"]
     _savedVWB = state["VectorWidthB"]
+
+    # The per-side flags stay here, where the scaffold has always derived them. Only the
+    # value they mask moved: `_HalfPLR` is the request off the loop model and 0 under it,
+    # so a loop-model kernel reads both flags false and spells the split in its dials.
+    halfPLR: int = state["_HalfPLR"]
+    state["HalfPLRA"] = bool(halfPLR & 0x01)
+    state["HalfPLRB"] = bool(halfPLR & 0x02)
+
     # Registers.calculate writes these to concrete counts. A DepthU retry must
     # start from the request, including a scalar that was not -1 (backupValues
     # only restores negatives).

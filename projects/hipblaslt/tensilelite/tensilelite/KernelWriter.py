@@ -230,6 +230,24 @@ class TileProcessingSettings:
   supportsSubtileImpl: bool = False
 
 
+#: The per-operand Valu ring-depth fields of a states record, by tensorChar.
+_NUM_VGPR_BUFFER_FIELD = {"A": "numVgprBufferA", "B": "numVgprBufferB",
+                          "MXSA": "numVgprBufferMXSA", "MXSB": "numVgprBufferMXSB",
+                          "Metadata": "numVgprBufferMetadata"}
+
+
+def numVgprBufferFor(states, tc: str) -> int:
+  """Valu ring depth of one operand, read off a states record.
+
+  A zero per-operand field means allocation has not run, so the shared scaffold count
+  still applies.  A free function, not a method: ``StateValues`` is a data record, and
+  every caller that builds a states-like object -- tests included -- must be able to ask
+  this without also carrying behaviour.
+  """
+  field = _NUM_VGPR_BUFFER_FIELD[tc]
+  return int(getattr(states, field, 0) or states.numVgprBuffer)
+
+
 @dataclass
 class StateValues:
   version: Tuple[int, int, int]
@@ -307,17 +325,6 @@ class StateValues:
   numVgprBufferMXSA: int                 = 0
   numVgprBufferMXSB: int                 = 0
   numVgprBufferMetadata: int             = 0
-
-  def numVgprBufferFor(self, tc: str) -> int:
-    """Valu ring depth for one operand.
-
-    A zero per-operand field means allocation has not run, so the shared
-    scaffold count still applies.
-    """
-    field = {"A": "numVgprBufferA", "B": "numVgprBufferB",
-             "MXSA": "numVgprBufferMXSA", "MXSB": "numVgprBufferMXSB",
-             "Metadata": "numVgprBufferMetadata"}[tc]
-    return int(getattr(self, field, 0) or self.numVgprBuffer)
 
   # ReuseAcrossPersistent: which resident k-tile the section being emitted owns.
   # Lives in states (not on the writer) so it is covered by the emitter-state
@@ -7095,7 +7102,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UnrollMajorLDSMXSA"]:
         self.states.mxsa.startVgprValuPack = vgprIdx
         if self.states.lrvwTileMXSA > 1:
-          numVgprValuPackMXSA = ceil(kernel["VectorWidthMXSA"] / self.states.bpr) * kernel["MIWaveTileMXSA"] // kernel["VectorWidthMXSA"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("MXSA") * kernel["MIInputPerThreadMXSA"]
+          numVgprValuPackMXSA = ceil(kernel["VectorWidthMXSA"] / self.states.bpr) * kernel["MIWaveTileMXSA"] // kernel["VectorWidthMXSA"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "MXSA") * kernel["MIInputPerThreadMXSA"]
           if self.states.packDTVA:
             # pack DTV case, double the number
             numVgprValuPackMXSA *= 2
@@ -7126,7 +7133,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UnrollMajorLDSMXSB"]:
         self.states.mxsb.startVgprValuPack = vgprIdx
         if self.states.lrvwTileMXSB > 1:
-          numVgprValuPackMXSB = ceil(kernel["VectorWidthMXSB"] / self.states.bpr) * kernel["MIWaveTileMXSB"] // kernel["VectorWidthMXSB"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("MXSB") * kernel["MIInputPerThreadMXSB"]
+          numVgprValuPackMXSB = ceil(kernel["VectorWidthMXSB"] / self.states.bpr) * kernel["MIWaveTileMXSB"] // kernel["VectorWidthMXSB"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "MXSB") * kernel["MIInputPerThreadMXSB"]
           if self.states.packDTVB:
             # pack DTV case, double the number
             numVgprValuPackMXSB *= 2
@@ -7221,7 +7228,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     side = self.states.mxsa if tc == "A" else self.states.mxsb
     # The ring depth is per operand under the loop model, and MXSA and MXSB need not share one:
     # the shared scaffold count is only the fallback macroAndSet's valuBufferCount also takes.
-    numBi = self.states.numVgprBufferFor("MXS%s" % tc)
+    numBi = numVgprBufferFor(self.states, "MXS%s" % tc)
     resetPerBuffer = getattr(self.states, "lrvwTileMXS%s" % tc) > 1 and not kernel["UnrollMajorLDS%s" % tc]
     blocks, ri = {}, 0
     for bi in range(numBi):
@@ -10751,7 +10758,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if tensorParametersA["bpe"] < 4 and not kernel["UnrollMajorLDSA"] and not kernel["enableLDSTrA"]:
         self.states.a.startVgprValuPack = vgprIdx
         if self.states.lrvwTileA > 1:
-          numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("A") * kernel["MIInputPerThreadA"]
+          numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "A") * kernel["MIInputPerThreadA"]
           if self.states.packDTVA:
             # pack DTV case, double the number
             numVgprValuPackA *= 2
@@ -10798,7 +10805,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if tensorParametersB["bpe"] < 4 and not kernel["UnrollMajorLDSB"] and not kernel["enableLDSTrB"]:
         self.states.b.startVgprValuPack = vgprIdx
         if self.states.lrvwTileB > 1:
-          numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("B") * kernel["MIInputPerThreadB"]
+          numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "B") * kernel["MIInputPerThreadB"]
           if self.states.packDTVB:
             # pack DTV case, double the number
             numVgprValuPackB *= 2

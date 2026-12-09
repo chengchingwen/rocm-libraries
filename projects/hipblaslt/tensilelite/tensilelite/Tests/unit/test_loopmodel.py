@@ -3239,10 +3239,8 @@ def test_ulm1_requires_a_count_for_every_present_operand():
 
 
 def _buffer_counts(**counts):
-    from tensilelite.KernelWriter import StateValues
-    states = SimpleNamespace(**counts)
-    states.numVgprBufferFor = StateValues.numVgprBufferFor.__get__(states, SimpleNamespace)
-    return SimpleNamespace(states=states)
+    # `numVgprBufferFor` is a free function over a states record, so the stub is plain data.
+    return SimpleNamespace(states=SimpleNamespace(**counts))
 
 
 def test_ulm1_set_table_uses_each_operands_rotation_width():
@@ -3250,10 +3248,12 @@ def test_ulm1_set_table_uses_each_operands_rotation_width():
     # reads those fields; it does not take the max across operands.
     writer = _buffer_counts(numVgprBuffer=7, numVgprBufferA=2, numVgprBufferB=3,
                             numVgprBufferMXSA=0, numVgprBufferMXSB=0)
+    from tensilelite.KernelWriter import numVgprBufferFor
     count = _function(
         _KERNEL_WRITER_ASSEMBLY,
         "valuBufferCount",
-        {"self": writer, "kernel": {"UseLoopModel": True}, "numBi": 7},
+        {"self": writer, "kernel": {"UseLoopModel": True}, "numBi": 7,
+         "numVgprBufferFor": numVgprBufferFor},
     )
 
     assert count("A") == 2
@@ -3264,7 +3264,8 @@ def test_ulm1_set_table_uses_each_operands_rotation_width():
     legacy_count = _function(
         _KERNEL_WRITER_ASSEMBLY,
         "valuBufferCount",
-        {"self": legacy, "kernel": {"UseLoopModel": False}, "numBi": 7},
+        {"self": legacy, "kernel": {"UseLoopModel": False}, "numBi": 7,
+         "numVgprBufferFor": numVgprBufferFor},
     )
     assert legacy_count("A") == 7
 

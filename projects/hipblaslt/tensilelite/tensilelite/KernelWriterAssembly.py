@@ -125,7 +125,7 @@ from .Common.RegisterPool import RegisterPool, allocTmpGpr, allocTmpGprList, tmp
 from .Components.WorkGroupMappingAlgos import DefaultWGM, wgmXCC, SpaceFillingCurveWalk, \
   FusedA2AWgRemap, clusterRemapEnabled
 
-from .KernelWriter import KernelWriter, ABMatrixInfo, StateValues
+from .KernelWriter import KernelWriter, ABMatrixInfo, StateValues, numVgprBufferFor
 from .SolutionStructs.Naming import getKernelFileBase, getKernelNameMin
 from .Toolchain.Component import Assembler
 
@@ -282,6 +282,19 @@ class GprInfo:
 class GlobalReadGprRecord:
   a: GprInfo                       = field(default_factory=GprInfo)
   b: GprInfo                       = field(default_factory=GprInfo)
+
+
+def _scaffoldRecordsReads(writer) -> bool:
+  """True while a scaffold walk is being recorded rather than emitted.
+
+  KernelWriter sets ``_recordScaffoldReads`` around the loop model's steady and drain
+  walks; those walks keep the state a read advances and drop the module it builds.  A
+  free function, not a method: the routines that ask this -- localReadInc, localReadDo,
+  the swaps -- are shared with the scaffold, and a caller that drives one of them
+  without a full writer is simply not inside such a walk.
+  """
+  return bool(getattr(writer, "_recordScaffoldReads", False))
+
 
 ################################################################################
 # Assembly Kernel
@@ -2210,7 +2223,7 @@ class KernelWriterAssembly(KernelWriter):
     def valuBufferCount(tc):
       # Per-operand depth is chosen in vgprAllocationImplClassic.  Before that
       # runs, the shared scaffold count (numBi) still applies.
-      return self.states.numVgprBufferFor(tc) or numBi
+      return numVgprBufferFor(self.states, tc) or numBi
 
     ########################################
     # VGPR Macros
@@ -2503,9 +2516,13 @@ class KernelWriterAssembly(KernelWriter):
         else:
           ri = 0
           if self.states.m.numVgprValu > 0: # Do not generate vgprValu if numVgprValu is 0
+            # The metadata ring has its own depth, exactly as A, B and the scales do: the loop
+            # model sizes it from theta and writes it back as numVgprBufferMetadata. Off the
+            # loop model that field IS the scaffold count, so this reads the same as PLR.
+            numBiFactor = valuBufferCount("Metadata")
             if self.states.lrvwTileMetadata > 1:
               moduleVgprMacro.add(RegSet("v", "vgprValuMetadata_X0_I0_BASE", "vgprBase", self.states.m.startVgprValu - self.states.startVgpr))
-              for bi in range(0,PLR): # buffer indices
+              for bi in range(0,numBiFactor): # buffer indices
                 for iui in range(0, kernel["InnerUnroll"]):
                   moduleVgprMacroValuM.add(RegSet("v", "vgprValuMetadata_X%u_I%u"%(bi,iui), "vgprValuMetadata_X0_I0_BASE", ri))
                   ri += self.states.m.numVgprValuPerBlock
@@ -2516,20 +2533,20 @@ class KernelWriterAssembly(KernelWriter):
                 miWaveTile = kernel["MIWaveTileB"] if kernel["ProblemType"]["Sparse"] == 2 else kernel["MIWaveTileA"]
                 moduleVgprMacro.add(RegSet("v", "vgprValuMetadata_X0_I0_D0_PACK", "vgprBase", self.states.m.startVgprValuPack - self.states.startVgpr))
                 for data in range(0,kernel["MIInputPerThreadMetadata"]):
-                  for bi in range(0,PLR): # buffer indices
+                  for bi in range(0,numBiFactor): # buffer indices
                     for iui in range(0, kernel["InnerUnroll"]):
                       moduleVgprMacroValuMPack.add(RegSet("v", "vgprValuMetadata_X%u_I%u_D%u"%(bi,iui,data), "vgprValuMetadata_X0_I0_D0_PACK", ri))
                       ri += ceil(kernel["VectorWidthMetadata"] * tPM["bpe"] / self.states.bpr) * miWaveTile // kernel["VectorWidthMetadata"]
             else:
               moduleVgprMacro.add(RegSet("v", "vgprValuMetadata_X0_I0_BASE", "vgprBase", self.states.m.startVgprValu - self.states.startVgpr))
-              for bi in range(0,PLR): # buffer indices
+              for bi in range(0,numBiFactor): # buffer indices
                 for iui in range(0, kernel["InnerUnroll"]):
                   moduleVgprMacroValuM.add(RegSet("v", "vgprValuMetadata_X%u_I%u"%(bi,iui), "vgprValuMetadata_X0_I0_BASE", ri))
                   ri += self.states.m.numVgprValuPerBlock
               if not kernel["UnrollMajorLDSMetadata"] and not kernel["enableLDSTrMetadata"]:
                 moduleVgprMacro.add(RegSet("v", "vgprValuMetadata_X0_I0_D0_PACK", "vgprBase", self.states.m.startVgprValuPack - self.states.startVgpr))
                 for data in range(1,kernel["MIInputPerThreadMetadata"]):
-                  for bi in range(0,PLR): # buffer indices
+                  for bi in range(0,numBiFactor): # buffer indices
                     if bi % self.states.numVgprBufferPackMetadata == 0:
                       ri = (data-1) * kernel["InnerUnroll"] * self.states.numVgprBufferPackMetadata * kernel["MIWaveTileMetadata"]
                     for iui in range(0, kernel["InnerUnroll"]):
@@ -9137,7 +9154,7 @@ class KernelWriterAssembly(KernelWriter):
       buffers = kernel["DepthU"] // (kernel["MatrixInstK"] * kernel["LocalSplitU"])
     elif kernel["ProblemType"]["Sparse"] and kernel["DirectToVgprSparseMetadata"]:
       buffers = kernel["LoopIters"]
-    buffers = min(max(1, buffers), max(1, self.states.numVgprBufferFor(tc)))
+    buffers = min(max(1, buffers), max(1, numVgprBufferFor(self.states, tc)))
     state = {"A": self.states.a, "B": self.states.b}[tc]
     return (buffers - 1) * int(state.numVgprValuPerBlock or 0) + slab
 
@@ -9150,7 +9167,7 @@ class KernelWriterAssembly(KernelWriter):
     if lrvwTile > 1:
       count = ceil(kernel["VectorWidth" + tc] * tP["bpe"] / self.states.bpr) \
           * kernel["MIWaveTile" + tc] // kernel["VectorWidth" + tc] \
-          * kernel["InnerUnroll"] * self.states.numVgprBufferFor(tc) \
+          * kernel["InnerUnroll"] * numVgprBufferFor(self.states, tc) \
           * kernel["MIInputPerThread" + tc]
       if getattr(self.states, "packDTV" + tc):
         count *= 2
@@ -9412,7 +9429,7 @@ class KernelWriterAssembly(KernelWriter):
         numVgprValuPackA = 0
         if tensorParametersA["bpe"] < 4 and not kernel["UnrollMajorLDSA"]:
           if self.states.lrvwTileA > 1:
-            numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("A") * kernel["MIInputPerThreadA"]
+            numVgprValuPackA = ceil(kernel["VectorWidthA"] * tensorParametersA["bpe"] / self.states.bpr) * kernel["MIWaveTileA"] // kernel["VectorWidthA"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "A") * kernel["MIInputPerThreadA"]
             if self.states.packDTVA:
               # pack DTV case, double the number
               numVgprValuPackA *= 2
@@ -9450,7 +9467,7 @@ class KernelWriterAssembly(KernelWriter):
         numVgprValuPackB = 0
         if tensorParametersB["bpe"] < 4 and not kernel["UnrollMajorLDSB"]:
           if self.states.lrvwTileB > 1:
-            numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * self.states.numVgprBufferFor("B") * kernel["MIInputPerThreadB"]
+            numVgprValuPackB = ceil(kernel["VectorWidthB"] * tensorParametersB["bpe"] / self.states.bpr) * kernel["MIWaveTileB"] // kernel["VectorWidthB"] * kernel["InnerUnroll"] * numVgprBufferFor(self.states, "B") * kernel["MIInputPerThreadB"]
             if self.states.packDTVB:
               # pack DTV case, double the number
               numVgprValuPackB *= 2
@@ -16595,8 +16612,7 @@ class KernelWriterAssembly(KernelWriter):
     # The scaffold walk calls this with no advance and discards the module. The emit
     # call passes the advance the plan named, and that one has to emit the swap.
     # A writer that does not carry the flag is not inside that walk.
-    records = getattr(self, "_scaffoldRecordsReads", None)
-    if callable(records) and records() and advanceSharedInc is None:
+    if _scaffoldRecordsReads(self) and advanceSharedInc is None:
       return Module("TDM LDS swap")
     tc: str = tP["tensorChar"]
     strippedTc: str = tc[-1]
@@ -16686,7 +16702,7 @@ class KernelWriterAssembly(KernelWriter):
         needMetaSwap = (kernel["PrefetchGlobalRead"] >= 2 and kernel["ExpandPointerSwap"])
 
     if not (needSwap or needMetaSwap): return Module("localWriteSwapOffsets (Empty)")
-    if self._scaffoldRecordsReads():
+    if _scaffoldRecordsReads(self):
       # The byte offset is read by the next local-write build. The instructions are not.
       if needSwap and internalPointerSwap and not kernel["StoreSwapAddr"]:
         tP["localWriteSwapByteOffset"] = 0 if tP["localWriteSwapByteOffset"] else kernel["LdsOffsetA_Blk"]
@@ -17806,16 +17822,12 @@ class KernelWriterAssembly(KernelWriter):
   # internalPointerSwap: swap internally tracked offsets - rather than
   #    emit specific instructions to do the pointer swap
   ##############################################################################
-  def _scaffoldRecordsReads(self):
-    # Set around the steady and drain walks. Those walks drop the modules they build.
-    return bool(getattr(self, "_recordScaffoldReads", False))
-
   def localReadSwapOffsets(self, kernel, internalPointerSwap, tP, advanceSharedInc=None,
                            swap_parity=None):
     # The loop model states the buffer on the swap act. The scaffold walk that builds
     # reads it will discard runs while this flag is set, and its call carries no parity,
     # so it must not toggle the offset. The emit call carries the parity and still emits.
-    if swap_parity is None and (self._scaffoldRecordsReads() or kernel.get("UseLoopModel", False)):
+    if swap_parity is None and (_scaffoldRecordsReads(self) or kernel.get("UseLoopModel", False)):
       return Module("localReadSwapOffsets (loop model)")
     tc=tP["tensorChar"]
     if (not self.do["LocalRead%s"%tc]):
@@ -17995,11 +18007,11 @@ class KernelWriterAssembly(KernelWriter):
     module = Module("localReadInitPointers")
     if tPA["localReadInstruction"].numOffsets == 1:
       tP["localReadOffset"] = 0
-      if self._scaffoldRecordsReads():
+      if _scaffoldRecordsReads(self):
         return module
       module.addComment1("localReadInitPointers")
     else:
-      if self._scaffoldRecordsReads():
+      if _scaffoldRecordsReads(self):
         return module
       numLra = 0
       if tP["isA"]:
@@ -18068,7 +18080,7 @@ class KernelWriterAssembly(KernelWriter):
       module   = Module("localReadInc swizzledTDM")
       inc      = tP["swzGeom"].kStepPerMI                 # elements per WMMA K step
       if self.states.inTailLoop:
-        if self._scaffoldRecordsReads():
+        if _scaffoldRecordsReads(self):
           return module
         # The tail loop is a runtime loop: one emitted body runs once per remaining MI-K step, so a
         # compile-time immediate would re-read the same K block every trip. Advance the address VGPR
@@ -18083,7 +18095,7 @@ class KernelWriterAssembly(KernelWriter):
                              comment="lr%s+%u += %u (swizzledTDM tail K-step, bytes)" % (tc, i, incBytes)))
         return module
       tP["localReadOffset"] += inc
-      if self._scaffoldRecordsReads():
+      if _scaffoldRecordsReads(self):
         return module
       module.addComment0("lr%s localReadOffset -> %d (swizzledTDM K-sub-iter inc)" % (tc, tP["localReadOffset"]))
       return module
@@ -18102,7 +18114,7 @@ class KernelWriterAssembly(KernelWriter):
         matrixInstK = ceil(kernel["MatrixInstK"] / kernel["ProblemType"]["MXBlockB"])
 
     if self.states.inTailLoop:
-      if self._scaffoldRecordsReads():
+      if _scaffoldRecordsReads(self):
         return module
       if kernel["UseDotInstruction"]:
         # dot2
@@ -18291,13 +18303,13 @@ class KernelWriterAssembly(KernelWriter):
           # dot2
           offsetInc = self.states.lrvwUnrollA * kernel["NumWaveSplitK"] if kernel["UseDotInstruction"] else (kernel["MacroTile%s"%tP["tensorChar"]] + LdsPad)
         tP["localReadOffset"] += offsetInc
-        if self._scaffoldRecordsReads():
+        if _scaffoldRecordsReads(self):
           return module
         module.addComment0("N/A, lro->%d" % tP["localReadOffset"])
         module.addComment0("localReadDoCntA %d localReadDoCntMXSA %d localReadDoCntB %d localReadDoCntMXSB %d localReadDoCntM %d" \
             % (self.states.localReadDoCntA, self.states.localReadDoCntMXSA, self.states.localReadDoCntB, self.states.localReadDoCntMXSB, self.states.localReadDoCntMetadata))
       else:
-        if self._scaffoldRecordsReads():
+        if _scaffoldRecordsReads(self):
           return module
         inc = (kernel["MacroTile%s" % tP["tensorChar"]] + LdsPad)
         numLra = 0
@@ -18329,7 +18341,7 @@ class KernelWriterAssembly(KernelWriter):
   ##############################################################################
   def localReadDo(self, kernel, bufferIdx, iui, epsi, tP):
 
-    if self._scaffoldRecordsReads():
+    if _scaffoldRecordsReads(self):
       if self.do["LocalRead%s" % tP["tensorChar"]]:
         note_local_read(self, tP["tensorChar"])
       return Module(), Module(), Module()
