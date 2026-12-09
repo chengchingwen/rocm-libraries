@@ -112,7 +112,7 @@ Each public name includes its unit. Do not add a public API that uses a bare
 | `M` | tiles / instruction | Carrier group size (`read_merge`) |
 | `L` requested | prefetch-units | The local-read offset that Theta states on the prefetch axis |
 | `L` selected | prefetch-units | The requested lead after the whole-set staging rule, before caps |
-| `L` realized | prefetch-units | The selected lead after the register-capacity and LDS-staging caps |
+| `L` realized | prefetch-units | The selected lead after the register, staging, warm-up, and walk caps |
 | `U` | walk-positions / prefetch-unit | Positions that one prefetch-unit covers |
 | `W` | walk-positions / carrier | Carrier walk step; `1` when `M ≤ 1` |
 | `D` | walk-positions | Read-ahead distance, `D = L · U · W` |
@@ -144,7 +144,8 @@ Each public name includes its unit. Do not add a public API that uses a bare
 | `readahead_shift(op, prefetch_units, ...)` | `(D, strides, span, extents)` |
 | `loads_in_place(op, prefetch_units, group)` | True when the refill returns to its source register |
 | `read_placement(op, prefetch_units, ...)` | Register ring buffers and LDS source buffer after the lead |
-| `preloaded_tiles(op, prefetch_units)` | Tiles that the prologue loads before the first trip |
+| `preloaded_tiles(op, prefetch_units)` | Tiles that the prologue loads before the first trip, at the realized lead |
+| `preload_leaders(theta, op)` | One tile for each carrier; the tiles the prologue can load |
 | `refusal(op, group, prefetch_units)` | A `PrefetchRefusal`, or `None` |
 | `refusals(prefetch_units=None)` | All refusals of all groups |
 | `as_mapping(op)` | A flat diagnostic mapping of all the values above |
@@ -167,11 +168,37 @@ for L from L_requested down to 0:
     else: need = X + 1
     if copy_offset >= need: accept L
 
-L_realized = min(L_requested, Σ_g VA(op, g), accepted L)
+L_staged = min(L_requested, Σ_g VA(op, g), accepted L)
 ```
 
 When an operand reloads the whole set, the lead also has the limit
 `⌊max(0, copy_offset − 1) · per_chunk⌋`.
+
+Warm-up cap and walk cap:
+
+```text
+leaders = preload_leaders(theta, op)     # one tile for each carrier
+reads   = { position(c) mod Span : c in leaders }
+
+for L from L_staged down to 0:
+    D = L · U · W
+    if D > |leaders| · W: continue       # the prologue cannot warm that many positions
+    if ∃ p in reads: (p + D) mod Span ∉ reads: continue
+    accept L
+
+L_realized = accepted L
+```
+
+The steady read starts `D` positions ahead. Thus `D` positions must hold data
+at the start of the loop. The prologue has one tile for each carrier, and each
+tile covers `W` positions. It can warm `|leaders| · W` positions. The model
+refuses a larger lead.
+
+One merged read is one position of the walk. A shift must send each read
+position to a read position. A merge whose axes are not adjacent in the walk
+has no non-zero shift that does this. The loop then reads one carrier twice in
+a trip, and it never reads another carrier. The model refuses such a lead and
+gives the reason `walk`.
 
 VA policy for one group (`group_register_buffers`):
 
@@ -385,6 +412,15 @@ matches, it uses `StandardPipelineShape`.
 adds a residue `Switch` around the compute only when the ring needs it. The
 classic HalfPLR case (`VA = 3`, `P % 3 ≠ 0`) is one instance of this shape.
 
+Two rings can have one depth and two rates. One merged read moves the walk by
+one position. Its parent moves the walk by `W` positions. A companion that
+follows its parent's depth thus names a different residue stride.
+
+The strides stay interchangeable. `copies` is `VA / g`, a step is `P / g`, and
+these two values are coprime. Each stride is therefore a unit modulo `copies`.
+A unit only renames the cases of the one cycle, and all the cases hold the
+same body. `_ring_residue` takes the smallest stride.
+
 `nested_pap` gives the outer loop the same phase structure. The outer steady
 `Loop` runs every trip except the last. A drain `Let` runs the last trip. Each
 trip runs the whole inner pipeline. The outer prologue is empty: lowering
@@ -479,6 +515,13 @@ Example with `Mo = 2`, `Mi = 1`, and a one-tile advance:
 
 An operand that does not change over an enclosing axis can need two
 first-touch placements around a wrap. A `Cond` gives that choice.
+
+The wrap guard compares the advance against the reload cycle. State the two
+values in one frame. The ring turns in carriers. A merge that the per-axis
+factors cannot state leaves the walk in tiles. Multiply the cycle by `W` in
+that case. If you do not, the cycle is too small. The guard then defers reads
+to the last broadcast pass, and the first trip reads registers that no read
+has filled.
 
 ## 9. Effects and dependences
 
