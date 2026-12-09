@@ -7185,10 +7185,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     """(plan, regionLen, reason): the interleave plan and the length of the region it takes from
     vgprIdx, or (None, 0, reason) when the kernel keeps the default layout.
 
-    By default the region is exactly the default MXSA + MXSB valu span, so the kernel's VGPR
-    count does not grow: the bank-conflict-free layout is used when it fits, otherwise the layout
-    with the fewest bank conflicts that fits (_mxsBudgetPlan). With the solution parameter
-    MXScaleVgprInterleaveExtraVgpr the region instead grows to hold the conflict-free layout."""
+    The region is the default MXSA + MXSB valu span whenever the conflict-free layout fits it, so
+    the kernel's VGPR count does not grow. A longer one is taken when it is free -- when it does
+    not move the accumulators, which accStart reports -- and otherwise only with the solution
+    parameter MXScaleVgprInterleaveExtraVgpr; without it such a kernel keeps the default layout.
+    Callers that pass no accStart cannot weigh that, and fall back to the layout with the fewest
+    bank conflicts that fits (_mxsBudgetPlan)."""
     plan, reason = self._mxsInterleavePlan(kernel, tPMXSA, tPMXSB)
     if plan is None:
       return None, 0, reason
@@ -7204,6 +7206,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if shared is not None and sum(g["span"] for g in shared["groups"]) < needed:
         plan, needed = shared, sum(g["span"] for g in shared["groups"])
     allowExtraVgpr = bool(kernel["MXScaleVgprInterleaveExtraVgpr"])
+    # accStart gives the accumulator start for a region of the given length, or the default at None.
+    if needed > defaultLen and accStart is not None:
+      start, longerStart = accStart(None), accStart(needed)
+      if longerStart == start:
+        allowExtraVgpr = True
+      elif not allowExtraVgpr:
+        return None, 0, ("the layout needs %u VGPRs, more than the default's %u, and would move "
+                         "the accumulators from v%u to v%u" % (needed, defaultLen, start, longerStart))
     if needed > defaultLen and not allowExtraVgpr:
       plan = self._mxsBudgetPlan(kernel, stacked, defaultLen, mxsbStart - vgprIdx)
       needed = sum(g["span"] for g in plan["groups"])
@@ -7327,7 +7337,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     def pack(grp, used, allowed):
       """First-fit the pieces of grp into `used` (updated); each side keeps to the banks in
       `allowed` (None = any). Returns cells, or None when no slot exists."""
-      lists = {tc: [(tc, off, k) for off in grp[tc] for k in range(numPieces[tc])] for tc in ("A", "B")}
+      lists = {tc: [(tc, off, k) for off in grp[tc] for k in range(sizes[tc][off] // piece[tc])]
+               for tc in ("A", "B")}
       order = []
       for i in range(max(len(lists["A"]), len(lists["B"]))):
         order += [lst[i] for lst in (lists["A"], lists["B"]) if i < len(lst)]
@@ -7371,11 +7382,22 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           shared[tc] += grp[tc]
       finish(shared, shared.pop("cells"), used)
       groups = [shared]
+    elif kernel.get("UseLoopModel", False):
+      # The loop model's rings make groups that the one free first fit cannot fit in the default
+      # span. Trying every bank split finds the tightest; it is not taken off this path, where
+      # the kernels are already laid out by the first fit.
+      for grp in groups:
+        lists = {tc: [(tc, off, k) for off in grp[tc] for k in range(sizes[tc][off] // piece[tc])]
+                 for tc in ("A", "B")}
+        cells, span = KernelWriter._mxsPackGroup(lists, piece)
+        grp["cells"], grp["span"] = cells, span
+        grp["slot"] = sorted(c for pc, p in cells.items() if pc[0] == slotTc
+                             for c in range(p, p + piece[slotTc]))
     else:
       for grp in groups:
         used = set()
         finish(grp, pack(grp, used, None), used)
-    return {"piece": piece, "blocks": blocks, "groups": groups}, None
+    return {"piece": piece, "blocks": blocks, "sizes": sizes, "groups": groups}, None
 
   def _mxsLayoutConflicts(self, stacked, bBase, pos=None):
     """(conflicts, pairs) of a layout of the planned MXS pieces: the default layout (MXSA from 0,
@@ -7527,7 +7549,48 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     merged = {"A": [off for grp in pairing for off in grp["A"]], "B": [off for grp in pairing for off in grp["B"]],
               "cells": pos, "span": max(p + piece[key[0]] for key, p in pos.items()),
               "slot": sorted(c for key, p in pos.items() if key[0] == slotTc for c in range(p, p + piece[slotTc]))}
-    return {"piece": piece, "blocks": blocks, "groups": [merged], "conflicts": conflicts}
+    return {"piece": piece, "blocks": blocks, "sizes": stacked["sizes"], "groups": [merged],
+            "conflicts": conflicts}
+
+  @staticmethod
+  def _mxsPackGroup(lists, piece):
+    """(cells, span) of one group: every piece of `lists` at a start, MXSA and MXSB on disjoint
+    banks, in as few VGPRs as that allows.
+
+    A VGPR has one bank, so sides kept to disjoint banks can never share a register and pack
+    independently. Every split of the eight banks is tried and the tightest kept, the first found
+    on a tie."""
+    best = None
+    for mask in range(1, 255):
+      sideBanks = {"A": {b for b in range(8) if mask >> b & 1}}
+      sideBanks["B"] = set(range(8)) - sideBanks["A"]
+      starts = {tc: KernelWriter._mxsPackSide(len(lists[tc]), piece[tc], sideBanks[tc]) for tc in ("A", "B")}
+      if None in starts.values():
+        continue
+      top = max(p + piece[tc] - 1 for tc in ("A", "B") for p in starts[tc])
+      if best is None or top < best[0]:
+        best = (top, starts)
+    assert best is not None, "MXScaleVgprInterleave: no bank-disjoint split"
+    top, starts = best
+    cells = {pc: p for tc in ("A", "B") for pc, p in zip(lists[tc], starts[tc])}
+    return cells, (top + 2) // 2 * 2  # groups start on even VGPRs
+
+  @staticmethod
+  def _mxsPackSide(count, size, banks):
+    """First-fit starts of `count` pieces of `size` VGPRs kept to `banks` (index % 8), or None
+    when no start is. A piece of two or more VGPRs starts on an even VGPR."""
+    step = 2 if size >= 2 else 1
+    residues = [r for r in range(0, 8, step) if all((r + i) % 8 in banks for i in range(size))]
+    if not residues:
+      return None
+    starts, nextFree, row = [], 0, 0
+    while len(starts) < count:
+      for r in residues:
+        if len(starts) < count and row + r >= nextFree:
+          starts.append(row + r)
+          nextFree = row + r + size
+      row += 8
+    return starts
 
   def placeMXScaleInterleave(self, kernel, plan, regionStart, regionEnd, cStart):
     """Place the planned groups in [regionStart, regionEnd): each at the first even offset that
