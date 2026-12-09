@@ -519,27 +519,34 @@ _CASES = (
         },
     ),
     (
+        # Three instances over a four-tile axis leave the reads at walk positions 0, 3, 4 and 7
+        # of eight, which no non-zero shift maps onto itself: the lead is refused outright.
         "merged-w3",
         {
             "L_requested": 1,
             "L_selected": 1,
-            "L_realized": {"g0": 1},
+            "L_realized": {"g0": 0},
             "U": 2,
             "W": 3,
             "D_selected": 6,
-            "D_realized": {"g0": 6},
+            "D_realized": {"g0": 0},
             "Span": 8,
             "X_selected": 1,
-            "X_realized": {"g0": 1},
+            "X_realized": {"g0": 0},
             "C": 1,
             "S": 2,
             "VA": {"g0": 2},
             "P": {"g0": 2},
             "live_peak": {"g0": 1},
-            "live_peak_prefetch": {"g0": 3},
+            "live_peak_prefetch": {"g0": 1},
             "reuse_floor": {"g0": 1},
             "selected_buffers": {"g0": 2},
-            "refusal": {"g0": None},
+            "refusal": {
+                "g0": (
+                    1, 0, "walk",
+                    {"depth": 1, "buffers": 2, "distance": 6, "span": 8, "reads": 4},
+                )
+            },
             "copy_first": False,
             "inplace": False,
             "inplace_by_group": {"g0": False},

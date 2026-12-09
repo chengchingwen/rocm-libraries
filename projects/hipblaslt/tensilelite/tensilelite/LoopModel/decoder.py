@@ -1294,8 +1294,11 @@ class ThetaEmitter:
             self.depths.register_buffers(descriptor.name, group) for group in selected
         )
         # The cycle is compared against `advance`, which `readahead_shift` states in the frame
-        # the ring rotates in: CARRIERS once reads are merged, tile positions otherwise.
+        # the ring rotates in: CARRIERS once reads are merged, tile positions otherwise. A
+        # merge the per-axis factors cannot state leaves the walk in tiles even though the ring
+        # rotates in carriers, and the carrier's step of the walk is what converts between them.
         unit = (geometry.carrier_capacity(self.theta, descriptor)
+                * geometry.carrier_walk_step(self.theta, descriptor)
                 if geometry.carrier_ring(self.theta, descriptor)
                 else geometry.group_register_positions(self.theta, descriptor))
         return max(1, width * unit)

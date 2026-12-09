@@ -238,6 +238,38 @@ def _preload_cap(theta, operand, want) -> int:
     )
     while want > 0 and prefetch_distance_for(theta, operand, want) > positions:
         want -= 1
+    return _shift_cap(theta, operand, want)
+
+
+def _read_walk(theta, operand):
+    """`(positions the walk reads at, its span)` -- every position unless a merge thins them."""
+    extents = geometry.transfer_extents(theta, operand)
+    strides, span = geometry.axis_strides(
+        theta, set(geometry.reload_modes(theta, operand)), extents
+    )
+    terms = geometry.position_terms(strides, geometry.read_coverage(theta, operand))
+    span = max(1, int(span))
+    return {
+        sum(
+            int(coefficient) * (int(coord.get(name, 0)) // divisor)
+            for name, coefficient, divisor in terms
+        ) % span
+        for coord in preload_leaders(theta, operand)
+    }, span
+
+
+def _shift_cap(theta, operand, want) -> int:
+    """Deepest lead whose shift still lands every read on a position the walk reads at.
+
+    A merge whose axes are not adjacent in the walk scatters its carriers unevenly, and then
+    running ahead maps one carrier's read onto another's while a third is never read at all.
+    """
+    positions, span = _read_walk(theta, operand)
+    while want > 0:
+        distance = prefetch_distance_for(theta, operand, want)
+        if all((position + distance) % span in positions for position in positions):
+            break
+        want -= 1
     return want
 
 
@@ -874,6 +906,7 @@ def preload_leaders(theta, operand):
 BAND_EMPTY = "band-empty"
 CAPACITY = "capacity"
 ASSIGNMENT = "assignment"
+WALK = "walk"
 UNKNOWN = "unknown"
 
 
@@ -1497,6 +1530,12 @@ class QuantityTable:
                 distance=distance,
                 groups=clobbered,
                 fan=geometry.broadcast_width(theta, op),
+            )
+        positions, span = _read_walk(theta, op)
+        if not all((position + distance) % span in positions for position in positions):
+            return refusal(
+                WALK, depth=refused, buffers=buffers, distance=distance, span=span,
+                reads=len(positions),
             )
         return refusal(UNKNOWN, depth=refused, buffers=buffers)
 
