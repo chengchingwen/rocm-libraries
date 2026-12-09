@@ -1140,9 +1140,11 @@ def solution_dials(kernel, shape):
     )
     factor_axes = shape.get("factor_axes") or shape["regions"]
     all_regions = set(factor_axes["A"]) | set(factor_axes["B"])
+    # A shape where nothing walks -- one K step over a 1x1 wave tile -- has no outer axis.
+    # Every product below is then over an empty tuple, so the dials fall out degenerate.
     global_outer = next(
         (name[:1] for name, _extent in walked if name not in all_regions),
-        walked[0][0][:1],
+        walked[0][0][:1] if walked else "",
     )
     read_axes = {"A": frozenset(("M", "K")), "B": frozenset(("N", "K"))}
     requested_plr = max(0, value("PrefetchLocalRead", 0))
@@ -1155,9 +1157,10 @@ def solution_dials(kernel, shape):
         varying = tuple(
             (name, extent) for name, extent in walked if name[:1] in roles)
         role_modes = tuple(item for item in varying if item[0] not in regions) or varying
-        outer_role = role_modes[0][0][:1]
-        inner_role = role_modes[-1][0][:1]
-        reloads = outer_role != global_outer
+        outer_role = role_modes[0][0][:1] if role_modes else ""
+        inner_role = role_modes[-1][0][:1] if role_modes else ""
+        # A side with no walked role never re-reads, whatever the global outer is.
+        reloads = bool(role_modes) and outer_role != global_outer
         original_unit = tuple(
             item for item in varying if item[0][:1] == inner_role)
         unit_modes = tuple(item for item in original_unit if item[0] not in regions)
@@ -1186,7 +1189,7 @@ def solution_dials(kernel, shape):
              if role_extents[name[:1]] > 1),
             outer_role,
         )
-        cap = max(1, role_extents[cap_role] * split_unit * vg)
+        cap = max(1, role_extents.get(cap_role, 1) * split_unit * vg)
         plr_name = "PrefetchLocalRead" + side
         plr = value(plr_name)
         if plr == -1:
