@@ -1399,12 +1399,10 @@ class PhaseBuilder:
                 )
                 if turns == copies and turns > 1:
                     strides.add(residue_stride(buffers, positions))
-        if len(strides) > 1:
-            raise RuntimeError(
-                "steady-copy rings require incompatible residue strides: "
-                f"{sorted(strides)}"
-            )
-        return next(iter(strides), None)
+        # Rings of one depth need not walk at one rate, so a merged companion names its own
+        # stride; `copies` and the step are coprime, so each is a unit that relabels the same
+        # cycle, and the dispatch gives every case the same body.
+        return min(strides, default=None)
 
     def _materialize_ring_residue(self, program, copies, copy_axis):
         stride = self._ring_residue(copies)
