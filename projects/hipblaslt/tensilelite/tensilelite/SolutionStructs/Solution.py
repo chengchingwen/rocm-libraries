@@ -9754,6 +9754,12 @@ class Solution(collections.abc.Mapping):
     if state["ExtraLatencyForLR"] < 0 and not (state["DirectToVgprA"] or state["DirectToVgprB"]):
       state["ExtraLatencyForLR"] = 0
 
+    # The persistent loop is a second dynamic axis the loop model does not model, so
+    # every kernel on it is wrong whether or not PAP or RAP is layered on top.
+    if isPersistent(state) and state.get("UseLoopModel"):
+      reject(state, printRejectionReason, "UseLoopModel not supported with a persistent kernel")
+      return
+
     # ReuseAcrossPersistent holds A (and its MX scales) for the whole K extent in
     # VGPRs across persistent iterations, so every tile after the first reuses
     # them instead of reloading. That is only sound when every tile a workgroup
@@ -9767,11 +9773,6 @@ class Solution(collections.abc.Mapping):
     # kernel["HalfPLR"], so a precondition that is not rejected here reaches the
     # emitters as a kernel that claims RAP without being able to honour it.
     if state["ReuseAcrossPersistent"]:
-      # The second emission of the compute section gives the GIR frame analysis a
-      # rotating generation with no loop, which aborts StinkyTofu.
-      if state.get("UseLoopModel"):
-        reject(state, printRejectionReason, "UseLoopModel not supported with ReuseAcrossPersistent")
-        return
       # What RAP needs is the persistent loop, which StreamK 3 with DP-only tiles
       # supplies on its own. PrefetchAcrossPersistent is an independent
       # optimisation layered on the same loop, so RAP does not require it; the
