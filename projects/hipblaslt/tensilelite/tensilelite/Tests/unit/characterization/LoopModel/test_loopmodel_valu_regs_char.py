@@ -11,7 +11,9 @@ Two on ``KernelWriterAssembly``:
                      sizes the tail loop's ValuA/ValuB window: one MatrixInstK
                      slab plus whatever the ring depth carries ahead of it.
 
-and ``StateValues.numVgprBufferFor``, which the tail-window size asks for the ring depth.
+and the free function ``numVgprBufferFor``, which the tail-window size asks for the ring
+depth.  It takes a states record rather than being a method on one, so the stub below is
+plain data -- which is the whole point of the shape.
 
 All three read state off the writer rather than emitting, so they are driven
 through a stub carrying only the fields they touch -- the same shape
@@ -21,7 +23,7 @@ assertions rather than snapshots.
 
 import pytest
 
-from tensilelite.KernelWriter import StateValues
+from tensilelite.KernelWriter import numVgprBufferFor
 from tensilelite.KernelWriterAssembly import KernelWriterAssembly
 
 
@@ -41,8 +43,6 @@ class _OperandState:
 
 
 class _States:
-    numVgprBufferFor = StateValues.numVgprBufferFor
-
     def __init__(self, perBlockA=8, perBlockB=8, buffers=None, shared=1):
         self.bpr = 4
         self.a = _OperandState(perBlockA)
@@ -129,20 +129,20 @@ def test_tdm_tp_by_char_raises_for_an_unknown_tensor_char():
         writer.tdmTpByChar("Z")
 
 
-# --- StateValues.numVgprBufferFor ----------------------------------------
+# --- numVgprBufferFor --------------------------------------------------
 
 
 @pytest.mark.parametrize("tc", ["A", "B", "MXSA", "MXSB"])
 def test_operand_num_vgpr_buffer_prefers_the_per_operand_count(tc):
     states = _States(buffers={tc: 3}, shared=1)
-    assert states.numVgprBufferFor(tc) == 3
+    assert numVgprBufferFor(states, tc) == 3
 
 
 @pytest.mark.parametrize("tc", ["A", "B", "MXSA", "MXSB"])
 def test_operand_num_vgpr_buffer_falls_back_to_the_shared_count(tc):
     """A zero per-operand field means allocation has not run yet."""
     states = _States(shared=2)
-    assert states.numVgprBufferFor(tc) == 2
+    assert numVgprBufferFor(states, tc) == 2
 
 
 # --- loopModelTailValuRegs ------------------------------------------------

@@ -506,7 +506,6 @@ def _ksOwner(**over):
     """A solution the writer accepts as TDMFuse=2 / A_MX on four waves."""
     state = dict(TDMFuse=2, TDMInst=3, NumWaves=4, TDMSplit=0, UseSubtileImpl=False,
                  enableTDMA=True, enableTDMB=True, enableTDMMetadata=False,
-                 HalfPLR=0, _HalfPLR=0,
                  ProblemType={"MXBlockA": 32, "MXBlockB": 32})
     state.update(over)
     return state
