@@ -10123,6 +10123,21 @@ class KernelWriterAssembly(KernelWriter):
               module.add(SMovB32(
                   dst=sgpr(f"tdm{owner}Group0+0"), src=1,
                   comment="ULM tail: re-enable descriptor silenced by SuppressNoLoadLoop"))
+            # No TDM_GROUPS row names the metadata, so tdmDescriptorOwners never yields it
+            # and it comes back on its own. The tail metadata load reads this word.
+            if kernel["enableTDMMetadata"]:
+              module.add(SMovB32(
+                  dst=sgpr("tdmMetadataGroup0+0"), src=1,
+                  comment="ULM tail: re-enable metadata descriptor"))
+              if self.isTdmWaveSeparated(kernel):
+                # Restore initTDMDescriptor's NULL metadata descriptor on the odd waves.
+                self._emitTdmWaveParitySCCAuto(
+                    module, kernel,
+                    comment="metadata WaveSeparated: odd wave carries no metadata",
+                    tmpTag="tdmMetadataNullParityUlm")
+                module.add(SCMovB32(
+                    dst=sgpr("tdmMetadataGroup0+0"), src=0,
+                    comment="odd wave: NULL metadata descriptor (count = 0)"))
           else:
             # If the tail loop is suppressed, then final iterations will have moved the Srd base forward
             # (and also moved back the srd shadow limit) and slammed Limit to 0, so need to 'undo'
@@ -15916,7 +15931,8 @@ class KernelWriterAssembly(KernelWriter):
         # this path's TDM gate; graPrefetchSilenceMask uses the enableTDM flags.
         self.graSilenceLastPrefetch(
             kernel, imod.header,
-            tdm=bool(kernel["_HalfPLR"] or kernel["ReuseAcrossPersistent"]))
+            tdm=bool(kernel["_HalfPLR"] or kernel["ReuseAcrossPersistent"]),
+            metadata=bool(kernel["_HalfPLR"]))
 
     if tc == "A" and kernel["enableTDMA"]:
       comp: TensorDataMoverLoad = TensorDataMoverLoad.find(self)
@@ -29751,8 +29767,12 @@ class KernelWriterAssembly(KernelWriter):
     Metadata advances its own descriptor from GlobalReadIncsMetadata for every wave
     count. The stagger removal and the StreamK K-offset read that increment after the
     unrolled loop, so the step is always masked in a temporary.
+
+    `_HalfPLR`, not the dial: this mask only pairs with the A/B masks the legacy arms of
+    globalReadIncrementAB emit, and those read `_HalfPLR` too. The two values differ only
+    under UseLoopModel, where the dial names a loop order and no A/B increment is masked.
     """
-    return bool(kernel["HalfPLR"]) and prefetchIndex == 0 and kernel["enableTDMMetadata"] \
+    return bool(kernel["_HalfPLR"]) and prefetchIndex == 0 and kernel["enableTDMMetadata"] \
       and not kernel.get("UseSubtileImpl")
 
   def hplrLastIterCompare(self, kernel, tmpSgpr: Optional[int]) -> Module:
@@ -29787,11 +29807,16 @@ class KernelWriterAssembly(KernelWriter):
       comment="no increment on the last iters"))
     return mod
 
-  def graSilenceLastPrefetch(self, kernel, mod, *, tdm: bool) -> None:
+  def graSilenceLastPrefetch(self, kernel, mod, *, tdm: bool, metadata: bool) -> None:
     """Zero the last PGR iterations' loads, appended to ``mod``.
 
     ``tdm`` selects the mover. A TDM kernel zeroes the descriptor enable word. A buffer-load
     kernel zeroes the SRD limit. The caller decides ``tdm``; the two call sites do not agree.
+
+    ``metadata`` says whether the sparse metadata descriptor belongs to the silenced set. It
+    is a second caller decision for the same reason ``tdm`` is: the legacy arm silences it
+    only under HalfPLR, which repairs the descriptor afterwards, while the loop model silences
+    every descriptor its body loads through and rebuilds them all for the tail.
     """
     loopIdx = self.states.unrollIdx
     if tdm:
@@ -29811,7 +29836,7 @@ class KernelWriterAssembly(KernelWriter):
             mod.add(SCMovB32(dst=sgpr("tdmMXSAGroup0+0"), src=0, comment=""))
           if kernel["ProblemType"]["MXBlockB"]:
             mod.add(SCMovB32(dst=sgpr("tdmMXSBGroup0+0"), src=0, comment=""))
-        if kernel["_HalfPLR"] and kernel["enableTDMMetadata"]:
+        if metadata and kernel["enableTDMMetadata"]:
           mod.add(SCMovB32(dst=sgpr("tdmMetadataGroup0+0"), src=0, comment=""))
     else:
       mod.add(SCmpLeI32(
@@ -29846,9 +29871,13 @@ class KernelWriterAssembly(KernelWriter):
     # behind that would reach past the K this tile covers.
     if not kernel["SuppressNoLoadLoop"] or self.rapTdmPrefetchIsDead(kernel):
       return
+    # The metadata descriptor is one of the body's movers, so it is silenced with the rest:
+    # the sentence above is only true when NO descriptor is left loading past this tile's K.
+    # calculateLoopNumIter's loop-model tail arm brings it back with the others.
     self.graSilenceLastPrefetch(
         kernel, mod,
-        tdm=bool(kernel.get("enableTDMA", False) and kernel.get("enableTDMB", False)))
+        tdm=bool(kernel.get("enableTDMA", False) and kernel.get("enableTDMB", False)),
+        metadata=True)
 
   def graIncrementMask(self, kernel, tPA, tPB) -> Module:
     mod = Module("graIncrementMask")

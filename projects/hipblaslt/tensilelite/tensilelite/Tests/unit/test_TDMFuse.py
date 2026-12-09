@@ -505,7 +505,8 @@ def test_shared_scale_set_needs_wave_separation():
 def _ksOwner(**over):
     """A solution the writer accepts as TDMFuse=2 / A_MX on four waves."""
     state = dict(TDMFuse=2, TDMInst=3, NumWaves=4, TDMSplit=0, UseSubtileImpl=False,
-                 enableTDMA=True, enableTDMB=True,
+                 enableTDMA=True, enableTDMB=True, enableTDMMetadata=False,
+                 HalfPLR=0, _HalfPLR=0,
                  ProblemType={"MXBlockA": 32, "MXBlockB": 32})
     state.update(over)
     return state
@@ -624,6 +625,51 @@ def test_loop_model_snll_mask_uses_base_descriptor_owners(fuse, name, problem):
     text = str(mask)
     for name in writer.tdmLastIterDisableSgprs(state):
         assert name in text
+
+
+def _snllMaskWriter():
+    return Stub(
+        states=types.SimpleNamespace(unrollIdx=0),
+        rapTdmPrefetchIsDead=lambda _kernel: False,
+        loopCounter=lambda _kernel, _loop_idx: 0,
+    )
+
+
+@pytest.mark.parametrize("sparse", [1, 2])
+def test_loop_model_snll_mask_silences_the_sparse_metadata(sparse):
+    """The loop model silences every descriptor its body loads through, metadata included.
+
+    A descriptor left armed keeps loading over the last PrefetchGlobalRead iterations and
+    reads past the K this tile covers (upstream AIHPSPAR-296, fixed there for HalfPLR).
+    """
+    state = _ksOwner(
+        ProblemType={"MXBlockA": 0, "MXBlockB": 0, "Sparse": sparse},
+        UseLoopModel=True,
+        enableTDMMetadata=True,
+        SuppressNoLoadLoop=True,
+        PrefetchGlobalRead=2,
+    )
+    mask = Module("ULM SNLL mask")
+    _snllMaskWriter().graPrefetchSilenceMask(state, mask)
+    assert "tdmMetadataGroup0+0" in str(mask)
+
+
+def test_legacy_snll_mask_leaves_the_metadata_to_half_plr():
+    """The legacy arm repairs the descriptor itself, so only HalfPLR silences it there."""
+    writer = _snllMaskWriter()
+    state = _ksOwner(
+        ProblemType={"MXBlockA": 0, "MXBlockB": 0, "Sparse": 1},
+        enableTDMMetadata=True,
+        ReuseAcrossPersistent=True,
+        SuppressNoLoadLoop=True,
+        PrefetchGlobalRead=2,
+    )
+    for halfPlr, expected in ((0, False), (1, True)):
+        mask = Module("legacy SNLL mask")
+        writer.graSilenceLastPrefetch(
+            dict(state, HalfPLR=halfPlr, _HalfPLR=halfPlr), mask,
+            tdm=True, metadata=bool(halfPlr))
+        assert ("tdmMetadataGroup0+0" in str(mask)) is expected
 
 
 @pytest.mark.parametrize("over", [dict(enableTDMB=False), dict(UseSubtileImpl=True)])
@@ -2541,6 +2587,7 @@ def _sparseState(fuse, mx, numWaves, sparse, enableTDMMetadata=True):
     state["ProblemType"]["Sparse"] = sparse
     state["enableTDMMetadata"] = enableTDMMetadata
     state["HalfPLR"] = 0
+    state["_HalfPLR"] = 0
     return state
 
 
