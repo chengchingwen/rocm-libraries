@@ -3848,6 +3848,22 @@ def test_copy_shape_residue_is_generic(buffers, period, copies, stride):
     assert residue_stride(buffers, period) == stride
 
 
+@pytest.mark.parametrize(
+    "buffers,periods", ((9, (8, 2)), (8, (3, 5)), (5, (1, 2, 3, 4)))
+)
+def test_rings_of_one_depth_name_interchangeable_residues(buffers, periods):
+    """One ring depth, several rates: each stride relabels the one cycle, none reshapes it."""
+    from math import gcd
+    from tensilelite.LoopModel.skeleton import residue_stride
+
+    copies = {buffers // gcd(buffers, period) for period in periods}
+    assert copies == {buffers}, "the rates must all close after the same number of copies"
+    for period in periods:
+        stride = residue_stride(buffers, period)
+        assert gcd(stride, buffers) == 1
+        assert {stride * copy % buffers for copy in range(buffers)} == set(range(buffers))
+
+
 @pytest.mark.parametrize("copies", (2, 3, 4, 5))
 def test_copy_steady_materializes_requested_copy_count(copies):
     from tensilelite.LoopModel.skeleton import PhaseBuilder
