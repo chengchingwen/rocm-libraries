@@ -222,7 +222,23 @@ def requested_read_ahead(theta, operand, depths=None) -> int:
     if depths is None:
         return want
     want = min(want, prefetch_capacity(operand, depths))
-    return _staged_prefetch_cap(theta, operand, want)
+    return _preload_cap(theta, operand, _staged_prefetch_cap(theta, operand, want))
+
+
+def _preload_cap(theta, operand, want) -> int:
+    """Deepest lead the prologue can warm.
+
+    The retimed steady read issues `prefetch_distance_for` positions ahead, so that many
+    positions must hold data when the loop starts, and the warm-up has one tile per carrier
+    to fill them with -- each covering the carrier's own step of the walk.
+    """
+    positions = (
+        len(preload_leaders(theta, operand))
+        * geometry.carrier_walk_step(theta, operand)
+    )
+    while want > 0 and prefetch_distance_for(theta, operand, want) > positions:
+        want -= 1
+    return want
 
 
 def prefetch_capacity(operand, depths) -> int:
@@ -819,6 +835,42 @@ def _all_varying_coords(theta, varying):
     ]
 
 
+def preload_leaders(theta, operand):
+    """Distinct physical tiles the prologue can warm, in issue order.
+
+    One merged read carries a whole band of tiles, so only the leader of each carrier names
+    a read the warm-up can issue.
+    """
+    varying = set(geometry.presence(theta, operand))
+    if not varying:
+        return []
+    read = operand.trajectory.fragment_fill
+    coverage = getattr(read, "coverage", None) if read is not None else None
+    factors = geometry.coverage_factors(theta, operand, coverage)
+    merged = {name for name, _extent in geometry.coverage_candidate_axes(theta, operand)}
+    leaders, seen = [], set()
+    for coord in _all_varying_coords(theta, varying):
+        if not all(
+            int(coord.get(axis, 0)) % max(1, int(factor)) == 0
+            for axis, factor in factors.items()
+        ):
+            continue
+        carrier = geometry.coverage_carrier_of(theta, operand, coverage, coord)
+        if carrier is not None:
+            key = (carrier,) + tuple(
+                sorted(
+                    (name, int(value))
+                    for name, value in coord.items()
+                    if name not in merged
+                )
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+        leaders.append(coord)
+    return leaders
+
+
 BAND_EMPTY = "band-empty"
 CAPACITY = "capacity"
 ASSIGNMENT = "assignment"
@@ -1393,38 +1445,14 @@ class QuantityTable:
         return slots, src_slot
 
     def preloaded_tiles(self, op, prefetch_units):
-        """Leading physical tiles covered by the selected operand prefetch."""
-        if not prefetch_units:
+        """Leading physical tiles covered by the realized operand prefetch."""
+        if not prefetch_units or self.selected_lead(op) < 1:
             return []
-        theta = self.theta
-        varying = set(geometry.presence(theta, op))
-        if not varying or self.selected_lead(op) < 1:
-            return []
-        read = op.trajectory.fragment_fill
-        coverage = getattr(read, "coverage", None) if read is not None else None
-        factors = geometry.coverage_factors(theta, op, coverage)
-        merged = {name for name, _extent in geometry.coverage_candidate_axes(theta, op)}
-        leaders, seen = [], set()
-        for coord in _all_varying_coords(theta, varying):
-            if not all(
-                int(coord.get(axis, 0)) % max(1, int(factor)) == 0
-                for axis, factor in factors.items()
-            ):
-                continue
-            carrier = geometry.coverage_carrier_of(theta, op, coverage, coord)
-            if carrier is not None:
-                key = (carrier,) + tuple(
-                    sorted(
-                        (name, int(value))
-                        for name, value in coord.items()
-                        if name not in merged
-                    )
-                )
-                if key in seen:
-                    continue
-                seen.add(key)
-            leaders.append(coord)
-        count = self.selected_lead(op) * geometry.group_prefetch_unit_positions(theta, op)
+        leaders = preload_leaders(self.theta, op)
+        # The warm-up answers the lead the steady read was RETIMED by, not the one asked for:
+        # warming a position the loop refills anyway is a read nobody waits for.
+        count = (self.realized_lead(op, prefetch_units)
+                 * geometry.group_prefetch_unit_positions(self.theta, op))
         return leaders[: min(len(leaders), count)]
 
     def refusal(self, op, group, prefetch_units):

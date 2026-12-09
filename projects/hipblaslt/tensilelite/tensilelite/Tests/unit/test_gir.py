@@ -293,8 +293,8 @@ def test_hilnmx_companion_lead_covers_parent_tiles_in_loop_order():
     assert by_gap == {0: {0, 1}, 1: {0, 1}}
 
 
-def test_uncapped_plr3_mxsb_exposes_its_ring2_prologue_reload(monkeypatch):
-    """The decoder must preserve PLR3 so GIR sees the third fill rather than silently making PLR2."""
+def test_uncapped_plr3_mxsb_warms_the_ring2_it_realizes_not_the_plr3_it_asked(monkeypatch):
+    """The decoder must preserve PLR3 as the REQUEST and warm only the two the ring realizes."""
     monkeypatch.setattr(
         adapter,
         "_companion_read_lead",
@@ -302,14 +302,17 @@ def test_uncapped_plr3_mxsb_exposes_its_ring2_prologue_reload(monkeypatch):
     )
     theta = _asymmetric_hilnmx_plr3_theta()
     decoded = decode_theta(theta)
-    assert decoded.profile.quantities.selected_lead(theta.op("MXSB")) == 3
+    quantities = decoded.profile.quantities
+    operand = theta.op("MXSB")
+    selected = quantities.selected_lead(operand)
+    # The request survives the decode; only two of its three generations fit the ring, and the
+    # prologue warms those two -- a third would name a position the steady trip refills anyway.
+    assert selected == 3
+    assert quantities.realized_lead(operand, selected) == 2
+    assert len(quantities.preloaded_tiles(operand, selected)) == 2
 
     program = lower_to_gir(decoded.program, decoded.profile)
-    violations = check_plan(program)
-    assert any(
-        "REDUNDANT-RELOAD" in violation and "MXSB" in violation
-        for violation in violations
-    )
+    assert check_plan(program) == []
 
 
 def test_verify_loop_model_initializes_and_checks_without_emitting(monkeypatch):
