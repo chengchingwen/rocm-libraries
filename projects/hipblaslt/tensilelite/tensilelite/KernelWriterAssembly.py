@@ -29242,7 +29242,8 @@ class KernelWriterAssembly(KernelWriter):
 
     return self.tdmWaveSelect(tps, ranges, "WaveIdx", "TDMIncSeed", _body)
 
-  def resetTDMDescriptorForTail(self, kernel: Mapping, tP: Mapping, tmpSgprWaveOffset = None) -> Module:
+  def resetTDMDescriptorForTail(self, kernel: Mapping, tP: Mapping, tmpSgprWaveOffset = None,
+                                descTc: str = None) -> Module:
     comp: TensorDataMoverLoad = TensorDataMoverLoad.find(self)
     tc: str = tP['tensorChar']
     tlu: int = tP["tlu"]
@@ -29251,9 +29252,13 @@ class KernelWriterAssembly(KernelWriter):
     numComp = tdmWaveComponents(kernel, tc)[0]
 
     mod = Module(f"Reset TDM Descriptor For Tail {tc}")
+    # WHICH REGISTERS THE RESET WRITES MUST BE THE ONES THE LOADS READ. Wave-separated members
+    # share one descriptor set, named after the even member, and the parity picks the VALUES
+    # (tdmABIncs) rather than the register. A member resetting `tdm<its own>Group*` would leave
+    # the set the tensor_loads name untouched on its waves.
     def descSgprName(idx: int) -> str:
       assert idx < 2
-      return f"tdm{tc}Group{idx}"
+      return f"tdm{descTc or tc}Group{idx}"
 
     dtype: DataType = kernel["ProblemType"][f"DataType{tc}"]
     du: int = kernel["DepthU"]
@@ -29585,6 +29590,11 @@ class KernelWriterAssembly(KernelWriter):
       mod.add(VReadfirstlaneB32(sgpr(waveIdSgprIdx), vgpr("Serial"), "first tId"))
       mod.add(SLShiftRightB32(sgpr(waveIdSgprIdx), ceil(log2(wavelen)), sgpr(waveIdSgprIdx), "wId=fTid // wavelen"))
 
+      # The set's descriptor registers: the even member's, as every other reader names them
+      # (`_tdmPairedParityOrder(...)[0]`). None on the range path, which is not a parity pair.
+      sharedTc = (self._tdmPairedParityOrder(kernel, tps[0], tps[1])[0]["tensorChar"]
+                  if ranges is None and len(tps) == 2 else None)
+
       def _arm(i, numComp, sliceFn):
         tp = tps[i]
         isMX, unrolledMajor, mxKSplitting = _memberFacts(tp, numComp)
@@ -29598,7 +29608,7 @@ class KernelWriterAssembly(KernelWriter):
           mod.add(SMulI32(sgpr(waveOfstSgprIdx), sgpr(waveOfstSgprIdx),
                           int(du // numComp // _waveSplitDiv),
                           "wOffset = wOffset * du // numpComp"))
-        mod.add(self.resetTDMDescriptorForTail(kernel, tp, wOfstSgprId))
+        mod.add(self.resetTDMDescriptorForTail(kernel, tp, wOfstSgprId, descTc=sharedTc))
 
       if ranges is None:
         assert len(tps) == 2, f"the parity reset takes exactly two members, got {names}"
