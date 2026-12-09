@@ -1,23 +1,6 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-# UseLoopModel: mxf8 (both operands scaled), TN.
-#
-# Every dial crossed with every other: HalfPLR, WmmaInnerOrder,
-# WmmaOuterOrder, TDMSplitA, TDMSplitB and TDMFuse.  Splitting them into
-# separate files would test each alone, which is not the question -- the
-# question is what their combinations do to the ring and the walk.  The
-# file axis is therefore datatype and transpose, and mxf8 is TN only.
-#
-# Split out of the single ulm_gfx1250.yaml, which at 57316 kernels ran past the 3600 s
-# per-config client timeout.  Each file here keeps ONE dial under test and shares the
-# base sweep below, so its size is base x dial x blocks and a re-shard is a table edit.
-#
-# Base sweep, every block: UseLoopModel on, ScheduleIterAlg 4 (StinkyTofu; SIA 0 is not
-# a loop-model path), PrefetchGlobalRead 1/2, per-operand PrefetchLocalReadA/B 1/3,
-# VectorWidthA/B auto/1/2, two MIWaveTile x MIWaveGroup shapes ([4,4]x[2,2] = four waves
-# on a 128x128 macro tile, [4,1]x[1,4] = four waves on 64x64), and DepthU at four times
-# MatrixInstK so every kernel runs several unrolled trips.
 TestParameters:
   marks: [skip-gfx900, skip-gfx906, skip-gfx908, skip-gfx90a, skip-gfx940, skip-gfx941, skip-gfx942, skip-gfx950, skip-gfx1010, skip-gfx1011, skip-gfx1012, skip-gfx1030, skip-gfx1100, skip-gfx1101, skip-gfx1102, skip-gfx1200, skip-gfx1201] # not supported by arch
 GlobalParameters:
@@ -44,7 +27,6 @@ GlobalParameters:
 
 BenchmarkProblems:
 
-  # mxf8 TN
   -
     -
       OperationType: GEMM
