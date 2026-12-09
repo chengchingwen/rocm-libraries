@@ -13193,7 +13193,9 @@ class KernelWriterAssembly(KernelWriter):
     self._mxSplatGen[key] = self._mxSplatGen.get(key, 0) + 1
 
   def _emitMxSplatBeforeWmma(self, kernel, tP_MX, mappedIdx, innerUnroll, vregSetIdx,
-                             vgprPerInputMX, m, u, iui, imod):
+                             vgprPerInputMX, m, u, iui, imod, name=None, emitted=None):
+    """`name` maps a scale index to the register holding it and `emitted` memoizes the bytes
+    already splatted; the loop model passes both, naming through its own allocation."""
     tc = tP_MX["tensorChar"]
     if not self._mxSplatInPlace(kernel, tc):
       return
@@ -13205,27 +13207,30 @@ class KernelWriterAssembly(KernelWriter):
     numVgpr = int(ceil(instruction.blockWidth))
     lastAbs = self.mxSplatLastUsedInGroup(kernel, tP_MX, valuStart, groupBytes)
     destStart = self.mxSplatLoadDestStart(kernel, tP_MX, valuStart, groupBytes, numVgpr)
-    # Keyed like _mxSplatNoteLoad, by the buffer the load wrote: under RAP that is
-    # the absolute resident index, not the wrapped m.
-    key = (tc, self.rapResidentBufferIdx(kernel, tc, u, m), iui, valuStart)
-    gen = getattr(self, "_mxSplatGen", {}).get(key, 0)
-    if not hasattr(self, "_mxSplatEmitted"):
-      self._mxSplatEmitted = {}
-      self._mxSplatGenSeen = {}
-    if self._mxSplatGenSeen.get(key) != gen:
-      self._mxSplatEmitted[key] = set()
-      self._mxSplatGenSeen[key] = gen
-    emitted = self._mxSplatEmitted[key]
+    if name is None:
+      def name(idx):
+        return self.generateSrcStrForMFMA(kernel, tP_MX, innerUnroll, vregSetIdx,
+                                          vgprPerInputMX, m, u, iui, idx)
+    if emitted is None:
+      # Keyed like _mxSplatNoteLoad, by the buffer the load wrote: under RAP that is
+      # the absolute resident index, not the wrapped m.
+      key = (tc, self.rapResidentBufferIdx(kernel, tc, u, m), iui, valuStart)
+      gen = getattr(self, "_mxSplatGen", {}).get(key, 0)
+      if not hasattr(self, "_mxSplatEmitted"):
+        self._mxSplatEmitted = {}
+        self._mxSplatGenSeen = {}
+      if self._mxSplatGenSeen.get(key) != gen:
+        self._mxSplatEmitted[key] = set()
+        self._mxSplatGenSeen[key] = gen
+      emitted = self._mxSplatEmitted[key]
     if mappedIdx in emitted:
       return
 
     def _perm(destIdx):
       byteOff = destIdx - valuStart
       srcIdx = destStart + byteOff // 4
-      srcStr = self.generateSrcStrForMFMA(kernel, tP_MX, innerUnroll, vregSetIdx,
-                                          vgprPerInputMX, m, u, iui, srcIdx)
-      dstStr = self.generateSrcStrForMFMA(kernel, tP_MX, innerUnroll, vregSetIdx,
-                                          vgprPerInputMX, m, u, iui, destIdx)
+      srcStr = name(srcIdx)
+      dstStr = name(destIdx)
       imod.add(VPermB32(
           dst=vgpr(dstStr),
           src0=vgpr(srcStr),

@@ -152,11 +152,30 @@ class LdsReadTileContext:
     contiguousRowShape: int = 0
     # The 64K read windows this operand reserved a local-read address for, None = one per window.
     addressWindows: tuple = None
+    # SwizzleTensor{A,B} over TDM: the operand is pre-swizzled in global memory and copied to LDS
+    # untouched, so its read address comes from SwizzledTdmGeometry. None = not swizzled.
+    swzGeom: object = None
+    swzCompNO: object = None
+    swzReadStride: int = 0
 
 
 def _readAddressWindows(kernel, tc):
     """The reserved 64K read windows for `tc`, as `_lraFanOut` allocated their registers."""
     return (kernel.get("LDSSegInterleaveOffsets") or {}).get("readAddressWindows" + tc)
+
+
+def _swizzleRead(kernel, tP):
+    """(geometry, component rows, component stride) for a pre-swizzled operand, as
+    `LocalRead._localReadSwizzledTDM` derives them; (None, None, 0) when it is not swizzled."""
+    geom = tP.get("swzGeom") if tP.get("isSwizzledTDM") else None
+    if geom is None:
+        return None, None, 0
+    seg = kernel["LDSSegInterleaveOffsets"] if kernel.get("LDSSegmentInterleave") == 1 else {}
+    if (seg and seg.get("footprintPacked", False) and not seg.get("bBaseline", False)
+            and not geom.contiguous and geom.waveTile // geom.vw > 1):
+        return (geom, geom.nORows // (kernel["NumWaves"] // 2),
+                seg.get("readStrideBytes" + tP["tensorChar"], seg["writeStrideBytes"]))
+    return geom, None, 0
 
 
 def _abbrevToInstType(abbrev: str):
@@ -190,6 +209,9 @@ class LeafFacts:
     src_for_mfma: object
     acc_index: object
     scale_sel: object
+    emit_mx_splat: object
+    mx_splat_in_place: object
+    mx_splat_dest: object
     lds_boundary: object
     load_region: object
     global_read: object
@@ -218,6 +240,9 @@ def facts_from_writer(writer) -> LeafFacts:
         src_for_mfma=writer.generateSrcStrForMFMA,
         acc_index=writer.accVgprReadWriteIndex,
         scale_sel=writer.mxsTileSpanScaleSel,
+        emit_mx_splat=writer._emitMxSplatBeforeWmma,
+        mx_splat_in_place=writer._mxSplatInPlace,
+        mx_splat_dest=writer.mxSplatLoadDestStart,
         lds_boundary=writer.tdmSplitLdsBoundary,
         load_region=writer.tdmLoadRegionGir,
         global_read=writer.globalReadDo,
@@ -239,6 +264,7 @@ class LeafEmitters:
     def __init__(self, facts, reg_depth=1):
         self.facts = facts
         self.reg_depth = reg_depth or 1
+        self._mxSplatEmitted = {}
 
     def _ringWidth(self, tc) -> int:
         """The rotation width for operand `tc`, for the `m = u % W` fallback only.  Every
@@ -262,6 +288,30 @@ class LeafEmitters:
             kernel["InnerUnroll"],
             linear,
         )
+
+    # ------------------------------------------------- MXBlock == MatrixInstK in-place splat
+    # The packed scale bytes arrive in one register of the group and a v_perm expands each to
+    # SSSS.  mfmaIter emits that, and this path discards mfmaIter's module, so the leaf calls
+    # the same routine -- named through the model's allocation, with a memo the model owns.
+
+    def _mxSplatGroup(self, tP_MX, idx):
+        """(group base, bytes) of the splat group holding mapped scale index `idx`."""
+        groupBytes = int(tP_MX["localReadInstruction"].blockWidth * 4)
+        return (idx // groupBytes) * groupBytes if groupBytes > 0 else 0, groupBytes
+
+    def _mxSplatNames(self, kernel, tc, base, slot, unit, vgprPerInput):
+        """Mapped scale index -> the register the model holds it in, as emitWmmaTile names it."""
+        def name(idx):
+            offset = _slot_offset(idx, slot) if unit is None else unit
+            return self._valuSymbol(kernel, tc, base + offset * vgprPerInput)
+        return name
+
+    def _mxSplatMemo(self, tc, base, iui, valuStart):
+        return self._mxSplatEmitted.setdefault((tc, base, iui, valuStart), set())
+
+    def _mxSplatReload(self, tc, base, iui, valuStart):
+        """A new packed load landed in the group: every byte must be splatted again."""
+        self._mxSplatEmitted.pop((tc, base, iui, valuStart), None)
 
     # ------------------------------------------------------------------ WMMA compute leaf
     def buildMfmaContext(self, kernel, tPA, tPB) -> MfmaTileContext:
@@ -444,6 +494,7 @@ class LeafEmitters:
         # ---- MICROSCALED: the same opcode, plus the two scale registers and a block modifier ---
         #
         mxaStr = mxbStr = None
+        mA_idx = mB_idx = None
         selA = selB = 0
         if tPA.get("MX") is not None:
             mA_idx, selA = facts.scale_sel(kernel, tPA["MX"], idxA)
@@ -476,6 +527,21 @@ class LeafEmitters:
         if mxbStr is None:
             mxbStr = (vgpr("ValuMXSDummy") if kernel["ProblemType"]["MXBlockA"] == 32
                       else vgpr("ValuMXSDummy", 2))
+
+        # Expand the packed scale bytes before the WMMA that reads them.
+        for tP_MX, mIdx, mBuf, base, slot, unit, perInput in (
+                (tPA.get("MX"), mA_idx, mMXA, baseMXA, slotMXA, unitMXA, ctx.vgprPerInputMXSA),
+                (tPB.get("MX"), mB_idx, mMXB, baseMXB, slotMXB, unitMXB, ctx.vgprPerInputMXSB)):
+            if tP_MX is None or mIdx is None or base is None:
+                continue
+            tcMX = tP_MX["tensorChar"]
+            valuStart, groupBytes = self._mxSplatGroup(tP_MX, mIdx)
+            if groupBytes <= 0:
+                continue
+            facts.emit_mx_splat(
+                kernel, tP_MX, mIdx, kernel["InnerUnroll"], vregSetIdx, perInput, mBuf, u, iui,
+                imod, name=self._mxSplatNames(kernel, tcMX, base, slot, unit, perInput),
+                emitted=self._mxSplatMemo(tcMX, base, iui, valuStart))
 
         # The scale operands follow the SAME tile01/SourceSwap swap as the data operands, because
         # `matrix_a_scale`/`matrix_b_scale` name the operand POSITIONS, not A and B.
@@ -750,9 +816,15 @@ class LeafEmitters:
             # segment jump is the wave stride's (LraTileAssignment forces segILWaveSpansComp).
             segRowShape = segCompCols = segWriteStrideBytes = 0
 
+        swzGeom, swzCompNO, swzReadStride = _swizzleRead(kernel, tP)
+        if swzGeom is not None and len(fragments) != swzGeom.stack * swzGeom.numKChunk:
+            raise NotImplementedError(
+                "LoopModel swizzled %s: %u read fragments against the host layout's %u"
+                % (tc, len(fragments), swzGeom.stack * swzGeom.numKChunk))
         return LdsReadTileContext(
             segRowShape=segRowShape, segCompCols=segCompCols,
             segWriteStrideBytes=segWriteStrideBytes, contiguousRowShape=contiguousRowShape,
+            swzGeom=swzGeom, swzCompNO=swzCompNO, swzReadStride=swzReadStride,
             addressWindows=_readAddressWindows(kernel, tc),
             tc=tc, tile01=tile01, LocalReadX=LocalReadX, blockWidth=blockWidth,
             bpeDS=tP["bpeDS"], LdsPad=LdsPad, ldsBlockSizePerPad=kernel["LdsBlockSizePerPad%s" % tc],
@@ -845,9 +917,16 @@ class LeafEmitters:
                    "" if gen is None else ",gen=%u" % gen, bufferIdx))
         # ONE ds_read PER FRAGMENT.  The list is dtype-derived (`buildLdsReadContext`), so this
         # loop is the same for bf16's two reads and fp8's four; `unrollElems` is a displacement
-        for unrollElems, fragReg in ctx.fragments:
+        for fragIdx, (unrollElems, fragReg) in enumerate(ctx.fragments):
             raw = base + int(unrollElems * ctx.UnrollStride * ctx.bpeDS)
             ldsOff = _pad(raw) + regionOff
+            if ctx.swzGeom is not None:
+                # Pre-swizzled in LDS: the address is the host layout's, not the tile/unroll walk
+                # above. The register walk is the same, so only the offset is replaced.
+                geom = ctx.swzGeom
+                sub, r = divmod(fragIdx, geom.numKChunk)
+                _, ldsOff = geom.readOffsetBytes(regTileIdx, r, kAddr * geom.kStepPerMI,
+                                                 ctx.swzCompNO, ctx.swzReadStride, sub)
             off_split, srcAddr = comp.cal_offset_srcAddr(ctx.maxLDSConstOffset, tc, ldsOff)
             if ctx.addressWindows is not None:
                 # A reserved-window layout skips unreachable windows, so the register is that
@@ -867,6 +946,13 @@ class LeafEmitters:
                        ctx.wtRegStride * (regSlot if regSlot is not None
                                          else regTileIdx // ctx.tilePerRead))
                       + fragReg)
+            # The packed bytes land in the register the splat reads them back from.  Gated on
+            # `regBase`, as emitWmmaTile's splat is, so the two sides cannot disagree.
+            if regBase is not None and facts.mx_splat_in_place(kernel, tc):
+                valuStart, groupBytes = self._mxSplatGroup(tP, int(regOff))
+                regOff = facts.mx_splat_dest(kernel, tP, valuStart, groupBytes,
+                                             int(ceil(ctx.blockWidth)))
+                self._mxSplatReload(tc, regBase, iui, valuStart)
             dst = (vgpr(self._valuSymbol(
                        kernel, tc, regBase + int(regOff)), ctx.blockWidth)
                    if regBase is not None else
