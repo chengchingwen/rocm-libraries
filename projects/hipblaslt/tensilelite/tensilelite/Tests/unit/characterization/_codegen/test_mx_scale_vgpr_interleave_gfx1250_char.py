@@ -47,6 +47,9 @@ _CONFIGS = [
     ("loopmodel_mxf8_scale_buffers.yaml", False),
     ("loopmodel_mxf8_three_mxsa_buffers.yaml", False),
 ]
+
+# Where MXScaleVgprInterleaveExtraVgpr changes the emitted kernel.
+_EXTRA_VGPR_CHANGES = {"loopmodel_mxf8_three_mxsa_buffers.yaml"}
 _IDS = [name for name, _ in _CONFIGS]
 _VGPRS = re.compile(r"\.amdhsa_next_free_vgpr\s+(\d+)")
 
@@ -265,8 +268,8 @@ def _emit_with_extra_vgpr(name, tmp_path_factory, values="true", limit=8):
 
 @pytest.fixture(scope="module", params=_CONFIGS, ids=_IDS)
 def kernels_extra_requested(request, tmp_path_factory):
-    name, tight = request.param
-    return tight, _emit(name), _emit_with_extra_vgpr(name, tmp_path_factory)
+    name, _tight = request.param
+    return name in _EXTRA_VGPR_CHANGES, _emit(name), _emit_with_extra_vgpr(name, tmp_path_factory)
 
 
 @pytest.fixture(scope="module", params=[c for c in _CONFIGS if c[1]], ids=[c[0] for c in _CONFIGS if c[1]])
@@ -276,19 +279,20 @@ def kernels_extra_vgprs(request, tmp_path_factory):
 
 
 def _without_random_labels(src):
-    # The cluster barrier labels carry a random suffix that differs between two emissions.
-    return re.sub(r"(skipCBPreSignal_)[A-Za-z0-9]{16}", r"\1X", src)
+    # The cluster barrier labels carry a random suffix that differs between two emissions. The
+    # loop-counter guard spells its own with an LCL_ infix, so strip that form too.
+    return re.sub(r"(skipCBPreSignal_(?:LCL_)?)[A-Za-z0-9]{16}", r"\1X", src)
 
 
 def test_extra_vgpr_is_folded_unless_the_layout_needs_it(kernels_extra_requested):
     # Solution folds True into False when the conflict-free layout fits the default span: the kernel is
     # then identical to the one without the parameter. Where it does not fit, True changes the layout.
     # (The harness canonicalizes kernel names, so the sources are compared.)
-    tight, default, extra = kernels_extra_requested
+    changes, default, extra = kernels_extra_requested
     assert default and len(default) == len(extra)
     for (_, defaultSrc, _), (_, extraSrc, extraErr) in zip(default, extra):
         assert extraErr == 0
-        assert (_without_random_labels(defaultSrc) != _without_random_labels(extraSrc)) == tight
+        assert (_without_random_labels(defaultSrc) != _without_random_labels(extraSrc)) == changes
 
 
 def test_extra_vgpr_on_a_non_mx_kernel_is_rejected(tmp_path_factory):
