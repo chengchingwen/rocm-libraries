@@ -54,7 +54,7 @@ BenchmarkProblems:
         - WmmaOuterOrder: [0]
         - TDMSplitA: [0, 2]
         - TDMSplitB: [0, 2]
-        - TDMFuse: [0]
+        - TDMFuse: [0, 1]
       BenchmarkForkParameters:
       JoinParameters:
       BenchmarkJoinParameters:

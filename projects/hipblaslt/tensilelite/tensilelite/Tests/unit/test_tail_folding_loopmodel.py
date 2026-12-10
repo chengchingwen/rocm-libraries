@@ -70,15 +70,35 @@ def test_the_scaffold_path_is_not_restricted(tluA, tluB):
 
 
 @pytest.fixture(scope="module")
-def walk_kernels():
-    # TDMSplitA x TDMSplitB over {none, DU}: four folding kernels, three of which walk regions.
-    results = emit_kernels_from_config(_WALK_CONFIG, limit=4, arch="gfx1250", canonical=False,
-                                       expected_fork_count=4)
-    assert len(results) == 4
+def all_kernels():
+    # TDMSplitA x TDMSplitB over {none, DU} x TDMFuse {wave-separated, every-wave}. EVERY fork has
+    # to emit: folding is derived, so one that cannot carry the walk keeps its tail loop instead of
+    # failing to generate.
+    results = emit_kernels_from_config(_WALK_CONFIG, limit=8, arch="gfx1250", canonical=False,
+                                       expected_fork_count=8)
+    assert len(results) == 8
     for name, _, error in results:
         assert error == 0, (name, error)
-    assert all("TailFolding:" in src for _, src, _ in results), "the config stopped folding"
     return results
+
+
+@pytest.fixture(scope="module")
+def walk_kernels(all_kernels):
+    folding = [r for r in all_kernels if "TailFolding:" in r[1]]
+    assert folding, "the config stopped folding altogether"
+    return folding
+
+
+def test_an_every_wave_pair_walking_a_du_split_keeps_its_tail_loop(all_kernels):
+    """`tailFoldStepShift` turns ONE per-wave address increment into the K step of whichever
+    tensor that wave carries, so the pair has to be wave-separated. TDMFuse 1-3 without MX give A
+    and B sets of their own, each advanced by its own increment, and there is no single increment
+    to shift -- the fold is simply not taken, rather than taken and then unemittable."""
+    unfolded = [(n, s) for n, s, _ in all_kernels if "TailFolding:" not in s]
+    assert unfolded, "no kernel declined the fold"
+    for name, source in unfolded:
+        assert "label_TailLoopBeginL" in source, (name, "declined the fold AND lost the tail loop")
+        assert "-= region step" not in source, name
 
 
 def _walkers(kernels):
@@ -124,6 +144,6 @@ def test_a_kernel_with_no_du_split_keeps_the_plain_fold(walk_kernels):
         assert "this region is wholly past K" not in source, name
 
 
-def test_walk_kernels_assemble(walk_kernels):
-    for name, source, _ in walk_kernels:
+def test_every_fork_assembles(all_kernels):
+    for name, source, _ in all_kernels:
         assert_assembles(source, name)
