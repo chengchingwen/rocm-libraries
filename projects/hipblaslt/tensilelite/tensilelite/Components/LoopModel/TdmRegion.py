@@ -12,8 +12,8 @@ from typing import NamedTuple, Optional
 
 from rocisa.code import Module
 from rocisa.container import sgpr
-from rocisa.instruction import SAddCU32, SAddU32, SAddU64, SCSelectB32, SCmpEQU32, SCmpLtU32, \
-    SLShiftLeftB32, SLShiftLeftB64, SLShiftRightB32, SMovB32, SOrB32, SSubBU32, SSubU32
+from rocisa.instruction import SAddCU32, SAddU32, SAddU64, SAndB32, SCSelectB32, SCmpEQU32, \
+    SCmpLtU32, SLShiftLeftB32, SLShiftLeftB64, SLShiftRightB32, SMovB32, SOrB32, SSubBU32, SSubU32
 
 from .. import TDMSplit as _tdm_split
 from ...ExecutionPolicy import isPersistent, isStreamK
@@ -428,6 +428,20 @@ def tdmMaskShortMembers(writer, mod, kernel, tc: str, region: int, enabled: bool
   return mod
 
 
+def tailFoldRegionKSave(writer, kernel, tc) -> Optional[str]:
+  """The SGPR holding `tc`'s folded K extent across its region walk, or None when it owes none.
+
+  ONE reading, shared by the `defineSgpr` that declares it and the walk that uses it, so the
+  declaration and the use cannot drift apart.
+  """
+  if not kernel.get("_TailFolding", False) or not kernel.get(f"enableTDM{tc}", False):
+    return None
+  # `tdmRegionIncrementGir` folds only on the multi-wave path, and only a DU split steps K.
+  if kernel.get("NumWaves", 1) <= 1 or not writer.tdmSplitUnrollRegionMembers(kernel, tc):
+    return None
+  return f"tdm{tc}TailFoldK"
+
+
 def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> None:
   """Move the folded K dim with the region step, for the members whose split cuts K.
 
@@ -435,14 +449,24 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
   base owes it a matching move -- the chunk advance in `tdmIncrementGir`, and this walk.  Without
   it region r > 0 of the partial last k-tile reads a full region past K instead of zero-filling.
   Only a DU split steps K; an MT split walks the free axis and leaves the extent alone.
+
+  The extent SATURATES at zero here, where the per-k-tile step in `_tailFoldingShrinkTdmKDim32`
+  does not have to: that step may go negative because nothing loads after the last k-tile, but a
+  region step lands in the MIDDLE of a k-tile and region r > 0 still loads.  On the partial last
+  k-tile the remainder is smaller than one region, and an unsigned wrap turns `tensor_dim0` --
+  the bound the hardware clamps against -- into ~4e9, so the region reads real data past K
+  instead of the zeros it owes.  Saturating is what makes the whole region out of bounds, which
+  is how it gets zero-filled.
+
+  Saturating destroys the pre-step extent, and the walk back owes it: StaggerU wraps to k-tile 0,
+  so k-tiles DO follow the partial one and its extent still has to be right.  So the extent is
+  saved whole and put back whole rather than stepped back -- a saturating subtract has no inverse.
   """
   if not kernel.get("_TailFolding", False):
     return
   tc = tP["tensorChar"]
-  # Same shape as the base's `_tailFoldingShrinkTdmKDim32`: build the step in the field's position
-  # and move the two halves with a borrow.  The inverse on the way back closes the walk.  The
-  # step comes FIRST because an MT split moves no K at all, and a set that owes no K move owes no
-  # K field either.
+  # The step comes FIRST because an MT split moves no K at all, and a set that owes no K move owes
+  # no K field either.
   if fold_tmp is None:
     raise RuntimeError(
         "tdmRegionIncrementGir: the caller allocates the 3 K-dim SGPRs "
@@ -458,24 +482,43 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
     raise RuntimeError(
         f"tail folding: {tc}'s K dim does not step by its address increment, so a DU split's "
         f"region walk has no K step to move it by")
+  saved = tailFoldRegionKSave(writer, kernel, tc)
+  if saved is None:
+    raise RuntimeError(
+        f"tail folding: {tc}'s region walk saturates the K extent but no SGPR was declared to "
+        f"hold it; `tailFoldRegionKSave` and the `defineSgpr` that reads it disagree")
   dword = fields[0]
   group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
   lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
-  what = "region step (back)" if back else "region step"
-  mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp), shiftHex=hex(shift), src=sgpr(fold_tmp + 2),
-                         comment="TailFolding: K dim %s << %u (low half)" % (what, shift)))
-  mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=sgpr(fold_tmp + 2),
-                          comment="TailFolding: K dim %s << %u (high half)" % (what, shift)))
-  if back:
-    mod.add(SAddU32(dst=lo, src0=lo, src1=sgpr(fold_tmp),
-                    comment="TailFolding: K dim += region step (low half)"))
-    mod.add(SAddCU32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1),
-                     comment="TailFolding: K dim += region step (high half)"))
+  # The extent is one 32-bit field at bit `shift` of the dword pair: its low 32-shift bits in the
+  # high end of `lo`, its high `shift` bits in the low end of `hi` (MI450 TDM `tensor_dim0`).
+  keepLo, keepHi = (1 << shift) - 1, 0xFFFFFFFF & ~((1 << shift) - 1)
+  if not back:
+    mod.add(SLShiftRightB32(dst=sgpr(fold_tmp), shiftHex=hex(shift), src=lo,
+                            comment="TailFolding: K extent (low half)"))
+    mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=hi,
+                           comment="TailFolding: K extent (high half)"))
+    mod.add(SOrB32(dst=sgpr(fold_tmp), src0=sgpr(fold_tmp), src1=sgpr(fold_tmp + 1),
+                   comment="TailFolding: K extent = the whole 32-bit field"))
+    mod.add(SMovB32(dst=sgpr(saved), src=sgpr(fold_tmp),
+                    comment="TailFolding: keep it; the walk back cannot undo a saturate"))
+    mod.add(SSubU32(dst=sgpr(fold_tmp), src0=sgpr(fold_tmp), src1=sgpr(fold_tmp + 2),
+                    comment="TailFolding: K extent -= region step"))
+    mod.add(SCSelectB32(dst=sgpr(fold_tmp), src0=0, src1=sgpr(fold_tmp),
+                        comment="TailFolding: a borrow means this region is wholly past K -> 0"))
   else:
-    mod.add(SSubU32(dst=lo, src0=lo, src1=sgpr(fold_tmp),
-                    comment="TailFolding: K dim -= region step (low half)"))
-    mod.add(SSubBU32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1),
-                     comment="TailFolding: K dim -= region step (high half)"))
+    mod.add(SMovB32(dst=sgpr(fold_tmp), src=sgpr(saved),
+                    comment="TailFolding: K extent = the one the walk started from"))
+  mod.add(SAndB32(dst=lo, src0=lo, src1=hex(keepLo),
+                  comment="TailFolding: clear the K extent, keep the fields below it"))
+  mod.add(SAndB32(dst=hi, src0=hi, src1=hex(keepHi),
+                  comment="TailFolding: clear the K extent, keep tensor_dim1"))
+  mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(shift), src=sgpr(fold_tmp),
+                         comment="TailFolding: K extent (low half) back in place"))
+  mod.add(SOrB32(dst=lo, src0=lo, src1=sgpr(fold_tmp + 1), comment="TailFolding: K extent (low half)"))
+  mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=sgpr(fold_tmp),
+                          comment="TailFolding: K extent (high half) back in place"))
+  mod.add(SOrB32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1), comment="TailFolding: K extent (high half)"))
 
 
 def tdm_region_increment_temp_count(kernel, tP) -> int:
