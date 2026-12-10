@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 
+from ...Common.MxScaleLayout import mxFreeTile
 from ...Component import Component
 from ...LoopModel import adapter as _adapter
 from ...LoopModel.adapter import METADATA, params_to_theta
@@ -104,6 +105,12 @@ def _mxs_spans(writer, kernel, asmCaps):
   }
 
 
+def mxScaleUnit(kernel, tc) -> int:
+  """Bytes of one scale block along K -- `MatrixInstK // MXBlock{A,B}`, 0 when undeclared."""
+  mxBlock = int(kernel["ProblemType"].get("MXBlock%s" % tc[-1], 0) or 0)
+  return int(kernel["MatrixInstK"]) // mxBlock if mxBlock > 0 else 0
+
+
 def mxScaleBlockWidth(writer, kernel, tc, lrvw, asmCaps=None):
   """VGPRs one `ds_read` of `tc` writes, or None when the shape is not covered.
 
@@ -129,6 +136,12 @@ def mxScaleBlockWidth(writer, kernel, tc, lrvw, asmCaps=None):
   # equals the parent's by derivation (`VectorWidthMXSA = VectorWidthA`); naming the scale keeps
   # the modelled merge tied to the emitter that produces it rather than to a sibling tensor.
   vw = int(kernel["VectorWidth%s" % tc])
+  if mxFreeTile(kernel, tc) > 1:
+    # 2D: `localReadMX` reads ONE scale row -- `bytesThisLoad = mxUnit` into a single VGPR --
+    # because the VectorWidth wave tiles in that MXBlockFree row group share that one E8.
+    # It is NOT the 1D width below, which gives each tile its own byte.
+    mxUnit = mxScaleUnit(kernel, tc)
+    return min(mxUnit / 4.0, 4.0) if mxUnit > 0 else None
   if kernel.get("UnrollMajorLDS%s" % tc):
     width = lrvw * bpeDS / 4.0
     if caps.get("HasWMMA_V3") and kernel.get("MXScaleFormat") == "InMemorySwizzle":
@@ -146,6 +159,10 @@ def mxScaleTilesPerRead(writer, kernel, tc, lrvw, mxUnit, asmCaps=None) -> int:
   A shape not covered returns 1, supplying no map, and `leaves.emitLdsReadTile` keeps its own
   coverage.
   """
+  if mxFreeTile(kernel, tc) > 1:
+    # 2D: the single scale row that read loads covers the whole VectorWidth of free tiles,
+    # so the tile count comes from the group it serves, not from the bytes it moved.
+    return max(1, int(kernel["VectorWidth%s" % tc]))
   blockWidth = mxScaleBlockWidth(writer, kernel, tc, lrvw, asmCaps=asmCaps)
   if mxUnit <= 0 or blockWidth is None:
     return 1

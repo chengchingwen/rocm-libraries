@@ -10,7 +10,8 @@ from math import ceil
 
 from rocisa.code import Module
 from rocisa.container import vgpr, DSModifiers
-from rocisa.instruction import MFMAInstruction, MXMFMAInstruction, SMFMAInstruction
+from rocisa.instruction import (DSLoadU8, MFMAInstruction, MXMFMAInstruction,
+                                SMFMAInstruction)
 from rocisa.enum import InstType
 
 from ..Component import Component
@@ -137,6 +138,9 @@ class LdsReadTileContext:
     splitAxis: object = AXIS_MT
     fragments: tuple = ((0, 0),)
     tilePerRead: int = 1
+    # 2D MX (MXBlockFree > 1): the `tilePerRead` tiles SHARE one E8, so a read writes
+    # `wtRegStride` registers rather than that many tiles' worth.
+    mx2d: bool = False
     # MX TileSpan: the VectorWidth when the half-wave scale layout is ON, else 0.  Under it LRA
     # packs `2*VW` tiles' scale blocks so ONE ds_load holds two half-waves' worth; only the LOWER
     tileSpanVW: int = 0
@@ -212,6 +216,10 @@ class LeafFacts:
     emit_mx_splat: object
     mx_splat_in_place: object
     mx_splat_dest: object
+    # 2D MXBlockFree has its OWN splat: one E8 per register, so there is no packed group to
+    # pick a last-used dest out of.  `mfmaIter` calls both and each gates on its own layout.
+    emit_mx2d_splat: object
+    mx2d_splat_in_place: object
     lds_boundary: object
     load_region: object
     global_read: object
@@ -243,6 +251,8 @@ def facts_from_writer(writer) -> LeafFacts:
         emit_mx_splat=writer._emitMxSplatBeforeWmma,
         mx_splat_in_place=writer._mxSplatInPlace,
         mx_splat_dest=writer.mxSplatLoadDestStart,
+        emit_mx2d_splat=writer._emitMx2dSplatBeforeWmma,
+        mx2d_splat_in_place=writer._mx2dSplatInPlace,
         lds_boundary=writer.tdmSplitLdsBoundary,
         load_region=writer.tdmLoadRegionGir,
         global_read=writer.globalReadDo,
@@ -535,6 +545,15 @@ class LeafEmitters:
             if tP_MX is None or mIdx is None or base is None:
                 continue
             tcMX = tP_MX["tensorChar"]
+            if facts.mx2d_splat_in_place(kernel, tcMX):
+                # 2D: one E8 per register, so the group IS the register -- there is no packed
+                # group to find a last-used dest in, and the memo keys on the index itself.
+                facts.emit_mx2d_splat(
+                    kernel, tP_MX, mIdx, kernel["InnerUnroll"], vregSetIdx, perInput, mBuf, u,
+                    iui, imod,
+                    name=self._mxSplatNames(kernel, tcMX, base, slot, unit, perInput),
+                    emitted=self._mxSplatMemo(tcMX, base, iui, mIdx))
+                continue
             valuStart, groupBytes = self._mxSplatGroup(tP_MX, mIdx)
             if groupBytes <= 0:
                 continue
@@ -585,8 +604,21 @@ class LeafEmitters:
         if mxBlock <= 0:
             raise NotImplementedError(f"LeafEmitters MX read: {tc} present but MXBlock{mxTc}=0")
         mxUnit = int(kernel["MatrixInstK"]) // mxBlock
-        stridePerRead = int(blockWidth * BPR)          # bytes one ds_read moves
-        tilePerRead = stridePerRead // mxUnit if mxUnit else 0
+        vectorWidth = max(1, kernel["VectorWidth%s" % tc])
+        LocalReadX = instruction.getInst()
+        if mxFreeTile(kernel, tc) > 1:
+            # 2D (MXBlockFree > 1): `localReadMX` reads ONE scale row -- `mxUnit` bytes into ONE
+            # VGPR -- because the `VectorWidth` wave tiles of that MXBlockFree row group share
+            # that single E8.  The 1D width below gives every tile its own byte, so taking it
+            # here would read `VectorWidth` other rows and write registers this group does not own.
+            stridePerRead = mxUnit
+            blockWidth = 1
+            tilePerRead = vectorWidth
+            if mxUnit == 1:
+                LocalReadX = DSLoadU8
+        else:
+            stridePerRead = int(blockWidth * BPR)      # bytes one ds_read moves
+            tilePerRead = stridePerRead // mxUnit if mxUnit else 0
         if tilePerRead < 1 or stridePerRead % mxUnit:
             raise NotImplementedError(
                 f"LeafEmitters MX read ({tc}): one ds_read moves {stridePerRead} bytes, which is "
@@ -606,7 +638,7 @@ class LeafEmitters:
 
         return LdsReadTileContext(
             addressWindows=_readAddressWindows(kernel, tc),
-            tc=tc, tile01=tile01, LocalReadX=instruction.getInst(), blockWidth=blockWidth,
+            tc=tc, tile01=tile01, LocalReadX=LocalReadX, blockWidth=blockWidth,
             bpeDS=tP["bpeDS"], LdsPad=kernel["LdsPad%s" % tc],
             ldsBlockSizePerPad=kernel["LdsBlockSizePerPad%s" % tc],
             padBytes=kernel["LdsPad%s" % tc],
@@ -621,6 +653,7 @@ class LeafEmitters:
                 mxSegmentSplit(kernel, tc), mxFreeTile(kernel, tc)),
             MIWaveGroupShape=MIWaveGroupShape, localReadOffset=tP["localReadOffset"],
             wtRegStride=int(ceil(blockWidth)), fragments=((0, 0),), tilePerRead=tilePerRead,
+            mx2d=mxFreeTile(kernel, tc) > 1,
             unitRegStride=int(ceil(kernel["MIInputPerThread%s" % tc]
                                    * kernel["ProblemType"]["DataType%s" % tc].numRegisters())),
             tileSpanVW=tileSpanVW,
@@ -628,7 +661,7 @@ class LeafEmitters:
             miWaveTileAxis=kernel["MIWaveTile"][tile01],
             enableLDSTr=False, unrollMajor=True,
             # The SCALE's own width, which is the one `getMxsTileSpanInfo` and `localReadMX` read.
-            vectorWidth=max(1, kernel["VectorWidth%s" % tc]),
+            vectorWidth=vectorWidth,
             contiguousRowShape=_contiguousRowShape(kernel, tc, kernel["MatrixInstM"],
                                                    kernel["VectorWidth%s" % tc]),
             # A scale tensor is NEVER region-split -- `TDMSplit.split_of` answers `(1, None)` for
@@ -942,13 +975,20 @@ class LeafEmitters:
             scalar_unit = merge is not None and tc.startswith("MXS") and regUnitIdx is not None
             # THE STEP MUST COVER THE READ.  One ds_read carries `tilePerRead` tiles' scales, so
             # stepping by a single tile's width overlaps the previous read and loses it.
-            regOff = ((regSlot * ctx.unitRegStride * max(1, ctx.tilePerRead) if scalar_unit else
+            # In 2D those tiles SHARE one E8, so the read writes `wtRegStride` registers.
+            unitStep = (ctx.wtRegStride if ctx.mx2d
+                        else ctx.unitRegStride * max(1, ctx.tilePerRead))
+            regOff = ((regSlot * unitStep if scalar_unit else
                        ctx.wtRegStride * (regSlot if regSlot is not None
                                          else regTileIdx // ctx.tilePerRead))
                       + fragReg)
+            if regBase is not None and facts.mx2d_splat_in_place(kernel, tc):
+                # 2D: one E8 per register, so the dest needs no remap -- a new load just
+                # invalidates the splat the WMMA memoized for that register.
+                self._mxSplatReload(tc, regBase, iui, int(regOff))
             # The packed bytes land in the register the splat reads them back from.  Gated on
             # `regBase`, as emitWmmaTile's splat is, so the two sides cannot disagree.
-            if regBase is not None and facts.mx_splat_in_place(kernel, tc):
+            elif regBase is not None and facts.mx_splat_in_place(kernel, tc):
                 valuStart, groupBytes = self._mxSplatGroup(tP, int(regOff))
                 regOff = facts.mx_splat_dest(kernel, tP, valuStart, groupBytes,
                                              int(ceil(ctx.blockWidth)))
