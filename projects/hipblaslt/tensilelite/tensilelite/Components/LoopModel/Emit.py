@@ -93,6 +93,26 @@ def loopModelSteadyPhase(writer, kernel, loopCopy) -> str:
   return chain[int(loopCopy)]
 
 
+def _prologueEntryGuard(writer, kernel, tensorParametersA, tensorParametersB, module, guard):
+  """The second skipPGR diamond, placed on the edge into the loop body itself.
+
+  Same ladder as the first -- fall-through arm, a branch over the taken one, the taken label, the
+  taken arm -- except the branch goes to the loop body, so the taken block falls into it. That is
+  the whole point: the body gets two predecessors, and the one a single trip alone reaches is
+  somewhere its drain can sit without the every-trip path paying for it. Both arms carry only
+  their anchor, so the only instructions are the branch pair.
+  """
+  if not guard.get("skip_entry") or not guard.get("entry"):
+    return
+  module.add(writer.openPrefetchGlobalReadEntryGuard(kernel, guard["gen"]))
+  module.add(girEmitStage(
+      writer, kernel, tensorParametersA, tensorParametersB, guard["entry"]))
+  module.add(writer.closePrefetchGlobalReadEntryGuard(kernel, 0))
+  module.add(girEmitStage(
+      writer, kernel, tensorParametersA, tensorParametersB, guard["skip_entry"]))
+  module.add(writer.closePrefetchGlobalReadEntryGuard(kernel, 1))
+
+
 def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, module,
                         open_prefetch, close_prefetch):
   """The single-trip skipPGR ladder; it brackets the COPIES, so it follows them to their site.
@@ -116,6 +136,7 @@ def _prologueGuardLadder(writer, kernel, tensorParametersA, tensorParametersB, m
           writer, kernel, tensorParametersA, tensorParametersB, guard["skip"]))
   module.add(girEmitStage(
       writer, kernel, tensorParametersA, tensorParametersB, guard["join"]))
+  _prologueEntryGuard(writer, kernel, tensorParametersA, tensorParametersB, module, guard)
 
 
 def loopModelPrologue(writer, kernel, tensorParametersA, tensorParametersB, module, pack, packPre,

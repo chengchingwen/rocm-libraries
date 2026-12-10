@@ -19,6 +19,7 @@ class BlockRoleKind(Enum):
     PROLOGUE = auto()
     PREFETCH_PEEL = auto()
     PREFETCH_SKIP = auto()
+    PREFETCH_SKIP_ENTRY = auto()
     STEADY_COPY = auto()
     DRAIN = auto()
     SHORT = auto()
@@ -61,6 +62,10 @@ class BlockRole:
     @classmethod
     def prefetch_skip(cls, generation: int):
         return cls(BlockRoleKind.PREFETCH_SKIP, index=int(generation))
+
+    @classmethod
+    def prefetch_skip_entry(cls, generation: int):
+        return cls(BlockRoleKind.PREFETCH_SKIP_ENTRY, index=int(generation))
 
     @classmethod
     def join(cls, generation: int = 0):
@@ -787,10 +792,17 @@ def prefetch_guard(prog):
         ),
         None,
     )
+    # The entry guard is a second diamond on the join's own edge, so its two arms are simply
+    # where the join's terminator goes -- taken is the short trip's, the other the long trip's.
+    entry_skip = entry_long = None
+    if join is not None and isinstance(join.term, CondGoto):
+        entry_skip, entry_long = join.term.t_target, join.term.f_target
     return {
         "gen": int(peel.block_role.index),
         "copies": int(peel.block_role.count),
         "block": peel.label,
         "skip": None if skip is None else skip.label,
         "join": None if join is None else join.label,
+        "skip_entry": entry_skip,
+        "entry": entry_long,
     }
