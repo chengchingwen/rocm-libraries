@@ -1028,14 +1028,15 @@ _WIDE_MI_FACTS = {
              ['steady2', 'steady', 3, 1, False]],
         "requires":
             [['prefetch_peel', 'prologue_join', 2, [2]],
+             ['prefetch_skip', 'prologue_join', 2, [1]],
              ['prologue', 'prefetch_peel', 2, [0, 2]],
              ['prologue', 'prefetch_skip', 2, [0, 1]],
-             ['prologue_join', 'steady', 2, [2]],
              ['prologue_join', 'steady', 3, [0]],
              ['steady', 'steady1', 2, [2]],
              ['steady', 'steady1', 3, [0, 1]],
              ['steady1', 'steady2', 2, [2]],
              ['steady1', 'steady2', 3, [2]],
+             ['steady2', 'steady', 2, [2]],
              ['steady2', 'steady', 3, [3]]],
     },
     "mx_whole_ring": {
@@ -1182,14 +1183,15 @@ _WIDE_MI_FACTS = {
              ['steady2', 'steady', 5, 1, False]],
         "requires":
             [['prefetch_peel', 'prologue_join', 4, [2]],
+             ['prefetch_skip', 'prologue_join', 4, [1]],
              ['prologue', 'prefetch_peel', 4, [0, 2]],
              ['prologue', 'prefetch_skip', 4, [0, 1]],
-             ['prologue_join', 'steady', 4, [2]],
              ['prologue_join', 'steady', 5, [0]],
              ['steady', 'steady1', 4, [2]],
              ['steady', 'steady1', 5, [0, 1]],
              ['steady1', 'steady2', 4, [2]],
              ['steady1', 'steady2', 5, [2]],
+             ['steady2', 'steady', 4, [2]],
              ['steady2', 'steady', 5, [3]]],
     },
 }
@@ -2570,12 +2572,18 @@ def test_program_injection_runs_loopir_and_gir_through_production_pipeline():
 
 
 @pytest.mark.parametrize("copy_name", ["_steady_copy", "ring"])
-def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch(copy_name):
+def test_hand_authored_three_copy_loop_tests_every_copy_and_latches_once(copy_name):
+    """Every copy tests the trip counter; only the last one also wraps.
+
+    The scaffold decrements and tests after EVERY unrolled copy, so every copy can leave the
+    loop. Testing on the last copy alone would say the loop can only finish on a whole number
+    of rings, leaving a trip that ends mid-ring with no exit -- and an arm that reaches only
+    such a trip then looks unreachable, so the edges it takes are never modelled.
+    """
     from tensilelite.Components.LoopModel.Program import (
         exerciseLoopModelProgram,
     )
     from tensilelite.LoopModel import loopir
-    from tensilelite.Lowering.gir.nodes import Goto
 
     trips = loopir.Param("T")
     iteration = loopir.Axis("K", trips)
@@ -2605,12 +2613,17 @@ def test_hand_authored_three_copy_loop_uses_goto_goto_one_latch(copy_name):
     )
     gir = result.program
     assert set(result.emit_plan) == set(gir.blocks)
-    assert isinstance(gir.blocks["steady"].term, Goto)
-    assert gir.blocks["steady"].term.target == "steady1"
-    assert isinstance(gir.blocks["steady1"].term, Goto)
-    assert gir.blocks["steady1"].term.target == "steady2"
-    assert isinstance(gir.blocks["steady2"].term, CondGoto)
-    assert gir.blocks["steady2"].term.t_target == "steady"
+    copies = ["steady", "steady1", "steady2"]
+    for index, label in enumerate(copies):
+        term = gir.blocks[label].term
+        assert isinstance(term, CondGoto), label
+        # Continue to the next copy, and from the last one back to the head.
+        assert term.t_target == copies[(index + 1) % len(copies)], label
+    # One exit, shared by every copy, and it leaves the ring.
+    exits = {gir.blocks[label].term.f_target for label in copies}
+    assert len(exits) == 1, exits
+    assert exits.isdisjoint(copies), exits
+    # Only the copy that wraps is the latch.
     assert sum(
         semantics.latch
         for semantics in gir.edge_semantics.values()

@@ -1,7 +1,7 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """
-CFG analyses : dominators and back-edges.
+CFG analyses : dominators, back-edges and the natural loops they induce.
 """
 
 from __future__ import annotations
@@ -112,3 +112,54 @@ class BackEdges(Analysis):
                 if s in prog.blocks and s in dom.get(lab, set()):
                     edges.append(BackEdge(lab, s))
         return BackEdgeSet(edges)
+
+
+class NaturalLoopSet:
+    """The natural loops of one program, as `{header: frozenset(member labels)}`."""
+
+    def __init__(self, bodies, exiting):
+        self._bodies = dict(bodies)
+        self._exiting = frozenset(exiting)
+
+    def __iter__(self):
+        return iter(self._bodies.items())
+
+    def body(self, header):
+        """Every block in the loop headed by `header`; empty when it heads none."""
+        return self._bodies.get(header, frozenset())
+
+    @property
+    def exiting(self):
+        """Blocks inside a loop with a successor outside it -- the loop-exit branches.
+
+        A latch is just an exiting block that also wraps, so it needs no case of its own, and an
+        unrolled body whose copies each test the counter yields every one of them.
+        """
+        return self._exiting
+
+
+class NaturalLoops(Analysis):
+    """The natural loop of each back-edge, by REACHABILITY within the back-edge.
+
+    A block belongs to the loop of `latch -> header` when it reaches the latch without passing
+    through the header. Nothing asks what a block contains or is named, so a loop body the
+    lowering unrolled into copies is one loop with many members, not a special shape.
+    """
+
+    def run(self, prog, am):
+        back = am.get(BackEdges(), prog)
+        preds = predecessors(prog)
+        bodies = {}
+        for edge in back:
+            if edge.src not in prog.blocks or edge.header not in prog.blocks:
+                continue
+            body, pending = {edge.header, edge.src}, [edge.src]
+            while pending:
+                for pred in preds.get(pending.pop(), ()):
+                    if pred not in body:
+                        body.add(pred)
+                        pending.append(pred)
+            bodies[edge.header] = bodies.get(edge.header, frozenset()) | frozenset(body)
+        exiting = {lab for body in bodies.values() for lab in body
+                   if any(succ not in body for succ in _succ_labels(prog.blocks[lab]))}
+        return NaturalLoopSet(bodies, exiting)
