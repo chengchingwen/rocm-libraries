@@ -77,7 +77,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - ClusterLocalRead: [1]
         - PrefetchLocalRead: [1, 2]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [128, 128, 1, 128]

@@ -154,7 +154,6 @@ BenchmarkProblems:
         - GlobalSplitU: [1] #, 2] known bug
         - GlobalSplitUAlgorithm: ["MultipleBuffer"]
         - SourceSwap: [false, true]
-        - UseLoopModel: [False, True]
       BenchmarkJoinParameters:
       BenchmarkFinalParameters:
         - ProblemSizes:

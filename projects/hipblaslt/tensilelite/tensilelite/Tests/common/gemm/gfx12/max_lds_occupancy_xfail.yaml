@@ -99,7 +99,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - MaxLDS: [65536]
         - MaxOccupancy: [4]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [256, 256, 1, 256]

@@ -86,7 +86,6 @@ BenchmarkProblems:
         - ExpandPointerSwap: [False]
         - ClusterLocalRead: [0]
         - PreloadKernArgs: [True]
-        - UseLoopModel: [False, True]
       BenchmarkForkParameters:
       JoinParameters:
       BenchmarkJoinParameters:

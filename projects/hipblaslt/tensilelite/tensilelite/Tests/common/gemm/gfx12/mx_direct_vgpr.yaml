@@ -79,7 +79,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - DirectToVgprMXSA: [False]
         - DirectToVgprMXSB: [False]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

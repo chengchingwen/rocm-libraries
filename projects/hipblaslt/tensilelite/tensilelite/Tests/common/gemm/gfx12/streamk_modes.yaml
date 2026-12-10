@@ -118,7 +118,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - StreamK: [3, 4, 5]
         - ScheduleIterAlg: [3]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

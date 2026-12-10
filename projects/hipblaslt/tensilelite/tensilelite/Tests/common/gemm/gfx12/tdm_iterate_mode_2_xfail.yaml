@@ -90,7 +90,6 @@ BenchmarkProblems:
         - HalfPLR: [0, 1, 2]
         - PrefetchLocalRead: [1]
         - PrefetchGlobalRead: [2]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===
