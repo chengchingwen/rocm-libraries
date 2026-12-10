@@ -21,7 +21,7 @@ from .lds_geometry import (tile_row, region_bytes, region_row_elems, component_f
                            addr_coord_on_split_axis, read_fragments,
                            mx_scale_substep_stride, seg_interleave_row_shape, BPR)
 from ..Components.TDMSplit import split_of, AXIS_MT
-from ..Common.MxScaleLayout import mxFreeTile, mxSegmentSplit
+from ..Common.MxScaleLayout import mxFreePhase, mxFreeTile, mxSegmentSplit
 from .gir_tag import gir_tag
 
 #: Per-tensor Solution and LDSSegInterleaveOffsets keys: (vector width, port split, baseline).
@@ -937,6 +937,13 @@ class LeafEmitters:
         subRow = regTileIdx % max(1, ctx.vectorWidth)
         segRow, segOff = component_fold(ctx, tile_row(ctx, regTileIdx) - subRow)
         tileBase = int((ctx.tileStrideElems * (segRow + subRow)) * ctx.bpeDS)
+        # A 2D MXS tile whose scale row depends on the workgroup carries the WHOLE free term --
+        # row and column -- in a per-vector `LocalReadAddr+vIdx` (`mxPhaseLraFixup`), because
+        # `(phase + m) // MXBlockFree` is not a stride. Adding a free term here as well would
+        # count it twice, which is what `LocalRead`'s `if mxPhase: pass` avoids on its own path.
+        mxPhase = ctx.mx2d and mxFreePhase(kernel, tc)
+        if mxPhase:
+            tileBase = 0
         base = tileBase + kAddr * ctx.substepStrideBytes
         regionOff = region_bytes(ctx, region) + segOff
         # APPEND the GIR act to the existing path comment ("LDS Transpose" / "LDS general" says
@@ -966,6 +973,12 @@ class LeafEmitters:
                 # window's POSITION in the list -- the order `_lraFanOut` allocated them in.
                 srcAddr = vgpr("LocalReadAddr%s+%u"
                                % (tc, ctx.addressWindows.index(ldsOff // ctx.maxLDSConstOffset)))
+            if mxPhase:
+                # `mxPhaseLraFixup` allocated one address per WaveTile vector, in vector order.
+                assert off_split < 65536, \
+                    "MXS 2D phase: LocalReadAddr+vIdx needs offsets below 64K"
+                srcAddr = vgpr("LocalReadAddr%s+%u"
+                               % (tc, regTileIdx // max(1, ctx.vectorWidth)))
             ds = DSModifiers(na=1, offset=off_split)
             # THE REGISTER BASE IS THE GROUP'S, not the tile's, when a read covers several tiles.
             # MXS unit indices name scalar lanes; its write starts at that lane. Other reads index
