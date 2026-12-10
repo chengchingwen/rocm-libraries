@@ -76,81 +76,71 @@ BenchmarkProblems:
         - Groups:
           -
             - PrefetchLocalReadA: 1
-            - PrefetchLocalReadB: 1
-            - VgprGroupA: -1
-            - VgprGroupB: -1
-            - VgprAllocA: 2
-            - VgprAllocB: 2
-          -
+              PrefetchLocalReadB: 1
+              VgprGroupA: -1
+              VgprGroupB: -1
+              VgprAllocA: 2
+              VgprAllocB: 2
             - PrefetchLocalReadA: 8
-            - PrefetchLocalReadB: 8
-            - VgprGroupA: -1
-            - VgprGroupB: -1
-            - VgprAllocA: 9
-            - VgprAllocB: 9
-          -
+              PrefetchLocalReadB: 8
+              VgprGroupA: -1
+              VgprGroupB: -1
+              VgprAllocA: 9
+              VgprAllocB: 9
             - PrefetchLocalReadA: 1
-            - PrefetchLocalReadB: 1
-            - VgprGroupA: -1
-            - VgprGroupB: -1
-            - VgprAllocA: 1
-            - VgprAllocB: 1
-          -
+              PrefetchLocalReadB: 1
+              VgprGroupA: -1
+              VgprGroupB: -1
+              VgprAllocA: 1
+              VgprAllocB: 1
             - PrefetchLocalReadA: 2
-            - PrefetchLocalReadB: 2
-            - VgprGroupA: -1
-            - VgprGroupB: -1
-            - VgprAllocA: 8
-            - VgprAllocB: 8
-          -
+              PrefetchLocalReadB: 2
+              VgprGroupA: -1
+              VgprGroupB: -1
+              VgprAllocA: 8
+              VgprAllocB: 8
             - PrefetchLocalReadA: 1
-            - PrefetchLocalReadB: 1
-            - VgprGroupA: 1
-            - VgprGroupB: 1
-            - VgprAllocA: 2
-            - VgprAllocB: 2
-          -
+              PrefetchLocalReadB: 1
+              VgprGroupA: 1
+              VgprGroupB: 1
+              VgprAllocA: 2
+              VgprAllocB: 2
             - PrefetchLocalReadA: 2
-            - PrefetchLocalReadB: 2
-            - VgprGroupA: 2
-            - VgprGroupB: 2
-            - VgprAllocA: 3
-            - VgprAllocB: 3
-          -
+              PrefetchLocalReadB: 2
+              VgprGroupA: 2
+              VgprGroupB: 2
+              VgprAllocA: 3
+              VgprAllocB: 3
             - PrefetchLocalReadA: 4
-            - PrefetchLocalReadB: 4
-            - VgprGroupA: 4
-            - VgprGroupB: 4
-            - VgprAllocA: 5
-            - VgprAllocB: 5
-          -
+              PrefetchLocalReadB: 4
+              VgprGroupA: 4
+              VgprGroupB: 4
+              VgprAllocA: 5
+              VgprAllocB: 5
             - PrefetchLocalReadA: 1
-            - PrefetchLocalReadB: 4
-            - VgprGroupA: 1
-            - VgprGroupB: 4
-            - VgprAllocA: 2
-            - VgprAllocB: 5
-          -
+              PrefetchLocalReadB: 4
+              VgprGroupA: 1
+              VgprGroupB: 4
+              VgprAllocA: 2
+              VgprAllocB: 5
             - PrefetchLocalReadA: 10
-            - PrefetchLocalReadB: 1
-            - VgprGroupA: 4
-            - VgprGroupB: 1
-            - VgprAllocA: 10
-            - VgprAllocB: 2
-          -
+              PrefetchLocalReadB: 1
+              VgprGroupA: 4
+              VgprGroupB: 1
+              VgprAllocA: 10
+              VgprAllocB: 2
             - PrefetchLocalReadA: 3
-            - PrefetchLocalReadB: 7
-            - VgprGroupA: 2
-            - VgprGroupB: -1
-            - VgprAllocA: 3
-            - VgprAllocB: 8
-          -
+              PrefetchLocalReadB: 7
+              VgprGroupA: 2
+              VgprGroupB: -1
+              VgprAllocA: 3
+              VgprAllocB: 8
             - PrefetchLocalReadA: 10
-            - PrefetchLocalReadB: 10
-            - VgprGroupA: -1
-            - VgprGroupB: -1
-            - VgprAllocA: 10
-            - VgprAllocB: 10
+              PrefetchLocalReadB: 10
+              VgprGroupA: -1
+              VgprGroupB: -1
+              VgprAllocA: 10
+              VgprAllocB: 10
       BenchmarkForkParameters:
       JoinParameters:
       BenchmarkJoinParameters:
