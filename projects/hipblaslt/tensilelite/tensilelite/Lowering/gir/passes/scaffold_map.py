@@ -13,7 +13,7 @@ from dataclasses import replace
 from ..cfg_edit import CfgEdit
 from ..nodes import CondGoto, CondChain
 from .early_exit import _drain_chain
-from ..analyses.cfg import BackEdges
+from ..analyses.cfg import NaturalLoops
 from .base import Pass
 
 
@@ -69,7 +69,7 @@ def early_exit_label(index=None) -> str:
     return "%s_%d" % (base, int(index))
 
 
-def _label_guard_arms(cfg, back_headers):
+def _label_guard_arms(cfg, loops):
     """Give each unlabelled guard arm the scaffold's own name for it."""
     prog = cfg.prog
     for lab, blk in list(prog.blocks.items()):
@@ -99,10 +99,10 @@ def _label_guard_arms(cfg, back_headers):
             continue
         if not isinstance(t, CondGoto) or t.pred.label:
             continue                                # only label a bare (label-free) CondGoto
-        # a CondGoto whose taken-target is this block itself is the steady back-edge; otherwise
-        # (taken-target is another block, e.g. steady) it is the peel-validity entry guard.
-        # counted_back_edge exits also need LoopEndL on the predicate.
-        if lab in back_headers:
+        # A CondGoto that branches out of a loop it is inside is the loop-exit compare; one that
+        # is outside every loop guards the entry to it. Both read off the back-edges, so an
+        # unrolled body whose copies each test the counter needs no special case.
+        if lab in loops.exiting:
             role = "back_edge"
         else:
             role = "peel_validity"
@@ -115,7 +115,6 @@ def _label_guard_arms(cfg, back_headers):
 class ScaffoldMapPass(Pass):
     """Label each guard arm with the name TensileLite's scaffold already uses for it."""
     def run(self, prog, am):
-        back = am.get(BackEdges(), prog)
-        back_headers = {be.src for be in back}          # blocks whose terminator is the back-edge
+        loops = am.get(NaturalLoops(), prog)
         with CfgEdit(prog) as cfg:
-            _label_guard_arms(cfg, back_headers)
+            _label_guard_arms(cfg, loops)

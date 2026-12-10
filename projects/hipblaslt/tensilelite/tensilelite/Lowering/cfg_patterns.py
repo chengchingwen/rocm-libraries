@@ -619,14 +619,11 @@ class PipelinePhases(CfgPattern):
             zip(steady_labels, steady_bodies)
         ):
             last = index == copy_count - 1
-            if last:
-                term = counted_back_edge(
-                    Trips(variable, sub),
-                    steady_labels[0],
-                    exit_target,
-                )
-            else:
-                term = Goto(steady_labels[index + 1])
+            term = counted_back_edge(
+                Trips(variable, sub),
+                steady_labels[0] if last else steady_labels[index + 1],
+                exit_target,
+            )
             builder.add(
                 Block(
                     phase=label,
