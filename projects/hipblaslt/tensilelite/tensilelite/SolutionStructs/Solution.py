@@ -1151,16 +1151,23 @@ def loopModelCarriesFoldedKRegionWalk(state):
   The walk belongs to the descriptor SET, not to the operand: one member's DU split steps the one
   shared base, so a row-counted member of that set is unservable even when it is not the member
   the walk is issued through.  An MT split walks the free axis and moves no K at all.
+
+  The walk also needs a step it can name.  `KernelWriterAssembly.tailFoldStepShift` turns ONE
+  per-wave address increment into the K step of whichever tensor that wave carries, which asks the
+  pair to be wave-separated; an every-wave pair (TDMFuse 1-3 without MX) advances each tensor on
+  its own set, and there is no single increment to shift.  Folding is a derived capability, so a
+  kernel that cannot carry the walk keeps its tail loop instead of failing to emit.
   """
   if not state.get("UseLoopModel", False):
     return True
+  duSplit = False
   for tc in ("A", "B"):
-    if not tdmTailFoldKDimInRows(state, tc):
-      continue
     members = tdmSetGroup(state, tc) or (tc,)
-    if any(TDMSplit.split_of(state, m)[1] == TDMSplit.AXIS_DU for m in members):
+    walks = any(TDMSplit.split_of(state, m)[1] == TDMSplit.AXIS_DU for m in members)
+    duSplit = duSplit or walks
+    if walks and tdmTailFoldKDimInRows(state, tc):
       return False
-  return True
+  return not (duSplit and tdmPairOnEveryWave(state, "A", "B"))
 
 
 def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSkip):
