@@ -1416,13 +1416,24 @@ def _shared_bind(
       ``Relative(loop_axis, span)``;
     * a body followed by another body bound on the *same* axis advances by the
       difference of the two bound values: ``Relative(axis, Δvalue)``.
+
+    A body with a span that is followed by the next body on its own axis is still continuing the
+    chain, so the step wins there; the span is what LEAVING the chain owes.
     """
 
     if source is None:
         return None
     if source.absolute:
         return Absolute(int(source.handoff))
-    if source.span:
+    # Continuing the chain is a step between two bound values; LEAVING it -- the latch, or an
+    # exit -- owes the loop axis the span.  Which of the two an edge is, is the only thing the
+    # target can say that the source cannot, so it is the one question asked of it.
+    continues = (
+        target is not None
+        and _same_axis(source.axis, target.axis)
+        and int(target.value) > int(source.value)
+    )
+    if source.span and not continues:
         return Relative(source.loop_axis, int(source.span))
     if target is not None and _same_axis(source.axis, target.axis):
         return Relative(source.axis, int(target.value) - int(source.value))

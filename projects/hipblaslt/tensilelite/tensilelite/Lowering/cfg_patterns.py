@@ -637,8 +637,11 @@ class PipelinePhases(CfgPattern):
                 _BlockBinding(
                     axis=copy_axis,
                     value=copy_bindings[index].get(copy_axis, 0),
-                    loop_axis=steady_loop.axis if last else None,
-                    span=copy_count if last else 0,
+                    # What LEAVING this copy owes the loop axis: the copies spent getting here.
+                    # The last one owes the whole trip, which is the count -- the same number its
+                    # position gives it, so the latch keeps the span it always had.
+                    loop_axis=steady_loop.axis,
+                    span=index + 1,
                 ),
             )
 
