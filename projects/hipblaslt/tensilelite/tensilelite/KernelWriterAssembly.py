@@ -29456,8 +29456,13 @@ class KernelWriterAssembly(KernelWriter):
     floor = peel - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
-      mod.add(SLShiftRightB32(sgpr(t.idx), hex(int(log2(du))), sgpr("SizeL"), "T = SizeL / DepthU"))
-      mod.add(SSubI32(sgpr(t.idx), peel, sgpr(t.idx), f"M({peel}) - T"))
+      # T IS THE TRIPS THIS WORKGROUP RAN, which is `OrigLoopCounter` -- the counter the loop was
+      # entered with, already divided by GlobalSplitU and already carrying the remainder WGs' +1.
+      # `SizeL / DepthU` is the WHOLE summation's trip count, so under GSU it overstates T by the
+      # split factor and the rewind clamps itself away on exactly the short halves that need it.
+      # The guard above reads the same register, so the two cannot disagree about which trip
+      # count decides this.
+      mod.add(SSubI32(sgpr(t.idx), peel, sgpr("OrigLoopCounter"), f"M({peel}) - T"))
       mod.add(SMaxI32(sgpr(t.idx), sgpr(t.idx), floor,
                       "0 when the loop ran its full peel" if not floor
                       else f"at least the {floor} chunk(s) no drain consumed"))
