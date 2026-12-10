@@ -10,14 +10,19 @@ That walk moves the folded K extent by the region's step in BYTES, so a K dim co
 (NN / NT / TT) or MatrixInstK groups has no step for it and the kernel keeps its tail loop.
 """
 
+from pathlib import Path
+
 import pytest
 
+from config_harness import assert_assembles, emit_kernels_from_config
 from tensilelite.SolutionStructs.Solution import loopModelCarriesFoldedKRegionWalk
 
 pytestmark = pytest.mark.unit
 
 # TDMSplitA/B: 0 = none, 1 = the free (MT) axis, 2 = the reduction (DU) axis.
 _NO_SPLIT, _MT_SPLIT, _DU_SPLIT = 0, 1, 2
+
+_WALK_CONFIG = Path(__file__).parent / "test_data" / "tail_fold_du_split_gfx1250.yaml"
 
 
 def _state(tluA=False, tluB=False, splitA=_NO_SPLIT, splitB=_NO_SPLIT, ulm=True):
@@ -62,3 +67,63 @@ def test_the_scaffold_path_is_not_restricted(tluA, tluB):
     so this predicate must say nothing about a kernel that is not on the loop model path."""
     assert loopModelCarriesFoldedKRegionWalk(
         _state(tluA=tluA, tluB=tluB, splitA=_DU_SPLIT, splitB=_DU_SPLIT, ulm=False)) is True
+
+
+@pytest.fixture(scope="module")
+def walk_kernels():
+    # TDMSplitA x TDMSplitB over {none, DU}: four folding kernels, three of which walk regions.
+    results = emit_kernels_from_config(_WALK_CONFIG, limit=4, arch="gfx1250", canonical=False,
+                                       expected_fork_count=4)
+    assert len(results) == 4
+    for name, _, error in results:
+        assert error == 0, (name, error)
+    assert all("TailFolding:" in src for _, src, _ in results), "the config stopped folding"
+    return results
+
+
+def _walkers(kernels):
+    # Any emitter that moves the folded extent by the region step, however it words it, so this
+    # finds the walk on a tree that has not been fixed yet instead of quietly matching nothing.
+    return [(n, s) for n, s, _ in kernels if "-= region step" in s]
+
+
+def test_the_region_walk_saturates_the_folded_k_extent(walk_kernels):
+    """On the partial last k-tile the remainder is smaller than one region, and an unsigned wrap
+    would make tensor_dim0 -- the bound the hardware clamps against -- enormous, so region r > 0
+    would read real data past K instead of the zeros it owes."""
+    walkers = _walkers(walk_kernels)
+    assert walkers, "no kernel walked a DU split's regions"
+    for name, source in walkers:
+        clamp = source.count("this region is wholly past K")
+        assert clamp, (name, "the region walk moves the K extent without saturating it")
+        assert clamp == source.count("K extent -= region step"), (name, clamp)
+
+
+def test_the_region_walk_restores_the_extent_it_saturated(walk_kernels):
+    """A saturating subtract has no inverse, and StaggerU wraps to k-tile 0, so k-tiles do follow
+    the partial one: the extent is put back whole from the SGPR the forward move saved it in."""
+    for name, source in _walkers(walk_kernels):
+        saves = [line for line in source.splitlines() if "the walk back cannot undo a saturate" in line]
+        assert saves, name
+        held = {line.split("s[sgprtdm")[1].split("]")[0] for line in saves}
+        assert len(held) == 1, (name, held)
+        sgpr = held.pop()
+        assert f".set sgprtdm{sgpr}," in source, (name, sgpr)
+        # The walk back reads that register rather than stepping the extent by the region step.
+        assert f"s[sgprtdm{sgpr}]" in source.split("the walk back cannot undo a saturate")[-1], name
+        assert "K dim += region step" not in source, name
+
+
+def test_a_kernel_with_no_du_split_keeps_the_plain_fold(walk_kernels):
+    """The saturate belongs to the region walk; a kernel that does not walk regions must not grow
+    one, and must not reserve the SGPR that holds the extent across a walk it never makes."""
+    plain = [(n, s) for n, s, _ in walk_kernels if "K extent -= region step" not in s]
+    assert plain, "no unsplit kernel left to check"
+    for name, source in plain:
+        assert "TailFoldK" not in source, name
+        assert "this region is wholly past K" not in source, name
+
+
+def test_walk_kernels_assemble(walk_kernels):
+    for name, source, _ in walk_kernels:
+        assert_assembles(source, name)

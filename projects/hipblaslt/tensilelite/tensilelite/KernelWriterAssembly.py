@@ -238,7 +238,8 @@ from .Components.LoopModel.Program import (
 from .Components.LoopModel.Registers import (
   loopModelRegBuffers, loopModelRegisterLayout, loopModelValuRegs,
 )
-from .Components.LoopModel.TdmRegion import _tailFoldRegionKDim, tdmDescriptorEnableGir, \
+from .Components.LoopModel.TdmRegion import _tailFoldRegionKDim, tailFoldRegionKSave, \
+    tdmDescriptorEnableGir, \
     tdmGirIsIter, tdmLoadRegionGir, tdmMaskShortMembers, tdmRegionIncrementGir, \
     tdmSplitDim1ForRegion, tdm_descriptor_enable_needs_tmp, tdm_increment_after, \
     tdm_increment_plain, tdm_increment_plan, tdm_increment_select_wrap, \
@@ -2127,6 +2128,12 @@ class KernelWriterAssembly(KernelWriter):
         if kernel[f"enableTDM{_tc}"] and _tdm_split.split_of(kernel, _tc)[0] > 1:
           module.add(self.defineSgpr(f"tdm{_tc}GlobalSplitIncs", 1))
           module.add(self.defineSgpr(f"tdm{_tc}LdsSplitIncs", 1))
+    # A DU split's region walk saturates the folded K extent at zero, which loses the extent the
+    # walk back owes (TdmRegion._tailFoldRegionKDim); hold it for the length of the walk.
+    for _tc in ("A", "B"):
+      _save = tailFoldRegionKSave(self, kernel, _tc)
+      if _save:
+        module.add(self.defineSgpr(_save, 1))
         
     if kernel["enableTDMMetadata"]:
       module.add(self.defineSgpr("tdmMetadataGroup0", 4, 4))
