@@ -495,9 +495,14 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
   dword = fields[0]
   group1 = f"tdm{tc}Group1"   # the set's own registers; `tdmRegionIncrementGir` walks this one
   lo, hi = sgpr(f"{group1}+{dword}"), sgpr(f"{group1}+{dword + 1}")
-  # The extent is one 32-bit field at bit `shift` of the dword pair: its low 32-shift bits in the
-  # high end of `lo`, its high `shift` bits in the low end of `hi` (MI450 TDM `tensor_dim0`).
-  keepLo, keepHi = (1 << shift) - 1, 0xFFFFFFFF & ~((1 << shift) - 1)
+  # `tensor_dim0` is one 32-bit field at bit 16 of the dword pair -- its low half in the high half
+  # of `lo`, its high half in the low half of `hi` -- wherever `initTDMDescriptor` puts the extent
+  # (`SizeL << 0x10`). `shift` is NOT that position: it is where a BYTE increment lands to remove
+  # one K dim unit from bit 16, so it says only how big a unit is (2^(16-shift) bytes). The two
+  # coincide for a byte-counted K dim (f8/f6/f4, shift 16) and nowhere else -- at bf16's shift 15
+  # the field was read one bit low, which doubled the extent and cut into the field below it.
+  POS = 16
+  keepLo, keepHi = (1 << POS) - 1, 0xFFFFFFFF & ~((1 << POS) - 1)
   if not back:
     if multiWave:
       writer.tdmSplitUnrollRegionStep(mod, kernel, fold_tmp + 2, fold_tmp + 1, tc)
@@ -512,9 +517,9 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
                               src=sgpr(fold_tmp + 2),
                               comment="TailFolding: region step in K dim units (%u bytes each)"
                                       % (1 << (16 - shift))))
-    mod.add(SLShiftRightB32(dst=sgpr(fold_tmp), shiftHex=hex(shift), src=lo,
+    mod.add(SLShiftRightB32(dst=sgpr(fold_tmp), shiftHex=hex(POS), src=lo,
                             comment="TailFolding: K extent (low half)"))
-    mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=hi,
+    mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - POS), src=hi,
                            comment="TailFolding: K extent (high half)"))
     mod.add(SOrB32(dst=sgpr(fold_tmp), src0=sgpr(fold_tmp), src1=sgpr(fold_tmp + 1),
                    comment="TailFolding: K extent = the whole 32-bit field"))
@@ -531,10 +536,10 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
                   comment="TailFolding: clear the K extent, keep the fields below it"))
   mod.add(SAndB32(dst=hi, src0=hi, src1=hex(keepHi),
                   comment="TailFolding: clear the K extent, keep tensor_dim1"))
-  mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(shift), src=sgpr(fold_tmp),
+  mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(POS), src=sgpr(fold_tmp),
                          comment="TailFolding: K extent (low half) back in place"))
   mod.add(SOrB32(dst=lo, src0=lo, src1=sgpr(fold_tmp + 1), comment="TailFolding: K extent (low half)"))
-  mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=sgpr(fold_tmp),
+  mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - POS), src=sgpr(fold_tmp),
                           comment="TailFolding: K extent (high half) back in place"))
   mod.add(SOrB32(dst=hi, src0=hi, src1=sgpr(fold_tmp + 1), comment="TailFolding: K extent (high half)"))
 
