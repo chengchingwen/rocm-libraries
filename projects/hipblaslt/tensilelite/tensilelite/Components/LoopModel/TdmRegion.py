@@ -436,8 +436,8 @@ def tailFoldRegionKSave(writer, kernel, tc) -> Optional[str]:
   """
   if not kernel.get("_TailFolding", False) or not kernel.get(f"enableTDM{tc}", False):
     return None
-  # `tdmRegionIncrementGir` folds only on the multi-wave path, and only a DU split steps K.
-  if kernel.get("NumWaves", 1) <= 1 or not writer.tdmSplitUnrollRegionMembers(kernel, tc):
+  # Only a DU split steps K; an MT split walks the free axis and leaves the extent alone.
+  if not writer.tdmSplitUnrollRegionMembers(kernel, tc):
     return None
   return f"tdm{tc}TailFoldK"
 
@@ -465,16 +465,21 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
   if not kernel.get("_TailFolding", False):
     return
   tc = tP["tensorChar"]
-  # The step comes FIRST because an MT split moves no K at all, and a set that owes no K move owes
-  # no K field either.
+  # An MT split moves no K at all, and a set that owes no K move owes no K field either.  This is
+  # the same answer `tdmSplitUnrollRegionStep` returns, asked without emitting the step, so the
+  # walk back -- which restores rather than steps -- does not materialise one it never reads.
   if fold_tmp is None:
     raise RuntimeError(
         "tdmRegionIncrementGir: the caller allocates the 3 K-dim SGPRs "
         "(tdmRegionIncrementGir_tailFoldK)")
-  if not writer.tdmSplitUnrollRegionStep(mod, kernel, fold_tmp + 2, fold_tmp + 1, tc):
+  if not writer.tdmSplitUnrollRegionMembers(kernel, tc):
     return
   fields = tdmKDimField(kernel, tc, allowIterate=not kernel["ReuseAcrossPersistent"])
-  shift = writer.tailFoldStepShift(kernel)
+  # Multi-wave shares ONE descriptor set, so the step is parity-selected and both members must
+  # convert it by the same shift.  Single-wave gives `tc` a set of its own, so its own split
+  # increment is the step and its own shift converts it.
+  multiWave = kernel["NumWaves"] > 1
+  shift = writer.tailFoldStepShift(kernel) if multiWave else writer.tailFoldTensorShift(kernel, tc)
   if fields is None or shift is None:
     # The region step is a BYTE count, so a K dim that counts dim1 rows or MatrixInstK groups
     # has no conversion for it; `Solution.loopModelCarriesFoldedKRegionWalk` keeps the tail loop
@@ -494,6 +499,19 @@ def _tailFoldRegionKDim(writer, kernel, tP, mod, back: bool, fold_tmp=None) -> N
   # high end of `lo`, its high `shift` bits in the low end of `hi` (MI450 TDM `tensor_dim0`).
   keepLo, keepHi = (1 << shift) - 1, 0xFFFFFFFF & ~((1 << shift) - 1)
   if not back:
+    if multiWave:
+      writer.tdmSplitUnrollRegionStep(mod, kernel, fold_tmp + 2, fold_tmp + 1, tc)
+    else:
+      mod.add(SMovB32(dst=sgpr(fold_tmp + 2), src=sgpr(f"tdm{tc}GlobalSplitIncs"),
+                      comment=f"TailFolding: {tc} K region step is its own split increment"))
+    # The step is a BYTE count and the extent counts K dim units of 2^(16-shift) bytes each, so
+    # one region is `step >> (16 - shift)` of them -- the same amount the field-positioned
+    # `step << shift` used to remove from bit 16 of the dword pair.
+    if shift < 16:
+      mod.add(SLShiftRightB32(dst=sgpr(fold_tmp + 2), shiftHex=hex(16 - shift),
+                              src=sgpr(fold_tmp + 2),
+                              comment="TailFolding: region step in K dim units (%u bytes each)"
+                                      % (1 << (16 - shift))))
     mod.add(SLShiftRightB32(dst=sgpr(fold_tmp), shiftHex=hex(shift), src=lo,
                             comment="TailFolding: K extent (low half)"))
     mod.add(SLShiftLeftB32(dst=sgpr(fold_tmp + 1), shiftHex=hex(32 - shift), src=hi,
@@ -588,4 +606,12 @@ def tdmRegionIncrementGir(writer, kernel, tP, back: bool = False, inc_tmp=None,
       _tailFoldRegionKDim(writer, kernel, tP, mod, back, fold_tmp)
     return mod
   tdm_region_address_step(writer, mod, kernel, tP, back, None)
+  if kernel.get("_TailFolding", False):
+    # Single-wave owes the extent the same move: the base walks here too, and the extent is
+    # measured from it. This arm needs no step temps, so the K-dim temps are all it allocates.
+    if fold_tmp is None:
+      raise RuntimeError(
+          "tdmRegionIncrementGir: the caller allocates the 3 K-dim SGPRs "
+          "(tdmRegionIncrementGir_tailFoldK)")
+    _tailFoldRegionKDim(writer, kernel, tP, mod, back, fold_tmp)
   return mod

@@ -23,6 +23,8 @@ pytestmark = pytest.mark.unit
 _NO_SPLIT, _MT_SPLIT, _DU_SPLIT = 0, 1, 2
 
 _WALK_CONFIG = Path(__file__).parent / "test_data" / "tail_fold_du_split_gfx1250.yaml"
+# Same walk on a 2-byte type, where the K dim counts ELEMENTS and the region step is still bytes.
+_WALK_CONFIG_2B = Path(__file__).parent / "test_data" / "tail_fold_du_split_bf16_gfx1250.yaml"
 
 
 def _state(tluA=False, tluB=False, splitA=_NO_SPLIT, splitB=_NO_SPLIT, ulm=True):
@@ -71,15 +73,47 @@ def test_the_scaffold_path_is_not_restricted(tluA, tluB):
 
 @pytest.fixture(scope="module")
 def all_kernels():
-    # TDMSplitA x TDMSplitB over {none, DU} x TDMFuse {wave-separated, every-wave}. EVERY fork has
-    # to emit: folding is derived, so one that cannot carry the walk keeps its tail loop instead of
-    # failing to generate.
-    results = emit_kernels_from_config(_WALK_CONFIG, limit=8, arch="gfx1250", canonical=False,
-                                       expected_fork_count=8)
-    assert len(results) == 8
+    # MatrixInstruction {4 waves, 1 wave} x TDMSplitA x TDMSplitB over {none, DU} x TDMFuse
+    # {wave-separated, every-wave}. EVERY fork has to emit: folding is derived, so one that cannot
+    # carry the walk keeps its tail loop instead of failing to generate.
+    # 12 of the 16 survive: a one-wave kernel does not take TDMFuse 1 (SolutionStructs rejects it).
+    results = emit_kernels_from_config(_WALK_CONFIG, limit=16, arch="gfx1250", canonical=False,
+                                       expected_fork_count=16)
+    assert len(results) == 12
     for name, _, error in results:
         assert error == 0, (name, error)
     return results
+
+
+@pytest.fixture(scope="module")
+def two_byte_kernel():
+    results = emit_kernels_from_config(_WALK_CONFIG_2B, limit=1, arch="gfx1250", canonical=False,
+                                       expected_fork_count=1)
+    assert len(results) == 1 and results[0][2] == 0, results[0][:1]
+    return results[0]
+
+
+def test_the_region_step_is_converted_to_k_dim_units(two_byte_kernel):
+    """The step is a BYTE count; the extent counts K dim units of 2^(16-shift) bytes. For a 1-byte
+    type those coincide, so only a wider type shows whether the conversion is there at all -- a
+    2-byte type must take HALF the step off the extent, not the whole byte count."""
+    name, source, _ = two_byte_kernel
+    assert "-= region step" in source, (name, "the 2-byte config stopped walking regions")
+    conv = [l for l in source.splitlines() if "region step in K dim units" in l]
+    assert conv, (name, "the byte step is subtracted from a field that does not count bytes")
+    assert all("0x1" in l.split("//")[0] for l in conv), (name, conv[:1])
+
+
+def test_single_wave_walks_the_extent_too(all_kernels):
+    """A one-wave kernel owns its descriptor and walks the base through `tdm<tc>GlobalSplitIncs`.
+    The extent is measured from that base, so it owes the same move -- it used to walk the base
+    and leave the extent behind, which reads a region past K on the partial last k-tile."""
+    single = [(n, s) for n, s, _ in all_kernels
+              if "SplitIncs" in s and "TailFolding:" in s and "-= region step" in s]
+    assert single, "no single-wave DU-split folding kernel in the config"
+    for name, source in single:
+        assert "K region step is its own split increment" in source, name
+        assert "this region is wholly past K" in source, name
 
 
 @pytest.fixture(scope="module")
@@ -125,12 +159,14 @@ def test_the_region_walk_restores_the_extent_it_saturated(walk_kernels):
     for name, source in _walkers(walk_kernels):
         saves = [line for line in source.splitlines() if "the walk back cannot undo a saturate" in line]
         assert saves, name
+        # One per descriptor SET, so a single-wave kernel -- where A and B each own one -- holds two.
         held = {line.split("s[sgprtdm")[1].split("]")[0] for line in saves}
-        assert len(held) == 1, (name, held)
-        sgpr = held.pop()
-        assert f".set sgprtdm{sgpr}," in source, (name, sgpr)
-        # The walk back reads that register rather than stepping the extent by the region step.
-        assert f"s[sgprtdm{sgpr}]" in source.split("the walk back cannot undo a saturate")[-1], name
+        assert held, name
+        for sgpr in held:
+            assert f".set sgprtdm{sgpr}," in source, (name, sgpr)
+            # The walk back reads that register rather than stepping the extent by the region step.
+            assert source.count(f"s[sgprtdm{sgpr}]") > len(
+                [l for l in saves if sgpr in l]), (name, sgpr, "saved but never read back")
         assert "K dim += region step" not in source, name
 
 
