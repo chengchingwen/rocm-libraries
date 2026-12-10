@@ -516,3 +516,50 @@ class TestContiguousFreePosition:
         assert [free_position(ctx, t) for t in range(4)] == [0, 1, step, step + 1]
         # A `t * matrixInstT` collapse would agree on tile 0 only.
         assert free_position(ctx, 1) != self.MI_T
+
+
+class TestMx2dScaleReadWidth:
+    """2D MXBlockFree: ONE scale row per read, shared by `VectorWidth` wave tiles.
+
+    `localReadMX`'s mx2d arm sets `bytesThisLoad = mxUnit` into ONE VGPR (`ds_load_u8` at
+    mxUnit 1) because the VW tiles of an MXBlockFree row group share that single E8. The 1D
+    width gives every tile its own byte, so taking it under 2D both reads VW-1 other rows and
+    writes registers the group does not own.
+    """
+
+    MX_UNIT = 1                                   # MatrixInstK // MXBlockA, the K extent of one E8
+
+    def _kernel(self, free):
+        return {
+            "ProblemType": {"DataTypeMXSA": _E8M0(), "MXBlockA": 128,
+                            "MXBlockFreeA": free, "MXBlockFreeB": free},
+            "UnrollMajorLDSMXSA": 1,
+            "MXScaleFormat": "InMemorySwizzle",
+            "MatrixInstK": 128,
+            "VectorWidthA": 8,
+            "VectorWidthMXSA": 8,
+        }
+
+    def test_2d_reads_one_scale_row(self):
+        from tensilelite.Components.LoopModel.Theta import mxScaleBlockWidth
+
+        width = mxScaleBlockWidth(None, self._kernel(128), "MXSA", 1,
+                                  asmCaps={"HasWMMA_V3": True})
+        assert int(width * 4) == self.MX_UNIT, "one E8 per read, not VectorWidth of them"
+
+    def test_2d_read_covers_the_whole_vector_width(self):
+        from tensilelite.Components.LoopModel.Theta import mxScaleTilesPerRead
+
+        tiles = mxScaleTilesPerRead(None, self._kernel(128), "MXSA", 1, self.MX_UNIT,
+                                    asmCaps={"HasWMMA_V3": True})
+        assert tiles == 8, "the VW tiles of the MXBlockFree row group share that one E8"
+
+    def test_1d_keeps_a_byte_per_tile(self):
+        from tensilelite.Components.LoopModel.Theta import (mxScaleBlockWidth,
+                                                            mxScaleTilesPerRead)
+
+        kernel = self._kernel(1)
+        width = mxScaleBlockWidth(None, kernel, "MXSA", 1, asmCaps={"HasWMMA_V3": True})
+        assert int(width * 4) == 8, "1D swizzle reads VectorWidth bytes, one per tile"
+        assert mxScaleTilesPerRead(None, kernel, "MXSA", 1, self.MX_UNIT,
+                                   asmCaps={"HasWMMA_V3": True}) == 8

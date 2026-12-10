@@ -13342,30 +13342,37 @@ class KernelWriterAssembly(KernelWriter):
     self._mx2dSplatGen[key] = self._mx2dSplatGen.get(key, 0) + 1
 
   def _emitMx2dSplatBeforeWmma(self, kernel, tP_MX, mappedIdx, innerUnroll, vregSetIdx,
-                               vgprPerInputMX, m, u, iui, imod):
+                               vgprPerInputMX, m, u, iui, imod, name=None, emitted=None):
+    """`name` maps a scale index to the register holding it and `emitted` memoizes the indices
+    already splatted; the loop model passes both, naming through its own allocation."""
     tc = tP_MX["tensorChar"]
     if not self._mx2dSplatInPlace(kernel, tc):
       return
-    # Keyed like _mx2dSplatNoteLoad; see _emitMxSplatBeforeWmma.
-    key = (tc, self.rapResidentBufferIdx(kernel, tc, u, m), iui, mappedIdx)
-    gen = getattr(self, "_mx2dSplatGen", {}).get(key, 0)
-    if not hasattr(self, "_mx2dSplatEmitted"):
-      self._mx2dSplatEmitted = {}
-      self._mx2dSplatGenSeen = {}
-    if self._mx2dSplatGenSeen.get(key) != gen:
-      self._mx2dSplatEmitted[key] = False
-      self._mx2dSplatGenSeen[key] = gen
-    if self._mx2dSplatEmitted[key]:
+    if name is None:
+      def name(idx):
+        return self.generateSrcStrForMFMA(kernel, tP_MX, innerUnroll, vregSetIdx,
+                                          vgprPerInputMX, m, u, iui, idx)
+    if emitted is None:
+      # Keyed like _mx2dSplatNoteLoad; see _emitMxSplatBeforeWmma.
+      key = (tc, self.rapResidentBufferIdx(kernel, tc, u, m), iui, mappedIdx)
+      gen = getattr(self, "_mx2dSplatGen", {}).get(key, 0)
+      if not hasattr(self, "_mx2dSplatEmitted"):
+        self._mx2dSplatEmitted = {}
+        self._mx2dSplatGenSeen = {}
+      if self._mx2dSplatGenSeen.get(key) != gen:
+        self._mx2dSplatEmitted[key] = set()
+        self._mx2dSplatGenSeen[key] = gen
+      emitted = self._mx2dSplatEmitted[key]
+    if mappedIdx in emitted:
       return
-    dstStr = self.generateSrcStrForMFMA(kernel, tP_MX, innerUnroll, vregSetIdx,
-                                        vgprPerInputMX, m, u, iui, mappedIdx)
+    dstStr = name(mappedIdx)
     imod.add(VPermB32(
         dst=vgpr(dstStr),
         src0=vgpr(dstStr),
         src1=vgpr(dstStr),
         src2="0x00000000",
         comment="splat MX byte 0 -> SSSS"))
-    self._mx2dSplatEmitted[key] = True
+    emitted.add(mappedIdx)
 
   ##############################################################################
   # MAC Iteration
