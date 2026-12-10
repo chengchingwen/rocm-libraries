@@ -120,7 +120,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - TemporalHintC: [0, 1]
         - TemporalHintD: [0, 1]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

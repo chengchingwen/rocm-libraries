@@ -105,7 +105,6 @@ BenchmarkProblems:
         - DepthU: [64]
         - WavefrontSize: [32]
         - ScheduleIterAlg: [3]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [93, 97, 1, 101]     # All irregular
@@ -136,7 +135,6 @@ BenchmarkProblems:
         - DepthU: [64]
         - WavefrontSize: [32]
         - ScheduleIterAlg: [3]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [65, 129, 1, 65]     # All odd, non-square

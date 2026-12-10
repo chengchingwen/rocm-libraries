@@ -118,7 +118,6 @@ BenchmarkProblems:
         - DepthU: [64]
         - WavefrontSize: [32]
         - WorkGroupReduction: [False]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

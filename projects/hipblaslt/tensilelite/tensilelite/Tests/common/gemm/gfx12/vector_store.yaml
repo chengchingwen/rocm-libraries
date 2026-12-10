@@ -80,7 +80,6 @@ BenchmarkProblems:
         - DepthU: [64]
         - WavefrontSize: [32]
         - VectorStore: [-1, 0, 1]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

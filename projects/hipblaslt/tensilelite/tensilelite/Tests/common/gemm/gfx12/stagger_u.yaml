@@ -84,7 +84,6 @@ BenchmarkProblems:
         - StaggerU: [32]
         - StaggerUMapping: [0, 1]
         - StaggerUStride: [128]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

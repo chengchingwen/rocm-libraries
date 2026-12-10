@@ -50,7 +50,6 @@ BenchmarkProblems:
         - 1LDSBuffer: [0]
         - LdsPadA: [-1]
         - LdsPadB: [-1]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

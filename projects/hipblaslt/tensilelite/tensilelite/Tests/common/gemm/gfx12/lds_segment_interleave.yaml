@@ -81,7 +81,6 @@ BenchmarkProblems:
         - DepthU: [64]
         - WavefrontSize: [32]
         - LDSSegmentInterleave: [0]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

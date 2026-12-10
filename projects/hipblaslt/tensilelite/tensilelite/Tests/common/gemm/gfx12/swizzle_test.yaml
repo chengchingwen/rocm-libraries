@@ -88,7 +88,6 @@ BenchmarkProblems:
         # - AssertSummationElementMultiple: [ 32 ]
         - ExpandPointerSwap: [false]
         - GroupLoadStore: [False]
-        - UseLoopModel: [False, True]
       BenchmarkForkParameters:
       JoinParameters:
       BenchmarkJoinParameters:

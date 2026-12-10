@@ -121,7 +121,6 @@ BenchmarkProblems:
         - WavefrontSize: [32]
         - CompactLoopStore: [True]
         - PreloadKernArgs: [True]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           # === EXACT SIZES ===

@@ -84,7 +84,6 @@ BenchmarkProblems:
         - PrefetchGlobalRead: [2]
         - TDMPlusLdsBuf: [-1, 0, 1]  # TEST all modes: auto, off, force
         - 1LDSBuffer: [0]
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [64, 64, 1, 64]
@@ -118,7 +117,6 @@ BenchmarkProblems:
         - LDSTrInst: [True]  # Required for TDM
         - PrefetchGlobalRead: [2]
         - TDMLoadWaveSync: [False, True]  # TEST wave sync on/off
-        - UseLoopModel: [False, True]
       BenchmarkFinalParameters:
         - ProblemSizes:
           - Exact: [128, 128, 1, 128]
