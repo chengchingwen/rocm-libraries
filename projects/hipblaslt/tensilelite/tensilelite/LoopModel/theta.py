@@ -525,6 +525,10 @@ class Theta:
         self._inner_axes = tuple(axis for axis in self.inner
                                  if extents[axis.name] > 1
                                  or extents.get(self._TILE_REGION.get(axis.name, ""), 1) > 1)
+        if not self._inner_axes and self.inner:
+            # A tile is still VISITED once when no axis steps, and a read placed on a level
+            # that does not exist is never emitted.  Keep the innermost axis as that position.
+            self._inner_axes = (self.inner[-1],)
         self._readahead_level = readahead_level_of(self._inner_axes, self.region_axis_names())
         base = {operand.name: self._derive_presence(operand) for operand in self.operands}
         self._summation_names = self._derive_summation_names(
