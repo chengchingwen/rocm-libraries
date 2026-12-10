@@ -7934,9 +7934,20 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
             for _g in _groupsT:
               module.add(self.resetTDMDescriptorForTailWaveSeparatedGroup(
                   kernel, [_tpT[m] for m in _g], tdmGroupWaveRanges(kernel, _g)))
-            # An operand in no group owns its descriptor; every wave cooperates, so reset it plainly.
+            # An operand in no group owns its descriptor and every wave cooperates on it -- which
+            # is NOT the same as owing no per-wave offset. `tdmPairOnEveryWave` (TDMFuse=1 with
+            # no scale to pair) still cuts the member's K axis across those waves, and the
+            # descriptor init already starts each wave at its own K offset, so a tlu member whose
+            # K is the dim the tail shrinks must subtract that offset back out here. Hand those
+            # to the same arm the fused sets use -- a one-member set is a single contiguous range
+            # -- so there is one reset body, not a second spelling of it.
             for _n, _p in _tpT.items():
-              if not any(_n in _g for _g in _groupsT):
+              if any(_n in _g for _g in _groupsT):
+                continue
+              if kernel["NumWaves"] > 1 and self.tdmTailOwesWaveKOffset(kernel, _p):
+                module.add(self.resetTDMDescriptorForTailWaveSeparatedGroup(
+                    kernel, [_p], tdmGroupWaveRanges(kernel, (_n,))))
+              else:
                 module.add(self.resetTDMDescriptorForTail(kernel, _p))
         else:
           module.add(self.resetTDMDescriptorForTail(kernel, tensorParameters1st))

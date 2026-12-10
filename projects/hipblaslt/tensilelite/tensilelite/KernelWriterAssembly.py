@@ -29286,6 +29286,27 @@ class KernelWriterAssembly(KernelWriter):
 
     return self.tdmWaveSelect(tps, ranges, "WaveIdx", "TDMIncSeed", _body)
 
+  def tdmTailOwesWaveKOffset(self, kernel: Mapping, tP: Mapping) -> bool:
+    """True when `tP`'s tail K extent owes the wave's own K offset.
+
+    Its waves partition the axis the tail shrinks: a tlu member carries K on dim1, which is
+    the dim the waves cut, and an MX member whose K groups cover its components cuts K the
+    same way. An unroll-major data member's waves cut the FREE axis instead, so every wave
+    owes the whole remainder and the plain reset is already right.
+
+    This is the one reading of the subtract `resetTDMDescriptorForTail` guards below, so a
+    caller deciding whether to hand it a wave offset cannot disagree with it.
+    """
+    tc: str = tP["tensorChar"]
+    if not tc.startswith("MX"):
+      return bool(tP["tlu"])
+    numComp = tdmWaveComponents(kernel, tc)[0]
+    subTc = tc[3]
+    mxUnit = kernel["MatrixInstK"] // kernel["ProblemType"][f"MXBlock{subTc}"]
+    mxDU = kernel["DepthU"] // kernel["ProblemType"][f"MXBlock{subTc}"]
+    mxKSplitting = (mxDU // mxUnit) >= numComp and not mxSegmentSplit(kernel, tc)
+    return bool(tP["tlu"]) or mxKSplitting
+
   def resetTDMDescriptorForTail(self, kernel: Mapping, tP: Mapping, tmpSgprWaveOffset = None,
                                 descTc: str = None) -> Module:
     comp: TensorDataMoverLoad = TensorDataMoverLoad.find(self)
@@ -29379,7 +29400,7 @@ class KernelWriterAssembly(KernelWriter):
       if _tailN > 1 and _tailAxis == _tdm_split.AXIS_DU and tmpSgprWaveOffset is None:
         mod.add(SMinU32(sgpr(tmpSgpr.idx), sgpr(tmpSgpr.idx), du // _tailN,
                         "tail: region 0 takes at most its own DepthU/%d of K" % _tailN))
-      if (not unrolledMajor or mxKSplitting) and tmpSgprWaveOffset != None:
+      if self.tdmTailOwesWaveKOffset(kernel, tP) and tmpSgprWaveOffset != None:
         mod.add(SSubU32(sgpr(tmpSgpr.idx), sgpr(tmpSgpr.idx), sgpr(tmpSgprWaveOffset), "consider multiple waves"))
         mod.add(SCMovB32(sgpr(tmpSgpr.idx), 0, "set to 0 for waves that no enough data to load"))
       if dtype.is6bitFloat() and tdmDescIdx == 1 and not isMXS:
