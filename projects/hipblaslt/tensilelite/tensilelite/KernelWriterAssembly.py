@@ -24399,6 +24399,30 @@ class KernelWriterAssembly(KernelWriter):
         imod.add(self._wait(kernel, tensorParametersA, tensorParametersB, numWait, -1, -1, comment))
     return imod
 
+  ##############################################################################
+  def openPrefetchGlobalReadEntryGuard(self, kernel, idxPgr):
+    # Same ladder as skipPGR<PGR>_1/_2, one diamond later: the short trip enters the steady loop
+    # through a block of its own, which is where its drain can sit instead of the shared path's.
+    imod = Module()
+    PGR = kernel["PrefetchGlobalRead"]
+    loopCounter = self.loopCounter(kernel, self.states.unrollIdx)
+    skipPGRn = Label(self.rapGetName(prefetch_guard_label(PGR, PGR + 1)), "")
+    imod.add(SCmpEQU32(src0=loopCounter, src1=hex(idxPgr), comment="PGR=%d but only %d loop"%(PGR, idxPgr)))
+    imod.add(SCBranchSCC1(labelName=skipPGRn.getLabelName(), comment="PGR=%d but only %d loop"%(PGR, idxPgr)))
+    return imod
+
+  def closePrefetchGlobalReadEntryGuard(self, kernel, idxPgr):
+    imod = Module()
+    PGR = kernel["PrefetchGlobalRead"]
+    endName = prefetch_guard_label(PGR, PGR + 1) + "end"
+    if idxPgr == 0:
+      skipEnd = Label(self.rapGetName(endName), "")
+      imod.add(SBranch(labelName=skipEnd.getLabelName(), comment="jump over the single-trip entry"))
+      imod.add(Label(self.rapGetName(prefetch_guard_label(PGR, PGR + 1)), ""))
+    else:
+      imod.add(Label(self.rapGetName(endName), ""))
+    return imod
+
   ########################################
   # Read vector to LDS
   ########################################

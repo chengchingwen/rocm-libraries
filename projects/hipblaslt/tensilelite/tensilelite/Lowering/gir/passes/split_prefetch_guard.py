@@ -9,14 +9,17 @@ from __future__ import annotations
 
 from ..cfg_edit import CfgEdit
 from ..nodes import (AbsolutePhase, BlockRole, BlockRoleKind, Bound, Mark, Move,
-                     Pred, copy_unit, descriptor_unit)
+                     Pred, copy_unit, descriptor_unit, first_shared_ref, read_operand)
 from .base import Pass
+from .early_exit import _drain_chain
 from .fold_short_path import folded
 from .scaffold_map import _SCAFFOLD_LABEL
 
 
 #: Only the last peeled generation is guardable; its BlockRole carries the generation.
 _GUARDED_BLOCK, _SKIP_BLOCK, _JOIN_BLOCK = "prefetch_peel", "prefetch_skip", "prologue_join"
+#: The second guard's arms, on the join's own edge into the steady loop.
+_ENTRY_SKIP_BLOCK, _ENTRY_PEEL_BLOCK = "prefetch_skip_entry", "prefetch_entry"
 
 
 def peel_generation(inst):
@@ -28,6 +31,37 @@ def peel_generation(inst):
         return None
     phase = dst_refs[0].phase
     return phase.value if isinstance(phase, AbsolutePhase) else None
+
+
+def _copy_region(inst):
+    """What tells one copy of a generation apart from its siblings: the source tile it walks."""
+    return {coord for ref in inst.srcs for coord in ref.tile.coord}
+
+
+def _reads_whole_generation(copies, body):
+    """Does `body` read every buffer `copies` fill?
+
+    A split descriptor walks several regions per generation and the join consumes only the first,
+    so the rest are first read inside the loop -- where the short arm, which never filled them,
+    still has to answer for the wait.
+    """
+    reads = {}
+    for inst in body:
+        operand = read_operand(inst)
+        if operand is None:
+            continue
+        source = first_shared_ref(inst.srcs)
+        if source is not None:
+            reads.setdefault(operand, []).append(set(source.tile.coord))
+    for inst in copies:
+        members, _refs = copy_unit(inst)
+        if members is None:
+            continue
+        region = _copy_region(inst)
+        if not any(region <= seen
+                   for operand in members for seen in reads.get(operand, ())):
+            return False
+    return True
 
 
 def _guarded_generation(blk):
@@ -99,3 +133,19 @@ class SplitPrefetchGuardPass(Pass):
                                   block_role=BlockRole.prefetch_peel(gen, len(guarded))),
                 join=join.label,
             )
+            # The two arms merge at the join, so a buffer the join does not read is first read in
+            # the loop -- with one predecessor carrying both arms' demands, and the strictest of
+            # them is the short arm's, which filled fewer buffers. Without a drain chain to absorb
+            # it there is nowhere else for that demand to go, so give the short arm an edge of its
+            # own again on the way in: a block only it reaches is where its drain belongs.
+            if not _drain_chain(prog) and not _reads_whole_generation(
+                    [i for i in head if peel_generation(i) is not None], rest):
+                cfg.diamond(
+                    join.label, pred,
+                    taken=dict(stem=_ENTRY_SKIP_BLOCK, body=[Mark("guard_anchor", {})],
+                               block_role=BlockRole.prefetch_skip_entry(gen)),
+                    fall_through=dict(stem=_ENTRY_PEEL_BLOCK,
+                                      body=[Mark("guard_anchor", {})],
+                                      block_role=BlockRole(BlockRoleKind.OTHER)),
+                    join=join.term.target,
+                )
