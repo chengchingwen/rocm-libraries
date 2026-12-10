@@ -13271,7 +13271,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         keptItems = []
         for item in currentModule.items():
           if isinstance(item, Module):
-            if item.name != "pgrEscapeBarrier":
+            # GIR's program is the LOOP NEST, so the epilogue is not its to fence: nothing
+            # re-inserts what is stripped under `GlobalWriteElements`, and the OptNLL copy of
+            # it is already in this tree. Its LDS is the vector scratch, not the A/B tiles.
+            if item.name not in ("pgrEscapeBarrier", "GlobalWriteElements"):
               modulesToScan.append(item)
             keptItems.append(item)
           elif isinstance(item, SBarrier) \
