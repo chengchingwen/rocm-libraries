@@ -2628,6 +2628,49 @@ def test_hand_authored_three_copy_loop_tests_every_copy_and_latches_once(copy_na
         semantics.latch
         for semantics in gir.edge_semantics.values()
     ) == 1
+    # Every copy's exit leaves the loop, and only the last one's also wraps.
+    exit_label = next(iter(exits))
+    for label in copies:
+        assert gir.edge_semantics[(label, exit_label)].exit, label
+        assert not gir.edge_semantics[(label, exit_label)].latch, label
+
+
+def test_leaving_a_copy_chain_owes_the_copies_it_spent():
+    """What an edge binds is decided by whether it CONTINUES the chain or LEAVES it.
+
+    Both are outgoing edges of the same block, so the source alone cannot say which; the target
+    can, and that is the one question asked of it. Reading the span first instead makes every
+    edge out of a body that has one -- including the step to the next body -- owe a whole trip.
+    """
+    from tensilelite.LoopModel import loopir
+    from tensilelite.Lowering.gir.edge_state import Relative
+    from tensilelite.Lowering.loopir_to_gir import BlockBinding, project_edge
+
+    copy_axis = loopir.Axis("_steady_copy", 3)
+    loop_axis = loopir.Axis("K", loopir.Param("T"))
+    gen = object()
+    gens = {0: gen}
+    # What `PipelinePhases` states per copy: its ring position, and what LEAVING it owes.
+    copies = [
+        BlockBinding(axis=copy_axis, value=index, loop_axis=loop_axis, span=index + 1)
+        for index in range(3)
+    ]
+
+    for index in range(len(copies) - 1):
+        step = project_edge(copies[index], copies[index + 1], gens).phase_bind[gen]
+        assert isinstance(step, Relative), (index, step)
+        assert step.delta == 1 and step.axis is copy_axis, (index, step)
+
+    # An exit has no binding to compare against, so it leaves: it owes the copies spent.
+    for index in range(len(copies)):
+        out = project_edge(copies[index], None, gens).phase_bind[gen]
+        assert isinstance(out, Relative), (index, out)
+        assert out.delta == index + 1 and out.axis is loop_axis, (index, out)
+
+    # The latch binds the same axis but goes BACKWARDS to position 0, so it leaves too.
+    latch = project_edge(copies[-1], copies[0], gens).phase_bind[gen]
+    assert isinstance(latch, Relative), latch
+    assert latch.delta == len(copies) and latch.axis is loop_axis, latch
 
 
 def test_hand_authored_nested_pipeline_selects_nested_pattern():
