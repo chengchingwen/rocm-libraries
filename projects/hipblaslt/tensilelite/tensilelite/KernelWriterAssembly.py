@@ -28679,6 +28679,12 @@ class KernelWriterAssembly(KernelWriter):
         with self.allocTmpSgpr(3, tag="tdmRegionIncrementGir_tailFoldK") as foldTmp:
           _tailFoldRegionKDim(self, kernel, tP, mod, back, foldTmp.idx)
       return mod
+    # Single-wave walks the base too, so it owes the extent the same move and needs the same 3
+    # temps. MX-scale and sparse raise inside, before any allocation would be read.
+    if ("MXS" not in tc and not kernel["ProblemType"]["Sparse"]
+            and kernel.get("_TailFolding", False)):
+      with self.allocTmpSgpr(3, tag="tdmRegionIncrementGir_tailFoldK") as foldTmp:
+        return tdmRegionIncrementGir(self, kernel, tP, back, fold_tmp=foldTmp.idx)
     return tdmRegionIncrementGir(self, kernel, tP, back)
 
   def tdmIncrementAB(self, kernel, tP, loopIdx=None, prefetchIndex=0) -> Module:
