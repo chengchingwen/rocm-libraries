@@ -232,13 +232,16 @@ def free_tiles(theta, operand) -> int:
     return max(1, product(exts)) if exts else 1
 
 
-def k_substeps(depth_u, mi_k, inner_unroll=1) -> int:
-    """K substeps one iteration holds: ``DepthU // MI_K``, times ``InnerUnroll``.
+def k_substeps(depth_u, mi_k, inner_unroll=1, local_split_u=1) -> int:
+    """K substeps one iteration holds: ``DepthU // LocalSplitU // MI_K``, times ``InnerUnroll``.
 
     This is the count the nest is built from. ``k_tiles`` reads it back as the
-    product of the summation extents.
+    product of the summation extents.  LocalSplitU hands each group its own
+    slice of the chunk, so a group walks that much and not the whole DepthU --
+    the same division ``Solution`` makes for ``LoopIters``.
     """
-    return max(1, int(depth_u) // int(mi_k)) * max(1, int(inner_unroll or 1))
+    return max(1, int(depth_u) // max(1, int(local_split_u or 1)) // int(mi_k)) \
+        * max(1, int(inner_unroll or 1))
 
 
 def k_tiles(theta) -> int:

@@ -212,6 +212,8 @@ def _shape_params(elem_bytes, kernel, mi, wt0, wt1):
     return {
         "MatrixInstruction": mi,
         "DepthU": kernel["DepthU"],
+        # Each group walks its own slice of the chunk, so the nest is that much shorter.
+        "LocalSplitU": max(1, int(kernel.get("LocalSplitU", 1) or 1)),
         "MIWaveTile": [wt0, wt1],
         # A derived Solution spells the instruction [M,N,K,B], so `mi[7:9]` never fires.
         "MIWaveGroup": list(kernel.get("MIWaveGroup")
