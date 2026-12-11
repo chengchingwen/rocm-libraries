@@ -34,8 +34,12 @@ BenchmarkProblems:
       DestDataType: s
       ComputeDataType: s
       HighPrecisionAccumulate: True
-      TransposeA: False
-      TransposeB: True
+      MXBlockA: 32
+      MXBlockB: 32
+      DataTypeMXSA: e8
+      DataTypeMXSB: e8
+      TransposeA: True
+      TransposeB: False
       UseBeta: True
       Batched: True
 
@@ -51,7 +55,7 @@ BenchmarkProblems:
         - UseLoopModel: [true]
         - UseSubtileImpl: [false]
         - TDMInst: [3]
-        - LDSTrInst: [true]
+        - LDSTrInst: [false]
         - SourceSwap: [false]
         - ExpandPointerSwap: [false]
         - StaggerU: [0]
@@ -62,11 +66,11 @@ BenchmarkProblems:
         - VectorWidthA: [-1, 1, 2]
         - VectorWidthB: [-1, 1, 2]
         - HalfPLR: [0, 1, 2]
-        - WmmaInnerOrder: [1, 2, 3, 4, 5, 6]
+        - WmmaInnerOrder: [5]
         - WmmaOuterOrder: [0, 1, 2, 3]
         - TDMSplitA: [0, 1, 2]
         - TDMSplitB: [0, 1, 2]
-        - TDMFuse: [0, 1]
+        - TDMFuse: [0, 1, 2, 3]
       BenchmarkForkParameters:
       JoinParameters:
       BenchmarkJoinParameters:
