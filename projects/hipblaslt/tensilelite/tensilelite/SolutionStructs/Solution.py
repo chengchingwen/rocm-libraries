@@ -1578,6 +1578,19 @@ class Solution(collections.abc.Mapping):
              "LoopModel-only knob)")
       return
 
+    # THE OUTER ORDER PROMOTES THE WmmaFactor AXIS.  With no factor anywhere there is no `o` axis
+    # to promote, so the word hoists the `i` copy instead -- the tile axis itself -- and nothing
+    # downstream was derived for that nest.  Any one factor is enough; they are not paired to the
+    # promoted role.  -1 is "derive", and the derivation only picks an outer where a factor is set.
+    if int(state.get("WmmaOuterOrder", 0) or 0) > 0 \
+        and state.get("UseLoopModel", False) \
+        and max(Order.factors(state).values()) <= 1:
+      reject(state, printRejectionReason,
+             "WmmaOuterOrder=%s needs one of WmmaFactorM/N/K above 1: the outer order promotes "
+             "the factor's axis, and with no factor there is no such axis to promote"
+             % state.get("WmmaOuterOrder"))
+      return
+
     # Same for the extra axis: only the LoopModel nest has one to add.  Measured against what
     # TDMSplit FORCES, not against 1: a split operand pins its own factor, `Order.calculate`
     # writes that back over the -1, and this function re-runs from the top after a rejected
