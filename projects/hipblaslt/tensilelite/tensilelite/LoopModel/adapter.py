@@ -91,7 +91,7 @@ DEFAULTS = {
     "DirectToVgprA": False, "DirectToVgprB": False,
     "WaveSeparateGlobalReadA": 0, "WaveSeparateGlobalReadB": 0,
     "1LDSBuffer": 0, "LdsPadA": -1, "LdsPadB": -1, "LdsBlockSizePerPad": 0,
-    "InnerUnroll": 1, "ElemBytes": 2,
+    "InnerUnroll": 1, "ElemBytes": 2, "LocalSplitU": 1,
     "MXBlockA": 0, "MXBlockB": 0, "TDMFuse": 0,
     "NumWaves": 1,
     "PrefetchGlobalReadA": -1, "PrefetchGlobalReadB": -1,
@@ -163,7 +163,8 @@ def _read_params(p):
     kernel = dict(DEFAULTS); kernel.update(p)
     matrix_instruction = kernel["MatrixInstruction"]
     substeps = geometry.k_substeps(
-        kernel["DepthU"], kernel["MatrixInstruction"][2], kernel["InnerUnroll"])
+        kernel["DepthU"], kernel["MatrixInstruction"][2], kernel["InnerUnroll"],
+        kernel["LocalSplitU"])
     elem_bytes = kernel["ElemBytes"]
     fanM, fanN = kernel["MIWaveTile"][0], kernel["MIWaveTile"][1]
     copy_depth = max(0, kernel["PrefetchGlobalRead"])

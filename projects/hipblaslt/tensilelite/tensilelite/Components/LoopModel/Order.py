@@ -81,7 +81,8 @@ def loopOrder(inner, outer, extra) -> str:
 def _autoOuter(kernel):
   tiles = kernel["MIWaveTile"]
   # The outer-axis weight prices one K iteration, not the inner-unroll copies of it.
-  k_tiles = k_substeps(kernel["DepthU"], kernel["MatrixInstruction"][2], 1)
+  k_tiles = k_substeps(kernel["DepthU"], kernel["MatrixInstruction"][2], 1,
+                       kernel.get("LocalSplitU", 1))
   extra = factors(kernel)
   weights = {}
   for side, tile in (("A", tiles[0]), ("B", tiles[1])):
