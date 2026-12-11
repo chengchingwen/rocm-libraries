@@ -66,7 +66,7 @@ BenchmarkProblems:
         - VectorWidthA: [-1, 1, 2]
         - VectorWidthB: [-1, 1, 2]
         - HalfPLR: [0, 1, 2]
-        - WmmaInnerOrder: [3, 5]
+        - WmmaInnerOrder: [6]
         - WmmaOuterOrder: [0, 1, 2, 3]
         - TDMSplitA: [0, 1, 2]
         - TDMSplitB: [0, 1, 2]
