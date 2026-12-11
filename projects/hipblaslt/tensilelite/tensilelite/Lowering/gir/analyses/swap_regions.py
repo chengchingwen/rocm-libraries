@@ -9,12 +9,9 @@ from __future__ import annotations
 
 from ..nodes import (
     AbsolutePhase,
-    BlockRoleKind,
     Mark,
     Move,
     RelativePhase,
-    chunk_index,
-    is_prologue_role,
 )
 from ..nodes import (
     copy_unit,
@@ -30,7 +27,7 @@ from ..nodes import (
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors
-from ..edge_state import trip_advance
+from ..edge_state import Advance
 
 
 # The pointer value the scaffold establishes before the kernel body runs: both the TDM descriptor
@@ -131,26 +128,33 @@ def _unemitted_edges(prog, headers=None):
             if s in prog.blocks and prog.blocks[s].model_only}
 
 
-def _edge_delta(prog, src, dst, back_pairs, unit):
-    """Pointer-generation delta from roles, with the loop's trip advance from EdgeAttr."""
-    if (
-        is_prologue_role(prog.blocks[src].block_role.kind)
-        and prog.blocks[dst].block_role.kind is BlockRoleKind.DRAIN
-    ):
-        return 0
-    delta = (
-        chunk_index(prog, prog.blocks[dst])
-        - chunk_index(prog, prog.blocks[src])
-    )
-    if (src, dst) not in back_pairs:
-        return delta
-    # The chunk indices already count what the unrolled bodies spent, so what the back edge owes
-    # is the WHOLE trip -- the latch's own delta is what is left after them, and adding that
-    # instead subtracts the spent copies twice.
+def _unit_gens(prog, unit):
+    """The Gens this pointer rotates: one per region of the operands it addresses."""
     members = set(unit) if isinstance(unit, tuple) else {unit}
-    gens = {int(gen.id) for (operand, _region), gen in prog.gens.items()
-            if operand in members}
-    return delta + trip_advance(prog, src, dst, gens)
+    return {gen for (operand, _region), gen in prog.gens.items() if operand in members}
+
+
+def _edge_delta(prog, src, dst, unit):
+    """How far this pointer's frame shifts across `src`->`dst`, from the CANONICAL edge state.
+
+    `EdgeAttr` is the one place the rotation of an edge is stated, and `FrameMap` is the fixpoint
+    over it, so reading it here is what keeps this analysis and the frame the contract ships from
+    being two derivations of one rule.  Deriving the shift from the blocks' chunk indices instead
+    answers a different question -- which summation chunk a block's COPY fetches -- and the two
+    stop agreeing the moment a loop body is unrolled into several copies.
+    """
+    attrs = prog.edge_attrs.get((src, dst))
+    deltas = {int(transfer.delta)
+              for gen, transfer in getattr(attrs, "transfers", {}).items()
+              if gen in _unit_gens(prog, unit) and isinstance(transfer, Advance)}
+    if len(deltas) > 1:
+        raise RuntimeError(
+            "SwapRegions: the %r pointer's gens rotate by %r on the edge %r->%r, but one address "
+            "register carries one rotation. Give them separate pointers."
+            % (unit, sorted(deltas), src, dst))
+    # An Assign pins the target's phase outright, and the only blocks it comes from name their
+    # own generation absolutely, so there is no shift between the two ends to express.
+    return deltas.pop() if deltas else 0
 
 
 class SwapRegions(Analysis):
@@ -158,7 +162,6 @@ class SwapRegions(Analysis):
         back = am.get(BackEdges(), prog)
         succ = successors(prog)
         headers = {be.header for be in back}
-        back_pairs = {(be.src, be.header) for be in back}
         bypass = _unemitted_edges(prog, headers)
 
         # The FULL CFG the solver runs over: back edges INCLUDED (a loop-carried rotation is a real
@@ -175,10 +178,10 @@ class SwapRegions(Analysis):
         pending = []
         for hop in ("ds_load", "tensor_load"):
             for unit in _units(prog, hop):
-                pending += self._flow(prog, hop, unit, all_preds, all_succs, back_pairs)
+                pending += self._flow(prog, hop, unit, all_preds, all_succs)
         return pending
 
-    def _flow(self, prog, hop, unit, all_preds, all_succs, back_pairs):
+    def _flow(self, prog, hop, unit, all_preds, all_succs):
         """Place the swaps for ONE physical pointer, via the shared ValuePlacementSolver.
 
         This analysis owns only what is specific to this register -- which instructions access it,
@@ -211,8 +214,7 @@ class SwapRegions(Analysis):
                 f"Reported, not resolved by preferring a side.")
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs,
-                                      lambda a, b: _edge_delta(
-                                          prog, a, b, back_pairs, unit),
+                                      lambda a, b: _edge_delta(prog, a, b, unit),
                                       prog.entry, ENTRY_GENERATION, modulus=ring)
         # The Mark names the pointer the way its hop names pointers: a read swap belongs to an
         # operand (`operand`), a copy swap to the Phi movement (`unit`, a member tuple).  Carrying
