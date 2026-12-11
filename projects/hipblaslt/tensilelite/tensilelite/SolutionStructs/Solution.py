@@ -1251,10 +1251,14 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
     reject(state, printRejectionReason, str(error))
     return True
 
+  # ALL FOUR PER-SIDE DIALS ARE ONE CLASS: `Registers.calculate` returns None off the loop
+  # model, so none of them reaches codegen there.  Left accepted, two differently named kernels
+  # would carry identical code.
   statedLoopModelRegisters = [
       name
       for side in ("A", "B")
-      for name in ("VgprGroup" + side, "VgprAlloc" + side)
+      for name in ("VgprGroup" + side, "VgprAlloc" + side,
+                   "PrefetchLocalRead" + side, "ClusterLocalRead" + side)
       if state.get(name) is not None and int(state[name]) != -1
   ]
   if statedLoopModelRegisters and not state.get("UseLoopModel"):
@@ -8445,12 +8449,11 @@ class Solution(collections.abc.Mapping):
           reject(state, printRejectionReason, "TDMPlusLdsBuf is not supported with ScheduleIterAlg != 0")
           return
         state["TDMPlusLdsBuf"] = 0
-      # Auto is off outside the loop model. -1 is truthy, so the numLdsBlk assignment below
-      # already reads the unresolved value as "on" and takes a third buffer that nothing on
-      # the legacy path asked for -- it then collides with rules placing exactly two, such as
-      # segPairedReason. Only UseLoopModel models a ring of any depth, so only it opts in.
-      # An explicit TDMPlusLdsBuf=1 is a stated choice and is left alone on both paths.
-      if state["TDMPlusLdsBuf"] == -1 and not state.get("UseLoopModel", False):
+      # ONLY UseLoopModel ENABLES THE THIRD BUFFER, stated or auto: it is the only path that
+      # models a ring of any depth.  The legacy path places exactly two (segPairedReason and the
+      # rules around it), and -1 is truthy there, so the numLdsBlk assignment below would read an
+      # unresolved auto as "on" and take a buffer nothing asked for.
+      if not state.get("UseLoopModel", False):
         state["TDMPlusLdsBuf"] = 0
 
     if decouplePGR and state["1LDSBuffer"] == -1:
