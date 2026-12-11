@@ -1310,8 +1310,7 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   # A register ring one trip does not close gives one steady copy per phase, and the single
   # no-load loop continues only one of them, so the last trips stay in the steady copies.
   if (not state["SuppressNoLoadLoop"] and state["BufferLoad"]
-      and state["KernelLanguage"] == "Assembly" and state["PrefetchGlobalRead"] > 0
-      and state["GlobalSplitU"] in (1, -1)):
+      and state["KernelLanguage"] == "Assembly" and state["PrefetchGlobalRead"] > 0):
     from ..Components.LocalRead import LocalReadMFMA
     from ..Components.LoopModel.Theta import thetaFromState
     from ..LoopModel.quantities import ring_trip_copies
