@@ -55,6 +55,8 @@ class EdgeSemantics:
     phase_bind: MutableMapping = field(default_factory=dict)
     latch: bool = False
     exit: bool = False
+    #: Header of the loop this edge leaves (latch or exit), None when it leaves none.
+    header: Any = None
 
     def copy(self) -> "EdgeSemantics":
         """A fresh edge with the same projected binds and no derived flags."""
@@ -137,6 +139,8 @@ def derive_edge_flags(prog) -> dict:
     changed control flow without carrying the binds along is incomplete.  On
     every edge ``pred`` is the terminator arm's predicate, ``latch`` a dominance
     back-edge, and ``exit`` an edge from inside a natural loop to outside it.
+    ``header`` names the loop a latch or an exit leaves, so the bind it owes can
+    be read against what the bodies between that header and it already spent.
     """
     from .analysis import AnalysisManager
     from .analyses.cfg import BackEdges
@@ -159,6 +163,11 @@ def derive_edge_flags(prog) -> dict:
         meaning.exit = any(
             label in body and target not in body for body in loops.values()
         )
+        # The INNERMOST loop this edge leaves, so what it owes is read against the chain it
+        # actually walked.  A latch leaves the loop it closes; an exit, the ones it steps out of.
+        left = [header for header, body in loops.items()
+                if label in body and (target not in body or back.is_back_edge(label, target))]
+        meaning.header = min(left, key=lambda header: len(loops[header]), default=None)
         semantics[(label, target)] = meaning
     return semantics
 
@@ -214,8 +223,12 @@ def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
     A bind is keyed by the ``Gen`` it moves.  An absent bind is ``Identity``;
     any other bind type is a structural error, never a silent identity.
 
-    A latch's advance is reduced by what its loop already spent, so one trip round the cycle is
-    the trip the projection stated -- and on a ring of that many positions, the identity.
+    An edge that LEAVES a copy chain -- the latch that wraps it, or an exit that steps out of
+    it -- is bound to the span, and the bodies between the header and it have already spent part
+    of that span.  So its advance is the span less what was spent, measured from the header the
+    bind is stated against.  Composing the full span with the source's own phase instead counts
+    those bodies twice, and the three exits of a three-copy chain then land three blocks apart
+    when they all continue the same rotation by one.
     """
     out = {}
     for edge, semantics in edge_semantics.items():
@@ -234,9 +247,10 @@ def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
                 transfers[gen] = Assign(int(bind.expr))
             elif isinstance(bind, Relative):
                 delta = int(bind.delta)
-                if semantics.latch:
+                header = edge[1] if semantics.latch else semantics.header
+                if (semantics.latch or semantics.exit) and header is not None:
                     delta -= _spent_before_latch(
-                        edge_semantics, gen, edge[0], edge[1])
+                        edge_semantics, gen, edge[0], header)
                 transfers[gen] = Advance(delta)
             else:
                 raise TypeError(
