@@ -442,7 +442,9 @@ def readahead_level_of(inner, region_names):
  covered, so the read-ahead re-issues there.
     """
     regions = set(region_names or ())
-    at = next((i for i, axis in enumerate(inner) if axis.name not in regions), None)
+    at = next((i for i, axis in enumerate(inner)
+               if axis.name not in regions
+               and max(1, int(axis.extent.constant_value)) > 1), None)
     if at is None:
         return None
     span = 1
@@ -522,13 +524,14 @@ class Theta:
             axis.name: max(1, int(axis.extent.constant_value))
             for axis in self.inner
         }
+        # THE LOOP ORDER IS THE AXIS GROUND TRUTH, so nothing may drop a tile axis it kept.
         self._inner_axes = tuple(axis for axis in self.inner
-                                 if extents[axis.name] > 1
-                                 or extents.get(self._TILE_REGION.get(axis.name, ""), 1) > 1)
+                                 if axis.name in self._TILE_REGION
+                                 or extents[axis.name] > 1)
         if not self._inner_axes and self.inner:
-            # A tile is still VISITED once when no axis steps, and a read placed on a level
-            # that does not exist is never emitted.  Keep the innermost axis as that position.
             self._inner_axes = (self.inner[-1],)
+        self._stepping_axes = tuple(axis for axis in self._inner_axes
+                                    if max(1, int(axis.extent.constant_value)) > 1)
         self._readahead_level = readahead_level_of(self._inner_axes, self.region_axis_names())
         base = {operand.name: self._derive_presence(operand) for operand in self.operands}
         self._summation_names = self._derive_summation_names(
@@ -584,18 +587,20 @@ class Theta:
         axis = self.reduction_chunk_mode()
         return axis.name if axis is not None else default
 
-    #: tile axis -> the storage-region axis whose liveness keeps it in the walk
+    #: tile axis -> its outer factor axis
     _TILE_REGION = {"Ki": "Ko", "Mi": "Mo", "Ni": "No"}
 
     def inner_axes(self) -> tuple:
-        """The inner axes a traversal WALKS, fixed in `__post_init__` beside `inner`/`outer`.
+        """The inner axes a traversal INDEXES: every tile axis the loop order states.
 
-        `ord` carries every tile axis whatever its extent, so presence there no longer says
-        whether anything moves along one.  Something does when the axis itself steps, or when
-        the region axis it pairs with does: one tile of a split operand is still visited once
-        per region.  `levels()` is the full nest for anyone who needs the declaration.
+        A wave tile of one is still indexed by its own free axis, and that is the axis one
+        register buffer holds a value of.  `stepping_axes()` answers where the walk MOVES.
         """
         return self._inner_axes
+
+    def stepping_axes(self) -> tuple:
+        """The inner axes the walk MOVES over -- `inner_axes` less the degenerate ones."""
+        return self._stepping_axes
 
     def geometry(self, operand) -> OperandGeometry:
         """This operand's traversal under this nest, derived once in `__post_init__`."""
@@ -650,7 +655,14 @@ class Theta:
         role_modes = tuple((name, extent) for name, extent in varying
                            if name not in regions) or varying
         roles = [mode_role(name) for name, _extent in role_modes if mode_role(name) is not None]
-        outer_role = roles[0] if roles else None
+        # OUTER is a stepping question, INNER an indexing one; a role steps when ANY of its
+        # axes does, the region factor `role_modes` strips included.
+        role_steps = {}
+        for name, extent in varying:
+            role = mode_role(name)
+            if role is not None:
+                role_steps[role] = role_steps.get(role, 1) * max(1, int(extent))
+        outer_role = next((role for role in roles if role_steps.get(role, 1) > 1), None)
         inner_role = roles[-1] if roles else None
 
         reloads = outer_role is not None and outer_role != self.global_outer_role()

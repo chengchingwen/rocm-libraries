@@ -2478,10 +2478,11 @@ def test_decoder_wires_odd_read_groups_into_tensorload_effects():
     ]
     assert all(len(region) == 6 for region in points)
     assert points[0].isdisjoint(points[1])
-    assert (0, 0, 0, 2) in points[0]
-    assert (1, 0, 0, 2) in points[1]
-    assert (0, 0, 1, 0) in points[0]
-    assert (1, 0, 1, 0) in points[1]
+    # (wave, iter, Ki, Mo, Mi) -- Ki is in the walk at extent 1, so it is always 0.
+    assert (0, 0, 0, 0, 2) in points[0]
+    assert (1, 0, 0, 0, 2) in points[1]
+    assert (0, 0, 0, 1, 0) in points[0]
+    assert (1, 0, 0, 1, 0) in points[1]
 
 
 def test_whole_vector_single_wave_keeps_every_tdmsplit_region_live():
@@ -3465,7 +3466,9 @@ def test_halfplr_shape_is_vg2_va3():
     assert per * va == 8 * 3 // 2 * 16
 
 
-def test_degenerate_free_axis_uses_the_same_k_unit_for_model_and_allocation():
+def test_degenerate_free_axis_keeps_its_own_unit_for_model_and_allocation():
+    # WIO6/WOO2 is NKMNKM, so M is innermost and A's buffer holds one Mi tile however
+    # degenerate it is; the K generations go to the ring, for the same total.
     kernel = {
         "WmmaInnerOrder": 6,
         "WmmaOuterOrder": 2,
@@ -3486,7 +3489,8 @@ def test_degenerate_free_axis_uses_the_same_k_unit_for_model_and_allocation():
         "ProblemType": {"Sparse": 0, "MXBlockA": 32, "MXBlockB": 32},
     }
 
-    assert _valu_alloc(kernel, "A", 1).perBuffer == 32
+    assert (_valu_alloc(kernel, "A", 1).perBuffer, _valu_alloc(kernel, "A", 1).va) == (16, 2)
+    assert _valu_alloc(kernel, "A", 1).total == 32
     assert _valu_alloc(kernel, "MXSA", None).total == 2
 
 

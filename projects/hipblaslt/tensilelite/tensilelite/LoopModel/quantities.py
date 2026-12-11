@@ -1173,12 +1173,14 @@ def solution_dials(kernel, shape):
 
     axes = shape["axes"]
     extents = dict(axes)
+    # THE LOOP ORDER IS THE AXIS GROUND TRUTH, so nothing here drops a tile axis it kept.
+    # `theta.inner_axes()` is the same list; `stepping` is `theta.stepping_axes()`.
     walked = tuple(
         (name, extent)
         for name, extent in axes
-        if extent > 1
-        or extents.get(name[:-1] + "o" if name.endswith("i") else name, 1) > 1
+        if name.endswith("i") or extent > 1
     )
+    stepping = tuple(item for item in walked if item[1] > 1)
     factor_axes = shape.get("factor_axes") or shape["regions"]
     all_regions = set(factor_axes["A"]) | set(factor_axes["B"])
     # A shape where nothing walks -- one K step over a 1x1 wave tile -- has no outer axis.
@@ -1198,10 +1200,16 @@ def solution_dials(kernel, shape):
         varying = tuple(
             (name, extent) for name, extent in walked if name[:1] in roles)
         role_modes = tuple(item for item in varying if item[0] not in regions) or varying
-        outer_role = role_modes[0][0][:1] if role_modes else ""
+        # OUTER is a stepping question, INNER an indexing one; a role steps when ANY of its
+        # axes does, the region factor `role_modes` strips included.
+        role_steps = {}
+        for name, extent in varying:
+            role_steps[name[:1]] = role_steps.get(name[:1], 1) * max(1, extent)
+        outer_role = next(
+            (name[:1] for name, _extent in role_modes if role_steps.get(name[:1], 1) > 1), "")
         inner_role = role_modes[-1][0][:1] if role_modes else ""
         # A side with no walked role never re-reads, whatever the global outer is.
-        reloads = bool(role_modes) and outer_role != global_outer
+        reloads = bool(outer_role) and outer_role != global_outer
         original_unit = tuple(
             item for item in varying if item[0][:1] == inner_role)
         unit_modes = tuple(item for item in original_unit if item[0] not in regions)
@@ -1259,7 +1267,7 @@ def solution_dials(kernel, shape):
                 extent for name, extent in unit_modes
                 if name not in {mode for mode, _extent in rotation})
             level = next(
-                (name for name, _extent in walked if name not in all_regions),
+                (name for name, _extent in stepping if name not in all_regions),
                 None,
             )
             reduction_ring = tuple(
@@ -1292,10 +1300,11 @@ def solution_dials(kernel, shape):
                     }
                     ring_at = [positions_by_name[name] for name, _extent in ring]
                     unit_at = [positions_by_name[name] for name, _extent in unit_modes]
+                    # Only a STEPPING broadcast axis separates the two ends.
                     folded_across_broadcast = folded and ring_at and unit_at and any(
                         min(ring_at) < index < max(unit_at)
-                        for index, (name, _extent) in enumerate(walked)
-                        if name[:1] == broadcast_role
+                        for index, (name, extent) in enumerate(walked)
+                        if name[:1] == broadcast_role and extent > 1
                     )
                     floor = positions if folded_across_broadcast else 1
                     want = max(plr + 1, floor)
