@@ -9668,12 +9668,16 @@ class Solution(collections.abc.Mapping):
             full = False
       state["NonTemporalGate"] = 4 if full else 0
 
-    # -1 means "take the scalar"; LoopModel's Registers.calculate already resolved the pair on
-    # its own path. Settling it here leaves no -1 for a later reader -- or a name -- to carry.
-    for _perOperand in ("PrefetchLocalRead", "ClusterLocalRead"):
-      for _side in ("A", "B"):
-        if int(state.get(_perOperand + _side, -1) or -1) == -1:
-          state[_perOperand + _side] = state[_perOperand]
+    # -1 means "take the scalar", and LoopModel's Registers.calculate already resolved the pair
+    # on its own path; settling it leaves no -1 for a later reader -- or a name -- to carry.
+    # ONLY ON THAT PATH. Off it nothing reads the pair, the name collapses an equal pair onto
+    # the scalar anyway, and writing a value here would manufacture one the solution never
+    # stated -- which a re-derivation then reads back as if it had been stated.
+    if state.get("UseLoopModel", False):
+      for _perOperand in ("PrefetchLocalRead", "ClusterLocalRead"):
+        for _side in ("A", "B"):
+          if int(state.get(_perOperand + _side, -1) or -1) == -1:
+            state[_perOperand + _side] = state[_perOperand]
 
     # The bool spells only an equal 0/1 pair; any other pair has no scalar form and is named
     # per operand instead, so the scalar is simply false there.
