@@ -243,6 +243,35 @@ def derive_edge_attrs(edge_semantics: Mapping, gens: Mapping) -> dict:
                     f"{edge}: unknown phase bind {type(bind).__name__}"
                 )
         out[edge] = EdgeAttr(transfers=transfers)
+    return _forward_pins(out, gens)
+
+
+def _forward_pins(out: dict, gens: Mapping) -> dict:
+    """Carry a pin through a block that binds nothing for that Gen.
+
+    A block its predecessors all enter at one absolute phase, and which states no bind of
+    its own, leaves at that same phase: `Identity` is "this edge moves nothing", not "the
+    phase is unknown here".  Without this a block inserted between a pin and its consumer
+    -- a guard arm that only splits a path -- strands the pin, and the consumer is left
+    with a relative edge and no origin.
+    """
+    sources = {}
+    for source, target in out:
+        sources.setdefault(target, []).append(source)
+    changed = True
+    while changed:
+        changed = False
+        for (source, _target), attr in out.items():
+            for gen in gens.values():
+                if not isinstance(attr.transfers.get(gen), Identity):
+                    continue
+                pins = {out[(before, source)].transfers.get(gen)
+                        for before in sources.get(source, ())}
+                pin = next(iter(pins)) if len(pins) == 1 else None
+                if not isinstance(pin, Assign):
+                    continue
+                attr.transfers[gen] = Assign(pin.value)
+                changed = True
     return out
 
 

@@ -1261,7 +1261,9 @@ def test_deep_b_ring_keeps_full_plr_and_a_complete_three_copy_frame(vg, va, plr)
     incoming = [edge for edge in contract.edges
                 if not edge.relative and edge.dst == anchors["steady"]
                 and edge.gen in {item.gen for item in backedge}]
-    assert backedge and len(incoming) == len(backedge)
+    # By gen, not by count: the loop head has one entry arm per guard case, so a pinned
+    # gen arrives on each of them.
+    assert backedge and {edge.gen for edge in incoming} == {edge.gen for edge in backedge}
     contract_edges = {
         (edge.src, edge.dst)
         for edge in contract.edges
