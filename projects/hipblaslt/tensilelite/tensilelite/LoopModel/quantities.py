@@ -196,6 +196,46 @@ def _raw_read_ahead(theta, operand) -> int:
     )
 
 
+def _ring_slot_cap(theta, operand, depths, want) -> int:
+    """Deepest lead whose warm-up still lands every tile in a register of its own.
+
+    `prefetch_capacity` counts BUFFERS against a lead counted in LEVEL STEPS, and the two agree
+    only while one step advances the ring by one slot.  Where the read-ahead level is OUTER to a
+    ring axis -- the outer order promoting a free role whose own factor is 1, so the nest hoists
+    the tile axis over the reduction -- one step sweeps that axis and lands a generation in EVERY
+    slot, so the prologue wraps and overwrites the fill its first consumer reads.
+    """
+    leaders = preload_leaders(theta, operand)
+    if not leaders or want <= 0:
+        return max(0, int(want))
+    unit = max(1, geometry.group_prefetch_unit_positions(theta, operand))
+    labels = operand.fragment.groups()
+    # EACH TILE IS CHECKED AGAINST THE RING OF THE GROUP IT LANDS IN, not against every ring:
+    # a partitioned operand warms one leader per group and its narrowest ring holds only its own.
+    rings = {
+        group: geometry.ring_slot(
+            theta, operand, group,
+            max(1, int(depths.register_buffers(operand.name, group))))
+        for group in labels
+    }
+    while want > 0:
+        warmed = leaders[: min(len(leaders), int(want) * unit)]
+        try:
+            seen = {
+                (group, int(rings[group].evaluate(coord)),
+                 int(geometry.unit_tile_index(theta, operand, coord)))
+                for coord in warmed
+                for group in (labels[min(max(0, geometry.group_index(theta, operand, coord)),
+                                         len(labels) - 1)],)
+            }
+        except Exception:  # an axis the slot names is unbound here: leave the capacity alone
+            return want
+        if len(seen) == len(warmed):
+            break
+        want -= 1
+    return want
+
+
 def requested_read_ahead(theta, operand, depths=None) -> int:
     """Selected operand lead, optionally capped by register and staging capacity."""
     want = _raw_read_ahead(theta, operand)
@@ -222,6 +262,7 @@ def requested_read_ahead(theta, operand, depths=None) -> int:
     if depths is None:
         return want
     want = min(want, prefetch_capacity(operand, depths))
+    want = _ring_slot_cap(theta, operand, depths, want)
     return _preload_cap(theta, operand, _staged_prefetch_cap(theta, operand, want))
 
 
