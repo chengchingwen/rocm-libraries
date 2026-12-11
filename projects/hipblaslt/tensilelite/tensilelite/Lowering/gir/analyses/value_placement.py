@@ -1,7 +1,13 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """
-ValuePlacement -- where the defs of a single-register resource go, as two real fixpoints.
+ValuePlacement -- where the defs of a single-register resource go.
+
+A def is a STATIC marker: one program point in one block, executed by every path through that
+point.  So the question is not "what value does this block hold" -- a block entered several ways
+holds several -- but "which boundary can carry this move without putting a second marker on some
+path".  The solver states the move each EDGE owes, then covers those edges with the fewest
+boundaries that each carry one move and no path two; an edge no boundary can carry is reported.
 """
 
 from __future__ import annotations
@@ -53,12 +59,18 @@ class Placement:
 class ValuePlacementSolver:
     """Solve def placement for one register.
 
-    `accesses`   -- {block label: [RequiredValue]} in program order.
-    `preds`/`succs` -- the CFG to solve over, ALREADY filtered (back edges included, unmodeled paths
-                   excluded).  Back edges must appear in both, or the loop-carried def is lost.
+    `accesses`   -- {node: [RequiredValue]} in program order.
+    `preds`/`succs` -- the graph to solve over, ALREADY filtered (back edges included, unmodeled
+                   paths excluded).  Back edges must appear in both, or the loop-carried def is
+                   lost.
+    `block_of`   -- node -> the BLOCK that emits it, when a caller expands one block into several
+                   nodes (one per frame it runs under).  A marker is static, so it is on every
+                   node of its block at once, and the cover groups by block for exactly that
+                   reason.  Identity by default, which is one node per block.
     """
 
-    def __init__(self, accesses, preds, succs, edge_delta, entry, entry_value, modulus=None):
+    def __init__(self, accesses, preds, succs, edge_delta, entry, entry_value, modulus=None,
+                 block_of=None):
         self._acc = accesses
         self._preds = preds
         self._succs = succs
@@ -66,6 +78,10 @@ class ValuePlacementSolver:
         self._entry = entry
         self._entry_value = entry_value
         self._mod = modulus
+        self._block_of = block_of or (lambda node: node)
+        self._nodes_of = {}
+        for node in sorted(accesses, key=repr):
+            self._nodes_of.setdefault(self._block_of(node), []).append(node)
 
     # ------------------------------------------------------------------ domain
     def _norm(self, v):
@@ -80,6 +96,10 @@ class ValuePlacementSolver:
     def _bwd(self, v, b, s):
         """Re-express a successor's demand back into b's frame."""
         return v if (v is BOTTOM or v is TOP) else self._norm(v + self._delta(b, s))
+
+    @staticmethod
+    def _live(value):
+        return value is not BOTTOM and value is not TOP
 
     # ------------------------------------------------------------------ fixpoints
     def antic(self):
@@ -103,81 +123,167 @@ class ValuePlacementSolver:
                     changed = True
         return inn
 
-    def _exit_want(self, b, antic):
-        """The single value all of b's successors demand, in b's frame -- or None.
+    def reaching(self, antic):
+        """reach[b] -- the values that arrive at b, as a SET, one per reaching predecessor.
 
-        None means either "no successor demands anything" or "they disagree", and in both cases one
-        def at b's exit cannot serve them: there is ONE register and the branch comes after it."""
-        wants = set()
-        for s in self._succs.get(b, ()):
-            w = antic.get(s, BOTTOM)
-            if w is BOTTOM:
+        A SET, because a block entered several ways arrives at several: collapsing them to one
+        scalar is what turns an edge that owes a move into a block that cannot hold a value.
+        """
+        reach = {b: set() for b in self._acc}
+        hold = self.holds(reach, antic)
+        for _ in range(len(self._acc) + 2):
+            reach = {b: set() for b in self._acc}
+            if self._entry in reach:
+                reach[self._entry].add(self._norm(self._entry_value))
+            for p in self._acc:
+                if not self._live(hold[p]):
+                    continue
+                for s in self._succs.get(p, ()):
+                    if s in reach:
+                        reach[s].add(self._fwd(hold[p], p, s))
+            nxt = self.holds(reach, antic)
+            if nxt == hold:
+                break
+            hold = nxt
+        return reach, hold
+
+    def holds(self, reach, antic):
+        """hold[b] -- the value the register holds at b's EXIT.
+
+        A block with accesses ends on its last one.  One without neither consumes nor produces, so
+        it holds what passes through: the demand its successors share when they share one (which
+        hoists the def to the earliest point the old value is still live), else the single value
+        that reaches it, else nothing -- an unreached block supplies no value and constrains no
+        boundary.
+        """
+        out = {}
+        for b in self._acc:
+            if self._acc[b]:
+                out[b] = self._norm(self._acc[b][-1].value)
                 continue
-            if w is TOP:
-                return None
-            wants.add(self._bwd(w, b, s))
-        return wants.pop() if len(wants) == 1 else None
+            arrivals = reach.get(b, set())
+            if not arrivals:
+                out[b] = BOTTOM
+            elif self._live(antic[b]):
+                out[b] = antic[b]
+            elif len(arrivals) == 1:
+                out[b] = next(iter(arrivals))
+            else:
+                out[b] = TOP
+        return out
 
-    def avail(self, antic):
-        """Forward fixpoint over what LEAVES each block."""
-        a_in   = {b: BOTTOM for b in self._acc}
-        body   = {b: BOTTOM for b in self._acc}
-        leave  = {b: BOTTOM for b in self._acc}
-        changed = True
-        while changed:
-            changed = False
-            for b in self._acc:
-                cur = self._norm(self._entry_value) if b == self._entry else BOTTOM
-                for p in self._preds.get(b, ()):
-                    cur = meet(cur, self._fwd(leave[p], p, b))
-                nb = self._norm(self._acc[b][-1].value) if self._acc[b] else cur
-                want = self._exit_want(b, antic)
-                nl = nb if (want is None or nb is BOTTOM) else want
-                if (cur, nb, nl) != (a_in[b], body[b], leave[b]):
-                    a_in[b], body[b], leave[b] = cur, nb, nl
-                    changed = True
-        return a_in, body, leave
+    # ------------------------------------------------------------------ the edge each move is on
+    def _edge_moves(self, hold, antic):
+        """{(src, dst): step} for every edge whose two ends disagree.
+
+        An edge whose source holds nothing carries no value, so it owes no move and blocks no
+        boundary; one whose target demands nothing is already satisfied by anything.
+        """
+        moves, vacuous = {}, set()
+        for u in sorted(self._acc):
+            for v in self._succs.get(u, ()):
+                if v not in self._acc or not self._live(hold[u]):
+                    vacuous.add((u, v))
+                    continue
+                want = antic[v]
+                if not self._live(want):
+                    vacuous.add((u, v))
+                    continue
+                step = self._norm(want - self._fwd(hold[u], u, v))
+                if step:
+                    moves[(u, v)] = step
+        return moves, vacuous
+
+    @staticmethod
+    def _carries(edges, moves, vacuous, covered):
+        """The one step this boundary may carry, or None when it may carry nothing.
+
+        A boundary is ON every edge of its group at once.  So it can carry a step only if every
+        live edge of the group owes that same step, and none of them already carries a marker --
+        either would leave some path with two markers, or one it must not have at all.
+        """
+        live = [edge for edge in edges if edge not in vacuous]
+        if not live or any(edge in covered for edge in live):
+            return None
+        steps = {moves.get(edge, 0) for edge in live}
+        if len(steps) != 1:
+            return None
+        step = steps.pop()
+        return step or None
+
+    def _cover(self, moves, vacuous, hold, antic, on_conflict):
+        """Fewest boundaries carrying every move, by repeatedly taking the one that carries most.
+
+        Taking the widest admissible boundary each round is what makes the marker count minimal
+        here: the groups are a block's whole out-edge or in-edge set, so two admissible boundaries
+        either cover disjoint edges or one contains the other.
+        """
+        out, covered = [], set()
+        while True:
+            best = None
+            for block, nodes in sorted(self._nodes_of.items(), key=repr):
+                head = nodes[0]                   # the frame the from/to values are named in
+                # A block's EXIT, on every edge leaving any frame of it.
+                edges = [(u, v) for u in nodes for v in self._succs.get(u, ())]
+                step = self._carries(edges, moves, vacuous, covered)
+                take = [e for e in edges if e in moves]
+                if step is not None and take and (best is None or len(take) > len(best[0])):
+                    last = self._acc[head][-1].node if self._acc.get(head) else BLOCK_ENTRY
+                    best = (take, Placement(block, last, BLOCK_EXIT, hold[head],
+                                            self._norm(hold[head] + step), at_exit=True))
+            for block, nodes in sorted(self._nodes_of.items(), key=repr):
+                head = nodes[0]
+                # A block's ENTRY, on every edge arriving at any frame of it.
+                edges = [(u, v) for v in nodes for u in self._preds.get(v, ())]
+                step = self._carries(edges, moves, vacuous, covered)
+                take = [e for e in edges if e in moves]
+                if step is not None and take and (best is None or len(take) > len(best[0])):
+                    first = self._acc[head][0].node if self._acc.get(head) else BLOCK_EXIT
+                    best = (take, Placement(block, BLOCK_ENTRY, first,
+                                            self._norm(antic[head] - step), antic[head]))
+            if best is None:
+                break
+            covered.update(best[0])
+            out.append(best[1])
+        for (u, v), step in sorted(moves.items()):
+            if (u, v) in covered:
+                continue
+            src, dst = self._block_of(u), self._block_of(v)
+            kind = "join" if len(self._preds.get(v, ())) > 1 else "edge"
+            on_conflict(kind, (dst if kind == "join" else src, src if kind == "join" else dst,
+                               self._fwd(hold[u], u, v), antic[v]))
+        return out
 
     # ------------------------------------------------------------------ placement
     def solve(self, on_conflict):
-        """[Placement], deterministically ordered.  `on_conflict(kind, detail)` reports a TOP meet
-        or a conflicting join; it is expected to raise.
+        """[Placement], deterministically ordered.  `on_conflict(kind, detail)` reports a move no
+        static boundary can carry; it is expected to raise.
 
-        Three def kinds fall out of the two fixpoints, and they are disjoint by construction:
+        Two def kinds fall out, and they are disjoint by construction:
           intra-block -- between consecutive accesses in b whose requirements differ;
-          on-entry   -- where a block's own first requirement differs from what reaches it;
-          on-exit    -- where every successor agrees on the value needed after the block.
+          boundary    -- a block's ENTRY or EXIT, carrying the move every edge of that side owes.
         """
-
         antic = self.antic()
-        a_in, body, leave = self.avail(antic)
+        _reach, hold = self.reaching(antic)
         out = []
 
-        for b in sorted(self._acc):
-            acc = self._acc[b]
+        # ONE representative node per block: the frames of a block share its instructions, so
+        # every frame states the same in-block move and emitting it per frame would double it.
+        for block, nodes in sorted(self._nodes_of.items(), key=repr):
+            acc = self._acc[nodes[0]]
             for prev, nxt in zip(acc, acc[1:]):
                 if self._norm(prev.value) != self._norm(nxt.value):
-                    out.append(Placement(b, prev.node, nxt.node,
+                    out.append(Placement(block, prev.node, nxt.node,
                                          self._norm(prev.value), self._norm(nxt.value)))
 
-        for b in sorted(self._acc):
-            # HEAD def: what arrives vs what this block demands.
-            arrive, want = a_in[b], antic.get(b, BOTTOM)
-            if arrive is TOP and want is not BOTTOM:
-                on_conflict("join", (b, None, arrive, want))
-            elif (arrive is not BOTTOM and want is not BOTTOM and want is not TOP
-                  and arrive != want):
-                # ``arrive`` is the meet of EVERY predecessor.  Reaching this arm (rather than
-                # TOP above) proves they all agree, so one definition at the common block entry is
-                # valid no matter how many predecessors the block has.  Calling this a critical
-                # edge confuses CFG fan-in with a value conflict and rejects a legal drain phi.
-                first = self._acc[b][0].node if self._acc.get(b) else BLOCK_EXIT
-                out.append(Placement(b, BLOCK_ENTRY, first, arrive, want))
-
-            # EXIT def: the agreed successor demand vs what the block already holds.
-            want_x = self._exit_want(b, antic)
-            have_x = body[b]
-            if want_x is not None and have_x is not BOTTOM and have_x != want_x:
-                last = self._acc[b][-1].node if self._acc.get(b) else BLOCK_ENTRY
-                out.append(Placement(b, last, BLOCK_EXIT, have_x, want_x, at_exit=True))
-        return out
+        moves, vacuous = self._edge_moves(hold, antic)
+        # The entry is reached by no edge, so its own arrival is a boundary of its own: the
+        # scaffold established the value before the program runs.
+        start = self._acc.get(self._entry)
+        if self._entry in antic and self._live(antic[self._entry]):
+            arrive = self._norm(self._entry_value)
+            if arrive != antic[self._entry] and not self._preds.get(self._entry):
+                first = start[0].node if start else BLOCK_EXIT
+                out.append(Placement(self._block_of(self._entry), BLOCK_ENTRY, first,
+                                     arrive, antic[self._entry]))
+        return out + self._cover(moves, vacuous, hold, antic, on_conflict)
