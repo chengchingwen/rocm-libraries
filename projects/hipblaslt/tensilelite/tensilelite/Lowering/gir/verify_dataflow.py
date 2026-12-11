@@ -237,8 +237,12 @@ def check_register_dataflow(prog, entry=None, loop=None, plans=None,
     # steady-trip check passed. Explore each acyclic loop-exit path with an independent register
     # snapshot; joins may be visited more than once, which is harmless for a verifier.
     succ = successors(prog)
-    work = [(label, regs.clone(), (chain[-1],))
-            for label in succ.get(chain[-1], ()) if label not in chain]
+    # Every copy can leave the chain, not only the one that closes it, so an exit path has to be
+    # explored from each -- a path leaving mid-ring carries a different register state than one
+    # leaving at the latch, and walking only the latch's leaves it unchecked.
+    work = [(label, regs.clone(), (source,))
+            for source in chain
+            for label in succ.get(source, ()) if label not in chain]
     # Every path on its own, NOT every block once: a join reached by two exit paths carries a
     # different register state on each, and claiming it for the first one leaves the second
     # unchecked.  `label in path` already bounds the walk to acyclic paths; the budget only
@@ -460,24 +464,29 @@ def check_drain_continues_rotation(prog, loop=None) -> list:
     chain = loop_chain_blocks(prog, loop)
     if len(chain) < 2:
         return []                      # one copy: nothing rotates, nothing to resume
-    want = _read_slot_pattern(prog, chain[1])
     viol = []
-    for label in (lab for lab in successors(prog).get(chain[-1], ()) if lab not in chain):
-        if label not in prog.blocks:
-            continue
-        got = _read_slot_pattern(prog, label)
-        for key in sorted(set(want) & set(got), key=str):
-            common = set(want[key]) & set(got[key])
-            wrong = {value: (got[key][value], want[key][value])
-                     for value in sorted(common, key=str)
-                     if got[key][value] != want[key][value]}
-            if wrong:
-                viol.append(
-                    "%s DRAIN-RESTARTS-ROTATION  %s sends (tile,k,region)->slot %s, but resuming "
-                    "the %d-copy chain after %s requires %s -- the drain replays a copy the loop "
-                    "already ran."
-                    % (label, key, {v: a for v, (a, _b) in wrong.items()}, len(chain), chain[0],
-                       {v: b for v, (_a, b) in wrong.items()}))
+    # EVERY copy can leave the chain, not only the one that closes it: each decrements the trip
+    # counter and tests it.  Which copy an exit leaves from is what says where the drain resumes,
+    # so the pattern it must match is read off that copy, not off the latch's.
+    for index, source in enumerate(chain):
+        resume = chain[(index + 2) % len(chain)]
+        want = _read_slot_pattern(prog, resume)
+        for label in (lab for lab in successors(prog).get(source, ()) if lab not in chain):
+            if label not in prog.blocks:
+                continue
+            got = _read_slot_pattern(prog, label)
+            for key in sorted(set(want) & set(got), key=str):
+                common = set(want[key]) & set(got[key])
+                wrong = {value: (got[key][value], want[key][value])
+                         for value in sorted(common, key=str)
+                         if got[key][value] != want[key][value]}
+                if wrong:
+                    viol.append(
+                        "%s DRAIN-RESTARTS-ROTATION  %s sends (tile,k,region)->slot %s, but "
+                        "resuming the %d-copy chain after %s requires %s -- the drain replays a "
+                        "copy the loop already ran."
+                        % (label, key, {v: a for v, (a, _b) in wrong.items()}, len(chain), source,
+                           {v: b for v, (_a, b) in wrong.items()}))
     return viol
 
 
