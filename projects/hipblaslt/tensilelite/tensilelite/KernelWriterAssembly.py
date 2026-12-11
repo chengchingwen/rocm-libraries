@@ -29593,7 +29593,8 @@ class KernelWriterAssembly(KernelWriter):
           subM = tcM[3]
           mxUnitM: int = kernel["MatrixInstK"] // kernel["ProblemType"][f"MXBlock{subM}"]
           mxDUM = kernel["DepthU"] // kernel["ProblemType"][f"MXBlock{subM}"]
-          mxKSplittingM = (mxDUM // mxUnitM) >= numCompM
+          # A segment split already cuts the scale rows, so the components do not also split K.
+          mxKSplittingM = (mxDUM // mxUnitM) >= numCompM and not mxSegmentSplit(kernel, tcM)
         else:
           mxKSplittingM = False
         if not unrolledMajorM or mxKSplittingM:
@@ -29643,7 +29644,8 @@ class KernelWriterAssembly(KernelWriter):
         subTc = tc[3]
         mxUnit = kernel["MatrixInstK"] // kernel["ProblemType"][f"MXBlock{subTc}"]
         mxDU = kernel["DepthU"] // kernel["ProblemType"][f"MXBlock{subTc}"]
-        mxKSplitting = (mxDU // mxUnit) >= numComp
+        # A segment split already cuts the scale rows, so the components do not also split K.
+        mxKSplitting = (mxDU // mxUnit) >= numComp and not mxSegmentSplit(kernel, tc)
       return isMX, unrolledMajor, mxKSplitting
 
     lbls = [Label(f"TDMResetTail{n}", "") for n in names]
@@ -29683,8 +29685,14 @@ class KernelWriterAssembly(KernelWriter):
       if ranges is None:
         assert len(tps) == 2, f"the parity reset takes exactly two members, got {names}"
         # Each member's own share; for a two-member parity set this IS numWaves // 2.
+        # WHICH MEMBER IS ODD IS THE PARTITION'S ANSWER, not the list order: `sharedTc` above
+        # already names the descriptor from `_tdmPairedParityOrder`, so the branch has to ask the
+        # same question or the two disagree whenever tps[1] is the EVEN member.
+        secondIsOdd = self._tdmSecondMemberIsOdd(kernel, tps[0], tps[1])
         mod.add(SBitcmp1B32(sgpr(waveIdSgprIdx), 0, "Check parity of wId"))
-        mod.add(SCBranchSCC1(lbls[1].getLabelName(), "Jump to B if wId is odd"))
+        mod.add((SCBranchSCC1 if secondIsOdd else SCBranchSCC0)(
+            lbls[1].getLabelName(),
+            "Jump to %s if wId is %s" % (names[1], "odd" if secondIsOdd else "even")))
         _arm(0, tdmWaveComponents(kernel, names[0])[0], lambda: mod.add(SLShiftRightB32(
             sgpr(waveOfstSgprIdx), 1, sgpr(waveIdSgprIdx), "wOffset=wId // 2")))
         mod.add(SBranch(end.getLabelName()))
