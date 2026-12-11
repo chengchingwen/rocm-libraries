@@ -15,8 +15,7 @@ from .gir.emit_plan import plan_program
 from .gir.frame_contract import build_contract
 from .gir.nodes import BlockRoleKind, FILL_OPS, Move, frame_contract_basis
 from .gir.render import inst_line
-from .gir_tag import gir_tag
-from .leaves import LeafEmitters, facts_from_writer
+from .leaves import LeafEmitters, facts_from_writer, gir_tag
 from dataclasses import dataclass
 from ..Components.TDMFuse import tdmFusedGroups, tdmSetOwner
 from rocisa.instruction import GirActionKind, SSchedulingFence

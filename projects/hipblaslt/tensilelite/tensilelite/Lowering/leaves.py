@@ -22,7 +22,12 @@ from .lds_geometry import (tile_row, region_bytes, region_row_elems, component_f
                            mx_scale_substep_stride, seg_interleave_row_shape, BPR)
 from ..Components.TDMSplit import split_of, AXIS_MT
 from ..Common.MxScaleLayout import mxFreePhase, mxFreeTile, mxSegmentSplit
-from .gir_tag import gir_tag
+
+
+def gir_tag(body):
+    """The `<GIR: ...>` assembly-comment wrapper, for this emitter and gir_to_rocisa."""
+    return "<GIR: %s>" % body
+
 
 #: Per-tensor Solution and LDSSegInterleaveOffsets keys: (vector width, port split, baseline).
 _SEG_INTERLEAVE_KEYS = {"A": ("VectorWidthA", "portSplitA", "aBaseline"),
