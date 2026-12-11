@@ -1269,6 +1269,21 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
   return False
 
 
+def setPerOperandUnderLoopModel(state, name, value) -> None:
+  """Carry a scalar decision onto its per-operand pair, ON THE LOOP MODEL PATH ONLY.
+
+  The pair is read only there, and `statedLoopModelRegisters` rejects a solution that carries
+  one off it. A forcing rule that writes the pair unconditionally therefore manufactures a
+  value the solution never stated, which a later re-derivation reads back as if it had been
+  stated -- so the write has to follow the same path as the reader.
+  """
+  if not state.get("UseLoopModel", False):
+    return
+  for side in ("A", "B"):
+    if name + side in state:
+      state[name + side] = value
+
+
 def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   """Apply Registers once LoopIters is known, then restore the scalar prefetch.
 
@@ -2521,9 +2536,7 @@ class Solution(collections.abc.Mapping):
           return False
         # force ClusterLocalRead=1 for DTV + pack -- the pair follows, so one answer stands
         state["ClusterLocalRead"] = 1
-        for _tc in ("A", "B"):
-          if "ClusterLocalRead" + _tc in state:
-            state["ClusterLocalRead" + _tc] = 1
+        setPerOperandUnderLoopModel(state, "ClusterLocalRead", 1)
     else:
       # numBytes >= 4 case
       if state["ProblemType"]["TLU%c"%tc] and state["MIInputPerThread"] > 1:
@@ -4381,9 +4394,7 @@ class Solution(collections.abc.Mapping):
     _applySubIterSetting(_canEnableSubIter())
     if state["ForceUnrollSubIter"]:
       state["ClusterLocalRead"] = 1
-      for _tc in ("A", "B"):
-        if "ClusterLocalRead" + _tc in state:
-          state["ClusterLocalRead" + _tc] = 1
+      setPerOperandUnderLoopModel(state, "ClusterLocalRead", 1)
       state["TailloopInNll"] = False
 
     if state["VectorWidthA"] == -1:
@@ -9422,9 +9433,7 @@ class Solution(collections.abc.Mapping):
     # support LocalReadVectorWidth > MIInputPerThread.
     if state["_HalfPLR"]:
       state["ClusterLocalRead"] = 0
-      for _tc in ("A", "B"):
-        if "ClusterLocalRead" + _tc in state:
-          state["ClusterLocalRead" + _tc] = 0
+      setPerOperandUnderLoopModel(state, "ClusterLocalRead", 0)
       state["SuppressNoLoadLoop"] = True
       if state.get("PrefetchAcrossPersistent", 0):
         if not isPersistentDataParallel(state):
