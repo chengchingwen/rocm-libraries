@@ -31,9 +31,7 @@ _MARK_SCHEMA = {
     "phase_boundary": ("phase",),
     # A swap additionally names the pointer, but WHICH name depends on the hop: a read swap moves
     # an operand's LocalReadAddr (`operand`), a copy swap moves a fused movement's descriptor.
-    # `gen_from`/`gen_to` are OPTIONAL and diagnostic -- `gir_to_rocisa` reads the hop and the
-    # pointer, never the pair -- and a swap answering an exit pin has no generation to name.
-    "swap":           ("hop",),
+    "swap":           ("hop", "gen_from", "gen_to"),
     "gr_increment":   ("unit",),
     # A region_increment moves the TDM descriptor between STORAGE REGIONS of one split tile.
     # `steps` is SIGNED -- forward to a later region, negative to walk back -- and the walk must CLOSE
@@ -43,13 +41,12 @@ _MARK_SCHEMA = {
     # `unit` is the movement whose fetch this warms -- empty when the block has no global read
     # and the mark is unowned.
     "gl2_prefetch":   ("depth", "block", "unit"),
-    # The chunk a movement's address must hold HERE, so an advance serving a conditionally
-    # executed successor is established on the path both arms take.  `chunk` is OPTIONAL: the
-    # exit's pin names none, because the block it is in is reached in more than one frame and no
-    # one number is right on all of them -- there it is a step, not a value.  See `TailedPipeline`.
+    # What a pointer must hold HERE, so a move serving a conditionally executed successor is
+    # established on the path both arms take.  A pin names either a VALUE (`chunk`/`gen`) or,
+    # when it stands for a consumer past the block, a `step`.  `buffer_pin` names its hop too:
+    # the copy descriptor's buffer and the read address are separate pointers.
     "chunk_pin":      ("unit",),
-    # The buffer generation a movement's pointer must hold HERE, for the same reason.
-    "buffer_pin":     ("hop", "unit", "gen"),
+    "buffer_pin":     ("hop", "unit"),
     # A block whose whole content is "this arm exists": it carries no payload, only the identity
     # that an otherwise-empty block has nothing else to be named by.
     "guard_anchor":   (),

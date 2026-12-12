@@ -89,10 +89,13 @@ class ValuePlacementSolver:
     `block_of`   -- node -> the BLOCK that emits it, when a caller expands one block into several
                    nodes (one per frame it runs under).  A marker is static, so it is on every
                    node of its block at once.  Identity by default, which is one node per block.
+    `pins`       -- {node: step}.  An access this graph cannot see: a consumer runs PAST `node`
+                   and reads `step` further on.  No value would be right -- the node is reached
+                   in more than one frame -- so a pin states a STEP.  See `_pinned`.
     """
 
     def __init__(self, accesses, preds, succs, edge_delta, entry, entry_value, modulus=None,
-                 block_of=None):
+                 block_of=None, pins=None):
         self._acc = accesses
         self._preds = preds
         self._succs = succs
@@ -101,6 +104,8 @@ class ValuePlacementSolver:
         self._entry_value = entry_value
         self._mod = modulus
         self._block_of = block_of or (lambda node: node)
+        self._pins = {node: int(step) for node, step in (pins or {}).items()
+                      if node in accesses and int(step)}
         self._head = {}
         for node in sorted(accesses, key=repr):
             self._head.setdefault(self._block_of(node), node)
@@ -237,7 +242,30 @@ class ValuePlacementSolver:
                              sorted(wrong[(node, index)])[0], want)
                 continue
             steps = best[1]
-        return self._emit(steps)
+        return self._emit(steps) + self._pinned(steps)
+
+    def _pinned(self, steps):
+        """The step each pin asks for, on the edges into it.
+
+        A node reached only on the way OUT of the graph runs no code, so it cannot host the step
+        itself; the last windows every path crosses before it are its predecessors' exits.
+        """
+        crossed = self._walk(steps)[3]
+        out = []
+        for node, step in sorted(self._pins.items(), key=lambda kv: repr(kv[0])):
+            for pred in sorted(self._preds.get(node, ()), key=repr):
+                others = sorted(set(self._succs.get(pred, ())) - {node}, key=repr)
+                if others:
+                    raise RuntimeError(
+                        "ValuePlacement: %r is pinned, but its predecessor %r also reaches %r, "
+                        "so the step would run on a path that must not have it. Split the edge."
+                        % (node, pred, others))
+                anchors = self._anchors(pred)
+                site = _Site(self._block_of(pred), len(anchors) - 2)
+                arrive = self._norm(sorted(crossed.get(site) or (0,))[0] + steps.get(site, 0))
+                out.append(Placement(self._block_of(pred), anchors[-2], BLOCK_EXIT,
+                                     arrive, self._norm(arrive + step), at_exit=True))
+        return out
 
     def _report(self, on_conflict, node, source, got, want):
         """A move no site on its path can carry.  A JOIN names the block and the predecessor that

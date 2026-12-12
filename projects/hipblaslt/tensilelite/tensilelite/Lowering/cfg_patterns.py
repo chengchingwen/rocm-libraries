@@ -729,14 +729,21 @@ class NestedPipeline(PipelinePhases):
 class TailedPipeline(PipelinePhases):
     """A pipeline the scaffold follows with a TAIL LOOP -- nested or not.
 
-    The tail consumes the global-read address PAST the exit, where the placement solver cannot
-    see it, so the loop's own last requirement is all that positions the descriptor and it ends
-    one chunk short.  The exit says what the code past it needs; the solver then places that
-    like any other requirement.
+    The tail consumes the pointers PAST the exit, where the solver cannot see them, so the exit
+    says what the code past it needs and the solver places it.  EVERY pointer is pinned: the
+    address (`chunk_pin`) and each rotating pointer (`buffer_pin`, which names its hop), because
+    pinning only what one analysis reads is how half a requirement gets stated.
 
-    This is topology, which is why it is a pattern: whether the modelled region is the whole
-    loop nest is a target fact the profile carries, not something LoopIR states.
+    It is a pattern because it is topology: whether the modelled region is the whole loop nest
+    is a target fact the profile carries, not something LoopIR states.
     """
+
+    #: the rotating pointers a swap moves, in the order `SwapRegions` walks them
+    HOPS = ("ds_load", "tensor_load")
+
+    #: How far past the program the tail reads: a tail is the summation REMAINDER, shorter than
+    #: one DepthU, so one chunk -- and one chunk is one turn of every ring it rides.
+    STEP = 1
 
     def match(self, fragment, profile=None):
         return (
@@ -747,15 +754,20 @@ class TailedPipeline(PipelinePhases):
 
     def emit(self, fragment, profile, *, include_dependencies=True):
         from .gir.analyses.gr_increment import GrIncrementRegions
+        from .gir.analyses.swap_regions import _units as _pointer_units
 
         gir = super().emit(
             fragment, profile, include_dependencies=include_dependencies
         )
-        # The pin names no chunk on purpose: the exit is reached both with and without the loop
-        # having run, and no one number is right on both.  What is true on every path is that
-        # the consumer past it reads ONE further on.
+        # A pin carries a STEP, not a value: the exit is reached both with and without the loop
+        # having run, and no one number is right on both.
+        exit_body = gir.blocks[EXIT].body
         for unit in GrIncrementRegions._units(gir, list(gir.blocks)):
-            gir.blocks[EXIT].body.append(Mark("chunk_pin", {"unit": unit}))
+            exit_body.append(Mark("chunk_pin", {"unit": unit, "step": self.STEP}))
+        for hop in self.HOPS:
+            for unit in _pointer_units(gir, hop):
+                exit_body.append(
+                    Mark("buffer_pin", {"hop": hop, "unit": unit, "step": self.STEP}))
         return gir
 
 

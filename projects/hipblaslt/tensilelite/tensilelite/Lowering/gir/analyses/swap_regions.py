@@ -21,8 +21,7 @@ from ..nodes import (
     read_pointer_unit,
     Region,
     PendingMark,
-    BLOCK_ENTRY,
-    BLOCK_EXIT,
+    pin_steps,
     EARLIEST,
     MIDPOINT,
 )
@@ -90,8 +89,10 @@ def _requirements(prog, blk, hop, unit, ring):
     for inst in blk.body:
         # A `buffer_pin` is a requirement with no access behind it: a conditionally-executed
         # successor uses the pointer, so the swap that serves it belongs on the common path.
+        # One carrying a STEP instead is not a requirement at all: it is `pins`.
         if isinstance(inst, Mark) and inst.kind == "buffer_pin":
-            if inst.at.get("hop") == hop and tuple(inst.at.get("unit") or ()) == tuple(unit):
+            if inst.at.get("hop") == hop and tuple(inst.at.get("unit") or ()) == tuple(unit) \
+                    and inst.at.get("step") is None:
                 out.append((inst, int(inst.at["gen"]) % ring))
             continue
         acc = _hop_access(prog, inst, hop)
@@ -217,7 +218,8 @@ class SwapRegions(Analysis):
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs,
                                       lambda a, b: _edge_delta(prog, a, b, unit),
-                                      prog.entry, ENTRY_GENERATION, modulus=ring)
+                                      prog.entry, ENTRY_GENERATION, modulus=ring,
+                                      pins=pin_steps(prog, "buffer_pin", unit, hop=hop))
         # The Mark names the pointer the way its hop names pointers: a read swap belongs to an
         # operand (`operand`), a copy swap to the Phi movement (`unit`, a member tuple).  Carrying
         key = "operand" if hop == "ds_load" else "unit"
@@ -226,37 +228,4 @@ class SwapRegions(Analysis):
                                           "steps": (pl.to_value - pl.from_value) % ring}),
                             Region(pl.block, after=pl.after, before=pl.before,
                                    policy=(MIDPOINT if hop == "ds_load" else EARLIEST)))
-                for pl in solver.solve(on_conflict)] \
-            + self._exit_swaps(prog, hop, unit, ring, reqs, all_preds, all_succs, key)
-
-    @staticmethod
-    def _exit_swaps(prog, hop, unit, ring, reqs, all_preds, all_succs, key):
-        """One swap per edge into a `chunk_pin` that names no chunk -- the copy hop's half of it.
-
-        A descriptor is an ADDRESS and a BUFFER, and the pin is one statement about both: the
-        consumer past the pinned block reads one further on, which moves the address a chunk and
-        the pointer a generation.  Stating only the address -- which is what reading the pin in
-        `gr_increment` alone did -- leaves the tail writing the chunk it fetched into the buffer
-        the loop just read, so the pin has to be answered on this hop too.
-        """
-        out = []
-        if hop != "tensor_load":
-            return out                     # the pin names a COPY movement; the read hop has none
-        for lab, blk in prog.blocks.items():
-            if not any(isinstance(inst, Mark) and inst.kind == "chunk_pin"
-                       and tuple(inst.at.get("unit") or ()) == tuple(unit)
-                       and inst.at.get("chunk") is None for inst in blk.body):
-                continue
-            for pred in all_preds.get(lab, ()):
-                other = sorted(set(all_succs.get(pred, ())) - {lab})
-                if other:
-                    raise RuntimeError(
-                        f"SwapRegions: {unit!r} is pinned at {lab!r}, but {pred!r} also reaches "
-                        f"{other!r}, so a swap at its exit would also run on a path that must "
-                        f"not have it. Split the edge.")
-                last = reqs.get(pred) or ()
-                out.append(PendingMark(
-                    Mark("swap", {"hop": hop, key: unit, "steps": 1}),
-                    Region(pred, after=last[-1][0] if last else BLOCK_ENTRY,
-                           before=BLOCK_EXIT, policy=EARLIEST)))
-        return out
+                for pl in solver.solve(on_conflict)]

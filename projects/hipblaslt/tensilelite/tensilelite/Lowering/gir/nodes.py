@@ -777,6 +777,23 @@ def reference_origin(prog, block) -> int:
     )
 
 
+def pin_steps(prog, kind, unit, hop=None):
+    """`{block: step}` for pins of `kind` naming this pointer.
+
+    A pin carries a STEP, not a value, when the consumer it stands for runs past the block.
+    """
+    out = {}
+    for lab, block in prog.blocks.items():
+        for inst in block.body:
+            if not isinstance(inst, Mark) or inst.kind != kind:
+                continue
+            if inst.at.get("step") is None or tuple(inst.at.get("unit") or ()) != tuple(unit):
+                continue
+            if hop is None or inst.at.get("hop") == hop:
+                out[lab] = int(inst.at["step"])
+    return out
+
+
 def peel_unit_skew(prog):
     """Per-descriptor chunk lag derived from absolute prologue copies."""
     reached = {}
