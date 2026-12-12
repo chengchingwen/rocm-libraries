@@ -283,13 +283,22 @@ def loopModelGirProgram(writer, kernel):
                 len(passes),
             )
             passes.insert(insertion, manual)
+        output_ir = bool(globalParameters.get("OutputLoopIR", False))
+        if output_ir:
+            # And cache before the PIPELINE, for the same reason one step earlier: a pass that
+            # raises never returns the program, and the dump asked to diagnose that raise is
+            # exactly the one that needs it.  Overwritten below once the pipeline completes.
+            _store_gir_cache(
+                writer,
+                (key, decoded.program, {}),
+                (key, prog, False, include_dependencies, schedule_tag),
+            )
         run_pipeline(
             prog,
             passes=passes,
             verify=verify_ir,
         )
         kinds = {}
-        output_ir = bool(globalParameters.get("OutputLoopIR", False))
         if output_ir:
             for block in prog.blocks.values():
                 for operation in block.body:

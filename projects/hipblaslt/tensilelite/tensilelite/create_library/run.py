@@ -496,6 +496,11 @@ def _emitKernel(kernelWriterAssembly, splitGSU, kernel, compress=False,
         if verifyOnly:
             err = kernelWriterAssembly.verifyLoopModel(kernel)
             src = ""
+            if err:
+                # `verifyLoopModel` REPORTS rather than raises, so the run can finish and name
+                # every failure.  The dump below is the diagnosis, so it has to happen here too.
+                _writeFailedLoopModelDumps(
+                    kernelWriterAssembly, kernel, asmFilename, irPath)
         else:
             err, src = kernelWriterAssembly.getSourceFileString(kernel)
     except Exception:
