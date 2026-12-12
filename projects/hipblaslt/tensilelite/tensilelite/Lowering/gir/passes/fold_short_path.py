@@ -8,7 +8,7 @@ then remove the arm.
 from __future__ import annotations
 
 from ..cfg_edit import CfgEdit
-from ..nodes import BlockRoleKind, CondGoto, Goto, Mma, Move
+from ..nodes import EXIT, BlockRoleKind, CondGoto, Goto, Mma, Move
 
 
 def _register_slots(refs):
@@ -140,7 +140,7 @@ class FoldShortPathPass(Pass):
         """FOLD/VACUOUS: rewire every edge into the short arm, then drop its blocks."""
         assert v.verdict in (FOLD, SPLIT, VACUOUS), v.verdict
         short = set(v.short_blocks)
-        first_drain = v.folded_blocks[1] if len(v.folded_blocks) > 1 else "end"
+        first_drain = v.folded_blocks[1] if len(v.folded_blocks) > 1 else EXIT
 
         # The folded edge's frame is the source block's: rederivation projects it from the
         # source's LoopIR binding, whichever block the edge now lands on.

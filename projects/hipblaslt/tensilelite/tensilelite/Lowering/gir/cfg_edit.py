@@ -272,8 +272,8 @@ class CfgEdit:
         blocks.update(reordered)
 
     def _check_targets(self):
-        """A terminator may name an existing block or the implicit ``end`` sink."""
+        """A terminator may name any existing block -- the exit is one of them."""
         for label, block in self.prog.blocks.items():
             for target in terminator_targets(block.term):
-                if target not in self.prog.blocks and target != "end":
+                if target not in self.prog.blocks:
                     raise RuntimeError(f"{label} branches to unknown block {target}")

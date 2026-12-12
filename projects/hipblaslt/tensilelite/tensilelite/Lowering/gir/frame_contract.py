@@ -346,18 +346,24 @@ def _guards_of(prog, plans, domains, first_free_gen):
     that arm's trips cannot take it AND still finish the program, so a branch choice constrains
     every later edge, loop entry, back edge and exit alike, by the one rule.
     """
+    succ = successors(prog)
+
+    # Frames are carried for consumers, so an edge reaching none consumes nothing and tells no
+    # arm apart. Leaving the program is exactly that, and so is any other dead end.
+    downstream = reachable(prog)
+    acting = {lab for lab in prog.blocks if plans.get(lab)}
+
+    def serves(label):
+        return bool(({label} | set(downstream.get(label, ()))) & acting)
+
     def arms_of(label):
-        out = []
-        for target in dict.fromkeys(successor_labels(prog.blocks[label])):
-            if target in prog.blocks:
-                out.append((target, domains.admits(label, target)))
-        return out
+        return [(target, domains.admits(label, target))
+                for target in dict.fromkeys(succ.get(label, ())) if serves(target)]
 
     everywhere = [(lab, arms_of(lab)) for lab in prog.blocks]
     consuming = [(src, dst, domains.live(src, dst))
-                 for src, block in prog.blocks.items()
-                 for dst in dict.fromkeys(successor_labels(block))
-                 if dst in prog.blocks]
+                 for src in prog.blocks
+                 for dst in dict.fromkeys(succ.get(src, ())) if serves(dst)]
 
     generations, incomings, requires = {}, [], []
     for label, arms in everywhere:
@@ -366,7 +372,6 @@ def _guards_of(prog, plans, domains, first_free_gen):
         # Only worth a generation if some edge admits one arm and refuses another -- and only
         # where the arm has already been taken, since an edge before the branch reads `undecided`
         # and would carry a constraint it can never fail.
-        downstream = reachable(prog)
         after = {t for t, _d in arms} | {r for t, _d in arms for r in downstream.get(t, ())}
         refusers = [(src, dst, edge) for src, dst, edge in consuming
                     if src in after
@@ -411,13 +416,17 @@ def _one_way_cycle(prog):
     """
     back = AnalysisManager().get(BackEdges(), prog)
     preds = predecessors(prog)
+    succ = successors(prog)
+    reach = reachable(prog)
     for edge in back:
         header, latch = edge.header, edge.src
         if header not in prog.blocks or latch not in prog.blocks:
             continue
         chain, label = [header], header
         while label != latch:
-            out = [succ for succ in successor_labels(prog.blocks[label]) if succ in prog.blocks]
+            # "Only way out" means only way out THAT STAYS IN THE LOOP: a successor that cannot
+            # reach the header is leaving, and leaving is not a branch within the cycle.
+            out = [s for s in succ.get(label, ()) if header in reach.get(s, ()) or s == header]
             if len(out) != 1 or out[0] in chain or len(preds.get(out[0], ())) != 1:
                 chain = []
                 break
