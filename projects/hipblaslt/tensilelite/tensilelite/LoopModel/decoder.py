@@ -114,6 +114,16 @@ class ThetaTargetProfile:
             return 0
         return max(1, int(self.quantities.depths.shared(operand, 1) or 1))
 
+    @property
+    def exit_hands_off_to_tail(self) -> bool:
+        """Whether a consumer PAST the modelled region reads the next chunk.
+
+        A tail loop is that consumer.  SuppressNoLoadLoop keeps the last trip's past-K load
+        inside the loop, which has already moved onto the tail's chunk, so there the exit
+        owes nothing and the two facts have to be read together.
+        """
+        return bool(self.theta.tail_loop and not self.theta.suppress_no_load_loop)
+
     def register_refill_in_place(self, operand: str) -> bool:
         """Whether the finalized read schedule reuses its physical register slot."""
 
@@ -453,6 +463,9 @@ class ThetaTargetProfile:
                 if operand.kind == "scale"
             ],
             "per_region_completion": bool(self.theta.per_region_completion),
+            # The modelled region is not the whole loop nest: a tail runs past it and reads on.
+            "tail_loop": bool(self.theta.tail_loop),
+            "exit_hands_off_to_tail": self.exit_hands_off_to_tail,
             # What a ring must ADVANCE by each trip, which the emitted slots alone cannot say:
             # `verify_dataflow.check_ring_rotation` compares the realized shift against it.
             # Keyed by the group's INDEX, which is what a plan action carries.
