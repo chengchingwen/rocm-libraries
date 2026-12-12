@@ -33,6 +33,7 @@ class Fragment:
     coverage: object = None
     instances_per_instruction: int = 1
     agent_group_size: int = 0
+    coverage_stride: int = 1             #: tiles between a sub-agent and its partner
     offsets: dict = field(default_factory=dict)
     ring_depths: dict = None          #: VA -- buffers of one unit, per group
     vgpr_group: int = 1               #: VG -- the factor the prefetch unit is DIVIDED by
@@ -156,6 +157,10 @@ class Movement:
         return int(
             getattr(self.destination, "agent_group_size", 0) or 0
         )
+
+    @property
+    def coverage_stride(self) -> int:
+        return max(1, int(getattr(self.destination, "coverage_stride", 1) or 1))
 
     @property
     def split(self) -> int:

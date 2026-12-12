@@ -17,6 +17,10 @@ class TransferCoverage:
 
     carrier: Expr
     slot: Expr
+    # The sub-agent digit of the tile index: `agents` partners `stride` tiles apart. Only a
+    # stride above 1 moves a carrier off a contiguous run, so the leader is no longer `% merged`.
+    agents: int = 0
+    stride: int = 1
 
     def _axis(self):
         axes = self.carrier.free_axes() | self.slot.free_axes()
@@ -90,6 +94,7 @@ def derive_transfer_coverage(movement):
     """Build coverage from instruction grouping and agent distribution."""
     merged = max(1, int(getattr(movement, "instances_per_instruction", 1) or 1))
     agents = int(getattr(movement, "agent_group_size", 0) or 0)
+    stride = max(1, int(getattr(movement, "coverage_stride", 1) or 1))
     if merged <= 1 and not agents:
         return None
     tile = Axis("tile", 0)
@@ -98,9 +103,15 @@ def derive_transfer_coverage(movement):
         if merged % agents:
             return None
         slot = (tile // agents) % (merged // agents)
+        if stride > 1:
+            # The partner is `stride` tiles away, not adjacent, so the carrier is the COMPACTED
+            # index with the agent digit removed -- `group*stride + tile%stride`.
+            per = merged // agents
+            compact = (tile // (agents * stride)) * stride + tile % stride
+            carrier, slot = compact // per, compact % per
     else:
         slot = tile % merged
-    return TransferCoverage(carrier=carrier, slot=slot)
+    return TransferCoverage(carrier=carrier, slot=slot, agents=agents, stride=stride)
 
 def coverage_factors(theta, operand, coverage) -> dict:
     if coverage is None:
@@ -128,6 +139,23 @@ def coverage_factors(theta, operand, coverage) -> dict:
     return out
 
 
+def coverage_members(coverage, flat, merged):
+    """The flat indices sharing `flat`'s carrier -- ARITHMETIC, so an Expr answers like an int.
+
+    A carrier is a contiguous run only while the sub-agent partner is adjacent. At stride `s`
+    the group is `agents` runs of `merged // agents`, `s` apart, based at the tile's own run.
+    """
+    agents = max(1, int(getattr(coverage, "agents", 0) or 1))
+    stride = max(1, int(getattr(coverage, "stride", 1) or 1))
+    if agents <= 1 or stride <= 1:
+        base = flat - flat % merged
+        return [base + offset for offset in range(merged)]
+    per = max(1, merged // agents)
+    base = (flat // (agents * stride)) * (agents * stride) + ((flat % stride) // per) * per
+    return [base + partner * stride + offset
+            for partner in range(agents) for offset in range(per)]
+
+
 def coverage_tile_group(theta, operand, coverage, tile) -> tuple:
     """The index tuples of the tiles ONE instruction of a per-lane hop fills.
 
@@ -150,10 +178,9 @@ def coverage_tile_group(theta, operand, coverage, tile) -> tuple:
     for name, _extent in axes:
         term = stride[name] * tile.indices[positions[name]]
         flat = term if flat is None else flat + term
-    base = flat - flat % merged
+    members = coverage_members(coverage, flat, merged)
     group = []
-    for offset in range(merged):
-        member = base + offset
+    for member in members:
         indices = list(tile.indices)
         for name, extent in axes:
             indices[positions[name]] = (member // stride[name]) % extent
@@ -181,6 +208,10 @@ def coverage_leader_expr(theta, operand, coverage, axis_by_name, named=1):
     for name, _extent in axes:
         term = stride[name] * axis_by_name[name]
         flat = term if flat is None else flat + term
+    if int(coverage.stride or 1) > 1 and int(coverage.agents or 0) > 1:
+        # A strided carrier is not a run, so `% merged` names the wrong tiles. What the per-axis
+        # factors cannot state is the AGENT digit: only its zero issues the instruction.
+        return (flat % (int(coverage.agents) * int(coverage.stride))) // int(coverage.stride)
     return flat % merged
 
 
