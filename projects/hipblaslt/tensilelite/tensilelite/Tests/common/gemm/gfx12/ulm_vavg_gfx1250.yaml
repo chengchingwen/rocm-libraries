@@ -148,3 +148,6 @@ BenchmarkProblems:
         - ProblemSizes:
           - Exact: [256, 256, 1, 1024]
           - Exact: [257, 129, 1, 416]
+          - Exact: [256, 256, 1, 896]
+          - Exact: [256, 256, 1, 1152]
+          - Exact: [257, 129, 1, 1408]
