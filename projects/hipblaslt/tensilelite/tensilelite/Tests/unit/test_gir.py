@@ -852,7 +852,8 @@ def test_unrolled_body_gets_a_control_state_its_buffers_cannot_carry(
     prog = build_gir(adapter.params_to_theta(
         kernel_to_params(_wide_mi_kernel(mx_block, valloc_a, rotate))))
     assert set(prog.blocks) == {
-        "prologue", "prefetch_peel", "prefetch_skip", "prologue_join"} | set(chain or ["steady"])
+        "prologue", "prefetch_peel", "prefetch_skip", "prologue_join",
+        "end"} | set(chain or ["steady"])
 
     plans = plan_program(prog)
     anchors = {label: actions[0].action_id for label, actions in plans.items() if actions}
@@ -976,11 +977,13 @@ _WIDE_MI_FACTS = {
              'steady2',
              'prefetch_peel',
              'prefetch_skip',
-             'prologue_join'],
+             'prologue_join',
+             'end'],
         "kinds":
             {'prefetch_peel': {'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
              'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'end': {},
              'prologue_join': {'ds_load': 13},
              'steady': {'ds_load': 36, 'gr_inc': 4, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
              'steady1': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160},
@@ -990,6 +993,7 @@ _WIDE_MI_FACTS = {
             {'prefetch_peel': [2, 'de880a38b974'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [6, '4938ba635ff7'],
+             'end': [0, '4f53cda18c2b'],
              'prologue_join': [13, '390041895ea0'],
              'steady': [208, '4a8221522c73'],
              'steady1': [204, '5abb3ff37dcc'],
@@ -1039,11 +1043,13 @@ _WIDE_MI_FACTS = {
                       'va': {'g0': 2}}},
         "copies": 1,
         "blocks":
-            ['prologue', 'steady', 'prefetch_peel', 'prefetch_skip', 'prologue_join'],
+            ['prologue', 'steady', 'prefetch_peel', 'prefetch_skip', 'prologue_join',
+             'end'],
         "kinds":
             {'prefetch_peel': {'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
              'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'end': {},
              'prologue_join': {'ds_load': 26},
              'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160}},
         "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0]},
@@ -1051,6 +1057,7 @@ _WIDE_MI_FACTS = {
             {'prefetch_peel': [2, 'f6642e2b9b3e'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [6, 'd02dec85ae5e'],
+             'end': [0, '4f53cda18c2b'],
              'prologue_join': [26, 'c32d3f272d11'],
              'steady': [242, 'b52c40d43aa8']},
         "accesses": [110, '25a5c051c800'],
@@ -1094,11 +1101,13 @@ _WIDE_MI_FACTS = {
              'steady2',
              'prefetch_peel',
              'prefetch_skip',
-             'prologue_join'],
+             'prologue_join',
+             'end'],
         "kinds":
             {'prefetch_peel': {'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
              'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'end': {},
              'prologue_join': {'ds_load': 26},
              'steady': {'ds_load': 72, 'gr_inc': 4, 'swap': 8, 'tensor_load': 2, 'wmma': 160},
              'steady1': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
@@ -1109,6 +1118,7 @@ _WIDE_MI_FACTS = {
             {'prefetch_peel': [2, 'f6642e2b9b3e'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [6, 'd02dec85ae5e'],
+             'end': [0, '4f53cda18c2b'],
              'prologue_join': [26, 'c32d3f272d11'],
              'steady': [246, '45f272827aa0'],
              'steady1': [242, '9be6f4c445ff'],
@@ -3196,7 +3206,7 @@ def test_cfg_edit_split_and_diamond_carry_binds_structurally():
         taken, fall = cfg.diamond("head", guard,
                                   taken=dict(stem="skip"), fall_through=dict(stem="peel"),
                                   join=join.label)
-    assert list(prog.blocks) == ["head", "body", "tail", "peel", "skip", "join"]
+    assert list(prog.blocks) == ["head", "body", "tail", "peel", "skip", "join", "end"]
     assert prog.blocks["head"].term == CondGoto(guard, "skip", "peel")
     assert prog.blocks[join.label].term == Goto("body")
     semantics, attrs = prog.edge_semantics, prog.edge_attrs

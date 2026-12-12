@@ -11,7 +11,7 @@ from ..analysis import Analysis
 
 
 def successors(prog):
-    """{label: [succ labels]} over existing blocks only (the 'end' sink is dropped)."""
+    """{label: [succ labels]} over existing blocks -- the exit included, it is one of them."""
     return {lab: [s for s in _succ_labels(blk) if s in prog.blocks]
             for lab, blk in prog.blocks.items()}
 

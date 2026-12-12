@@ -184,12 +184,13 @@ def _live_trips(prog, universe, admitted):
     """`{(src, dst): trips}` that take the edge on some path from the entry to the end.
 
     A trip count is one fixed number here, and a loop's exit edges admit only the counts the loop
-    can finish on, so a count no exit admits cannot leave the loop it entered.  Edges leaving the
-    block table are the program's exits; a program with none keeps its plain domains.
+    can finish on, so a count no exit admits cannot leave the loop it entered.  The program's ends
+    are its SINKS; a program with none keeps its plain domains.
     """
     edges = [(src, dst) for src, blk in prog.blocks.items()
              for dst in dict.fromkeys(successor_labels(blk))]
-    ends = {dst for _src, dst in edges if dst not in prog.blocks}
+    ends = {dst for _src, dst in edges
+            if dst not in prog.blocks or not successor_labels(prog.blocks[dst])}
     if not ends:
         return {}
     live = {}

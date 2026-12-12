@@ -363,6 +363,11 @@ def is_loop_latch(term, edge_target=None):
     )
 
 
+# Leaving the modelled region is an edge like any other, so its destination is a block like any
+# other -- one CFG, every consumer.
+EXIT = "end"
+
+
 @dataclass
 class Block:
     """One GIR basic block; ``term`` is the sole CFG authority."""
@@ -377,6 +382,29 @@ class Block:
     @property
     def label(self) -> str:
         return self.phase
+
+    @property
+    def is_exit(self) -> bool:
+        return self.phase == EXIT
+
+
+class ExitBlock(Block):
+    """The program's exit: no body to put an instruction in, and no successor to name.
+
+    `phis` stay writable -- a phi is not work, it is this join reconciling its predecessors.
+    """
+
+    def __init__(self):
+        self.phase = EXIT
+        self.phis = []
+        self.term = None
+        self.role = "all"
+        self.block_role = BlockRole()
+        self.model_only = False
+
+    @property
+    def body(self):
+        return ()
 
 
 @dataclass(frozen=True)
@@ -409,8 +437,21 @@ class Program:
     edge_attrs:     dict = field(default_factory=dict)  # {(src,dst): EdgeAttr}
     gens:           dict = field(default_factory=dict)  # {(operand,region): Gen}
 
+    def __post_init__(self):
+        self.ensure_exit()
+
+    def ensure_exit(self):
+        """Every program has an exit, so `s in prog.blocks` keeps the exit arms by itself."""
+        if EXIT not in self.blocks:
+            self.blocks[EXIT] = ExitBlock()
+        return self.blocks[EXIT]
+
     def add_block(self, blk: Block):
+        """Append `blk`, keeping the exit last so it stays the sink of the insertion order."""
+        tail = self.blocks.pop(EXIT, None)
         self.blocks[blk.label] = blk
+        if tail is not None and blk.label != EXIT:
+            self.blocks[EXIT] = tail
         return blk
 
     def block(self, label: str) -> Block:

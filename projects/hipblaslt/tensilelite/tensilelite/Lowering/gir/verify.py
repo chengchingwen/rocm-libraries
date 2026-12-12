@@ -268,11 +268,14 @@ def _check_term(prog):
                 f"G-TERM: {edge} has an unknown transfer"
             )
     for lab, blk in prog.blocks.items():
+        # The exit is the one sink: it ends every path, so it names no successor.
+        if blk.is_exit:
+            continue
         if blk.term is None:
             raise RuntimeError(f"G-TERM: block {lab} has no terminator")
         targets = set(terminator_targets(blk.term))
         for t in targets:
-            if t not in prog.blocks and t != "end":
+            if t not in prog.blocks:
                 raise RuntimeError(f"G-TERM: block {lab} targets missing block '{t}'")
 
 
