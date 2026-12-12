@@ -22,25 +22,30 @@ class TransferCoverage:
     agents: int = 0
     stride: int = 1
 
-    def _axis(self):
+    def __post_init__(self):
+        # The tile axis is a fact about two frozen expressions, so it is settled here rather
+        # than re-derived on every carrier_of/slot_of.
         axes = self.carrier.free_axes() | self.slot.free_axes()
         if len(axes) != 1:
             raise RuntimeError("transfer coverage must use exactly one tile axis")
-        return next(iter(axes))
+        object.__setattr__(self, "_tile_axis", next(iter(axes)))
+
+    def _axis(self):
+        return self._tile_axis
 
     def carrier_of(self, term: int, env=None) -> int:
-        axis = self._axis()
-        return self.carrier.evaluate({**dict(env or {}), axis: term})
+        return self.carrier.evaluate({**dict(env or {}), self._tile_axis: term})
 
     def slot_of(self, term: int, env=None) -> int:
-        axis = self._axis()
-        return self.slot.evaluate({**dict(env or {}), axis: term})
+        return self.slot.evaluate({**dict(env or {}), self._tile_axis: term})
 
     def group(self, term: int, extent: int, env=None) -> tuple:
-        carrier = self.carrier_of(term, env)
+        base = dict(env or {})
+        axis, carrier_expr = self._tile_axis, self.carrier
+        carrier = carrier_expr.evaluate({**base, axis: term})
         return tuple(
             unit for unit in range(max(1, extent))
-            if self.carrier_of(unit, env) == carrier
+            if carrier_expr.evaluate({**base, axis: unit}) == carrier
         )
 
     def regs(self, term: int, extent: int, env=None) -> int:
@@ -114,6 +119,13 @@ def derive_transfer_coverage(movement):
     return TransferCoverage(carrier=carrier, slot=slot, agents=agents, stride=stride)
 
 def coverage_factors(theta, operand, coverage) -> dict:
+    """The settled factors for this coverage; `Theta` derived them once, at construction."""
+    if coverage is None:
+        return {}
+    return theta.coverage_factors(operand, coverage)
+
+
+def derive_coverage_factors(theta, operand, coverage) -> dict:
     if coverage is None:
         return {}
     axes = coverage_candidate_axes(theta, operand)
@@ -121,6 +133,8 @@ def coverage_factors(theta, operand, coverage) -> dict:
     for name, extents in reversed(axes):
         stride[name] = total
         total *= extents
+    # One carrier per tile, and the same vector answers every candidate factor below.
+    carriers = [coverage.carrier_of(tile) for tile in range(total)]
     out = {}
     for name, extents in axes:
         if extents <= 1:
@@ -130,8 +144,7 @@ def coverage_factors(theta, operand, coverage) -> dict:
         for factor in range(2, extents + 1):
             if extents % factor:
                 continue  # only a uniform coverage -- regularity, no ragged group
-            if all(coverage.carrier_of(tile - ((tile // step) % factor) * step)
-                   == coverage.carrier_of(tile)
+            if all(carriers[tile - ((tile // step) % factor) * step] == carriers[tile]
                    for tile in range(total)):
                 best = factor
         if best > 1:
