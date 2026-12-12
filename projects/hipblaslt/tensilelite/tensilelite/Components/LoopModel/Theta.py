@@ -179,7 +179,7 @@ def loopModelTarget(kernel, asmCaps, mxsSpans):
 
   ``asmCaps`` and ``mxsSpans`` are the caller's. This function does not read a writer.
   """
-  elems, instances, agentGroup = {}, {}, {}
+  elems, instances, agentGroup, coverageStride = {}, {}, {}, {}
   pt = kernel["ProblemType"]
   spans = mxsSpans or {}
   for tc, tile01, mx in (("MXSA", 0, "MXBlockA"), ("MXSB", 1, "MXBlockB")):
@@ -202,8 +202,10 @@ def loopModelTarget(kernel, asmCaps, mxsSpans):
     partner = 2 if span else 0
     instances[tc] = int(tiles)
     agentGroup[tc] = int(partner)
+    # `mxsTileSpanScaleSel` puts the partner block VectorWidth tiles away, not next door.
+    coverageStride[tc] = max(1, int(span["vectorWidth"])) if span else 1
   return {"ReadVectorElems": elems, "ReadInstances": instances,
-          "ReadAgentGroup": agentGroup}
+          "ReadAgentGroup": agentGroup, "ReadCoverageStride": coverageStride}
 
 # --- solution vocabulary -------------------------------------------
 
@@ -296,6 +298,9 @@ def _movement_params(kernel, target):
         "ReadAgentGroup": dict({tc: f[1] for tc in ("MXSA", "MXSB")
                          for f in (_mxs_fold(kernel, tc),) if f[1] > 1},
                         **((target or {}).get("ReadAgentGroup", {}) or {})),
+        # How far the sub-agent partner is. The fold alone cannot say it, and at 1 -- every
+        # shape before TileSpan at VectorWidth > 1 -- the derived coverage is unchanged.
+        "ReadCoverageStride": dict((target or {}).get("ReadCoverageStride", {}) or {}),
     }
 
 

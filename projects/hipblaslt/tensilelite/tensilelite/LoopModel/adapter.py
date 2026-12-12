@@ -105,6 +105,7 @@ DEFAULTS = {
     "MIInputPerThreadA": 0, "MIInputPerThreadB": 0,
     "ReadVectorElems": {},
     "ReadCoverage": {},
+    "ReadCoverageStride": {},
     "PerRegionCompletion": False,
 }
 
@@ -156,6 +157,7 @@ class MovementInputs:
     """Target movement widths, grouping, and explicit coverage."""
     grvwA: int; grvwB: int; lrvw: int
     read_elements: dict; instances_per_instruction: dict; read_coverage: dict; agent_group_sizes: dict
+    coverage_strides: dict
 
 
 def _read_params(p):
@@ -246,9 +248,11 @@ def _read_movements(kernel):
 
     instances_per_instruction = dict(kernel.get("ReadInstances", {}) or {})
     agent_group_sizes = dict(kernel.get("ReadAgentGroup", {}) or {})
+    coverage_strides = dict(kernel.get("ReadCoverageStride", {}) or {})
 
     return MovementInputs(grvwA, grvwB, lrvw, read_elements,
-                          instances_per_instruction, read_coverage, agent_group_sizes)
+                          instances_per_instruction, read_coverage, agent_group_sizes,
+                          coverage_strides)
 
 
 def _build_agent_assignment(movements, nest, kernel):
@@ -302,6 +306,8 @@ def _build_agent_assignment(movements, nest, kernel):
         fragment.vector_elements = int(movements.read_elements.get(name, default) or default)
         fragment.instances_per_instruction = merged
         fragment.agent_group_size = agent_group_size
+        fragment.coverage_stride = (
+            max(1, int(movements.coverage_strides.get(name, 1) or 1)) if agent_group_size else 1)
         fragment.agent_axis = _free if agent_group_size else None
         fragment.coverage = movements.read_coverage.get(name)
         if fragment.coverage is None:
