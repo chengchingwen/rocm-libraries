@@ -545,8 +545,25 @@ class Theta:
         #: SAME Operand objects -- a field on the operand would be the second theta's, not this one's
         self._geometry = {operand.name: self._derive_geometry(operand, base[operand.name])
                           for operand in self.operands}
+        from .geometry import derive_coverage_factors
+        self._coverage_factors = {
+            (operand.name, movement.coverage):
+                derive_coverage_factors(self, operand, movement.coverage)
+            for operand in self.operands
+            for movement in operand.trajectory.movements
+            if movement.coverage is not None}
 
     # --- convenience lookups ------------------------------------------------
+    def coverage_factors(self, operand, coverage) -> dict:
+        """This coverage's factors, derived once in `__post_init__`.
+
+        A coverage the trajectory does not carry is a gap in the enumeration, not a slow path."""
+        key = (operand.name, coverage)
+        if key not in self._coverage_factors:
+            raise RuntimeError("no settled coverage factors for %r: this theta's trajectory does "
+                               "not carry that coverage" % (key[0],))
+        return self._coverage_factors[key]
+
     def op(self, name):
         """The operand of this name."""
         for operand in self.operands:
