@@ -693,7 +693,9 @@ def test_the_CHUNK_advance_is_INVARIANT_under_region_splitting():
     def advances(split, **over):
         prog = build_gir(adapter.params_to_theta(
             adapter.kernel_to_params(_kernel(TDMSplit=split, **over))))
-        return {lab: [(a.at["unit"], a.at["chunks"], a.at["to_chunk"])
+        # `to_chunk` is absent on the advance an exit pin asks for: that one is a STEP past
+        # whatever arrived, so it names no destination.  It is still one DepthU stride.
+        return {lab: [(a.at["unit"], a.at["chunks"], a.at.get("to_chunk"))
                       for a in plan_block(prog, lab) if a.kind == "gr_inc"]
                 for lab in prog.blocks}
 

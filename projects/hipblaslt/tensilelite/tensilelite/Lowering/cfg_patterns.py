@@ -34,6 +34,7 @@ from .gir.nodes import (
     BlockRoleKind,
     Bound,
     CondGoto,
+    EXIT,
     Goto,
     Mark,
     Pred,
@@ -145,10 +146,16 @@ _REGISTRATION_ORDER = itertools.count()
 
 
 class CfgPattern(ABC):
-    """Priority-ordered structural pattern with a separate linear fallback."""
+    """Priority-ordered structural pattern with a separate linear fallback.
+
+    ``match`` is given the lowering ``profile`` as well as the LoopIR fragment, because the
+    topology a fragment needs is not always a property of the fragment: whether a tail loop runs
+    past the modelled region is a target fact, and it decides whether the CFG has a step after
+    the drain chain.  LoopIR stays free of it.
+    """
 
     @abstractmethod
-    def match(self, fragment) -> bool:
+    def match(self, fragment, profile=None) -> bool:
         ...
 
     @abstractmethod
@@ -177,9 +184,9 @@ class CfgPattern(ABC):
             raise KeyError("unknown CfgPattern registration")
 
     @staticmethod
-    def match_root(fragment):
+    def match_root(fragment, profile=None):
         for _priority, _order, _token, pattern in sorted(_PATTERN_REGISTRY):
-            if pattern.match(fragment):
+            if pattern.match(fragment, profile):
                 return pattern
         return LinearPhase()
 
@@ -301,7 +308,7 @@ def _entrance_from_cond(guard):
 class PipelinePhases(CfgPattern):
     """Standard PROLOGUE/STEADY/DRAIN/SHORT topology."""
 
-    def match(self, fragment):
+    def match(self, fragment, profile=None):
         return _pipeline_parts(fragment) is not None
 
     def emit(self, fragment, profile, *, include_dependencies=True):
@@ -706,7 +713,7 @@ class PipelinePhases(CfgPattern):
 class NestedPipeline(PipelinePhases):
     """Pipeline with an inner structural pipeline inside steady."""
 
-    def match(self, fragment):
+    def match(self, fragment, profile=None):
         parts = _pipeline_parts(fragment)
         if parts is None:
             return False
@@ -718,10 +725,44 @@ class NestedPipeline(PipelinePhases):
         return bool(steady and _nested_parts(steady[0].body))
 
 
+@CfgPattern.register(priority=300)
+class TailedPipeline(PipelinePhases):
+    """A pipeline the scaffold follows with a TAIL LOOP -- nested or not.
+
+    The tail consumes the global-read address PAST the exit, where the placement solver cannot
+    see it, so the loop's own last requirement is all that positions the descriptor and it ends
+    one chunk short.  The exit says what the code past it needs; the solver then places that
+    like any other requirement.
+
+    This is topology, which is why it is a pattern: whether the modelled region is the whole
+    loop nest is a target fact the profile carries, not something LoopIR states.
+    """
+
+    def match(self, fragment, profile=None):
+        return (
+            profile is not None
+            and getattr(profile, "exit_hands_off_to_tail", False)
+            and _pipeline_parts(fragment) is not None
+        )
+
+    def emit(self, fragment, profile, *, include_dependencies=True):
+        from .gir.analyses.gr_increment import GrIncrementRegions
+
+        gir = super().emit(
+            fragment, profile, include_dependencies=include_dependencies
+        )
+        # The pin names no chunk on purpose: the exit is reached both with and without the loop
+        # having run, and no one number is right on both.  What is true on every path is that
+        # the consumer past it reads ONE further on.
+        for unit in GrIncrementRegions._units(gir, list(gir.blocks)):
+            gir.blocks[EXIT].body.append(Mark("chunk_pin", {"unit": unit}))
+        return gir
+
+
 class LinearPhase(CfgPattern):
     """Fallback: one ordinary block for each Region."""
 
-    def match(self, fragment):
+    def match(self, fragment, profile=None):
         return True
 
     def emit(self, fragment, profile, *, include_dependencies=True):

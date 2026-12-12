@@ -242,6 +242,8 @@ def _shape_params(elem_bytes, kernel, mi, wt0, wt1):
         "HalfPLRB": bool(kernel.get("HalfPLRB", int(kernel.get("_HalfPLR", 0) or 0) & 0x2)),
         # DERIVED by Solution, not asked for: HalfPLR and RAP both turn it on.
         "SuppressNoLoadLoop": bool(kernel.get("SuppressNoLoadLoop", False)),
+        # Whether the modelled region is the WHOLE loop nest, or a tail runs past it.
+        "NoTailLoop": bool(kernel.get("NoTailLoop", False)),
         "GlobalReadVectorWidthA": kernel.get("GlobalReadVectorWidthA", 8) or 8,
         "GlobalReadVectorWidthB": kernel.get("GlobalReadVectorWidthB", 8) or 8,
         "VectorWidthA": kernel.get("VectorWidthA", 2) or 2,

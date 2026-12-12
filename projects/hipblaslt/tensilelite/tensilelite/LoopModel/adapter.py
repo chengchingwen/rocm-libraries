@@ -682,7 +682,8 @@ def _build_theta(
     theta = Theta(operands=operands, ord=tuple(nest.ord_), reg_bytes=REG_BYTES, lanes=WAVE32,
                   fused_copy_groups=groups, agent_assignment=assignment, wave_count=waves,
                   per_region_completion=bool(kernel["PerRegionCompletion"]),
-                  suppress_no_load_loop=bool(kernel.get("SuppressNoLoadLoop", False)))
+                  suppress_no_load_loop=bool(kernel.get("SuppressNoLoadLoop", False)),
+                  tail_loop=not bool(kernel.get("NoTailLoop", False)))
     for operand in theta.operands:
         if operand.movements and operand.fragment:
             operand.fragment.grouping_mode = geometry.grouping_mode_name(theta, operand)

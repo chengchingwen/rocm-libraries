@@ -200,26 +200,6 @@ def exerciseLoopModelProgram(
     )
 
 
-def _pinTailChunk(prog, kernel):
-    """State on the exit that the tail loop reads one chunk past the program.
-
-    The tail consumes the global-read address PAST the last block, where the solver cannot see it,
-    so the loop's own last requirement is all that positions the descriptor and it ends one chunk
-    short.  The pin names no chunk on purpose: the exit is reached both with and without the loop
-    having run, and no one number is right on both.
-
-    Only a kernel that RUNS a tail is short.  `NoTailLoop` is the emitter's own gate
-    (KernelWriter.py, "if not kernel[NoTailLoop]"), and SuppressNoLoadLoop means the main loop
-    kept the last trip's past-K load, which already advanced the descriptor onto the tail's chunk.
-    """
-    from ...Lowering.gir.nodes import EXIT, Mark
-    from ...Lowering.gir.analyses.gr_increment import GrIncrementRegions
-    if kernel.get("NoTailLoop") or kernel.get("SuppressNoLoadLoop") or EXIT not in prog.blocks:
-        return
-    for unit in GrIncrementRegions._units(prog, list(prog.blocks)):
-        prog.blocks[EXIT].body.append(Mark("chunk_pin", {"unit": unit}))
-
-
 def loopModelGirProgram(writer, kernel):
     """Build the finalized GIR program for one kernel.
 
@@ -290,7 +270,6 @@ def loopModelGirProgram(writer, kernel):
         # PrefetchGL2 is a target-side GIR placement parameter, not LoopIR.
         prog.params[Gl2PrefetchRegions.PARAM] = kernel["PrefetchGL2"]
         prog.meta["gl2_tensors"] = _gl2_tensor_chars(kernel)
-        _pinTailChunk(prog, kernel)
         passes = gir_pipeline()
         if dump_schedule or load_schedule:
             manual = ManualSchedulePass(

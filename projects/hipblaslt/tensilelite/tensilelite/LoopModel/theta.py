@@ -501,6 +501,9 @@ class Theta:
     # The scaffold folds the drain into the steady loop and clamps the overrun loads, so the
     # model must say the same: all T chunks in the loop, no peeled ramp-out.
     suppress_no_load_loop: bool = False
+    # A tail loop runs after the modelled region, consuming the chunk past the last one the
+    # model fetches.  The emitter's own gate is `if not kernel["NoTailLoop"]`.
+    tail_loop: bool = False
     _register_timeline_cache: dict = field(
         default_factory=dict,
         init=False,

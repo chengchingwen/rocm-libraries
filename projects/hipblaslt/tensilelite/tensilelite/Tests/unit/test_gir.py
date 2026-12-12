@@ -2253,7 +2253,7 @@ def test_cfg_pattern_registry_keeps_linear_as_fallback():
     from tensilelite.Lowering.cfg_patterns import CfgPattern
 
     class CustomPattern(CfgPattern):
-        def match(self, _fragment):
+        def match(self, _fragment, _profile=None):
             return True
 
         def emit(self, fragment, profile, *, include_dependencies=True):

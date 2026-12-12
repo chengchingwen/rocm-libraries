@@ -1554,7 +1554,7 @@ def lower_to_gir(
             profile.validate(program)
     from .cfg_patterns import CfgPattern
 
-    pattern = CfgPattern.match_root(program)
+    pattern = CfgPattern.match_root(program, profile)
     return pattern.emit(
         program,
         profile,
