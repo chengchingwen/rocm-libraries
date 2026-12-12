@@ -1101,6 +1101,14 @@ def tailFoldMixedSets(state):
     and (tdmSharedScaleSetActive(state) or tdmFusePaired(state))
 
 
+def snllBoundsLastTrip(state):
+  """The body kills its own past-K load on the last trip: HalfPLR's shape, or the loop model's
+  carrying ring -- the same ring that forced SuppressNoLoadLoop."""
+  if state.get("UseLoopModel", False):
+    return state.get("_LoopModelRingCopies", 1) > 1
+  return bool(state["_HalfPLR"])
+
+
 def tailFoldable(state):
   """Tail folding (fixed at codegen) is possible for this kernel; see Solution's tail folding block."""
   du = state["DepthU"]
@@ -1112,9 +1120,9 @@ def tailFoldable(state):
     state["NoTailLoop"]                                        # no K tail to fold
     or not (state["enableTDMA"] and state["enableTDMB"])       # the K dim lives in the TDM descriptor
     or state["PrefetchGlobalRead"] not in (1, 2)
-    # PGR1 without a NoLoadLoop and without HalfPLR's TDM disable loads one k-tile past K (its TDM kernel does
-    # not assemble on develop either: the last-iteration SrdA/SrdB limit write)
-    or (state["SuppressNoLoadLoop"] and not state["_HalfPLR"])
+    # PGR1 without a NoLoadLoop and without a last-trip TDM disable loads one k-tile past K (its TDM
+    # kernel does not assemble on develop either: the last-iteration SrdA/SrdB limit write)
+    or (state["SuppressNoLoadLoop"] and not snllBoundsLastTrip(state))
     or du & (du - 1) != 0
     # one wave holds one descriptor per tensor (MX scales fold on the wave-separated sets only)
     or (not tdmWaveSeparated(state) and (state.get("NumWaves", 1) != 1 or isMX))
@@ -1309,8 +1317,8 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   Solution.halfPlrRestoreGlobalPlr(state, stated_plr)
   # A register ring one trip does not close gives one steady copy per phase, and the single
   # no-load loop continues only one of them, so the last trips stay in the steady copies.
-  if (not state["SuppressNoLoadLoop"] and state["BufferLoad"]
-      and state["KernelLanguage"] == "Assembly" and state["PrefetchGlobalRead"] > 0):
+  if (state["BufferLoad"] and state["KernelLanguage"] == "Assembly"
+      and state["PrefetchGlobalRead"] > 0):
     from ..Components.LocalRead import LocalReadMFMA
     from ..Components.LoopModel.Theta import thetaFromState
     from ..LoopModel.quantities import ring_trip_copies
@@ -1324,7 +1332,8 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
     except (RuntimeError, ValueError) as error:
       reject(state, printRejectionReason, str(error))
       return True
-    if ring_trip_copies(theta, depths) > 1:
+    state["_LoopModelRingCopies"] = ring_trip_copies(theta, depths)
+    if state["_LoopModelRingCopies"] > 1:
       state["SuppressNoLoadLoop"] = True
   return False
 
@@ -3610,7 +3619,7 @@ class Solution(collections.abc.Mapping):
         # paths are validated in their own blocks. Only an explicitly requested
         # SuppressNoLoadLoop is visible here, and HalfPLR is exempted so that
         # asking for it twice is not an error.
-        if state.get("SuppressNoLoadLoop", False) and not state["_HalfPLR"]:
+        if state.get("SuppressNoLoadLoop", False) and not state["HalfPLR"]:
           reject(state, printRejectionReason, "PrefetchAcrossPersistent NLL path requires NoLoadLoop if not using HalfPLR")
         if state["ProblemType"]["Sparse"]:
           reject(state, printRejectionReason, "PrefetchAcrossPersistent NLL path not supported with sparse")
