@@ -1345,18 +1345,16 @@ class ThetaEmitter:
         invariant = {name for name, step in guard_axes if step == 0}
         reload_cycle = self._reload_cycle(descriptor, groups)
         remainder = advance % reload_cycle if advance else 0
-        # Only the INNERMOST broadcast axis may defer: deferring across an outer one moves the
-        # read past the consumers of every inner iteration, so the refill lands after the use it
-        # feeds whenever the read runs less than a full ring ahead.  A broadcast axis OUTER to
-        # one this operand VARIES over is such an axis however deep the nest puts it: the advance
-        # carries into that varying axis, and its consumers all run before the broadcast ends.
+        # Only a broadcast axis INNER TO EVERY axis this operand varies over may defer.  One that
+        # is outer to any of them carries the advance into that varying axis, so deferring to the
+        # end of the broadcast moves the read past consumers that run before the broadcast ends.
         level = {axis.name: index for index, axis in enumerate(self.inner_levels)}
         varies = set(geometry.varying_axes(self.theta, descriptor))
-        first_varying = min((level[name] for name in varies if name in level),
-                            default=len(level))
+        last_varying = max((level[name] for name in varies if name in level),
+                           default=len(level))
         innermost = next(
             (name for name, _step in reversed(guard_axes)
-             if name in invariant and level.get(name, -1) > first_varying),
+             if name in invariant and level.get(name, -1) > last_varying),
             None,
         )
         late_values = {
