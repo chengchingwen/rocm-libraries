@@ -1259,6 +1259,19 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
     reject(state, printRejectionReason, str(error))
     return True
 
+  # HalfPLR says "half a prefetch unit per buffer", which counts buffers against the unit the
+  # OUTERMOST tile axis cuts. An all-inner operand has no axis outside that one, so it reloads
+  # every trip and its ring is `U + P/2` -- a count HalfPLR cannot spell. Say so instead of
+  # writing VgprAlloc = PLR + 1, which is the wrong ring for it.
+  allInner = Order.allInnerOperand(state["WmmaInnerOrder"])
+  if allInner and int(state["HalfPLR"]) & (0x01 if allInner == "A" else 0x02):
+    reject(state, printRejectionReason,
+           "HalfPLR halves %s, but WmmaInnerOrder=%s (%s) leaves %s all-inner, whose ring is "
+           "not PrefetchLocalRead%s + 1; state VgprAlloc%s directly"
+           % (allInner, state["WmmaInnerOrder"], Order.innerWord(state["WmmaInnerOrder"]),
+              allInner, allInner, allInner))
+    return True
+
   # ALL FOUR PER-SIDE DIALS ARE ONE CLASS: `Registers.calculate` returns None off the loop
   # model, so none of them reaches codegen there.  Left accepted, two differently named kernels
   # would carry identical code.

@@ -16,6 +16,21 @@ _OUTER = (None, "M", "N", "K")
 FACTOR_PARAM = {"M": "WmmaFactorM", "N": "WmmaFactorN", "K": "WmmaFactorK"}
 
 
+def innerWord(value) -> str:
+    """The axis word `WmmaInnerOrder` names, or "" when it names none."""
+    index = int(value) - 1
+    return _INNER[index] if 0 <= index < len(_INNER) else ""
+
+
+def allInnerOperand(value) -> str:
+    """The operand with no axis outside the outermost tile axis, or "" when neither is.
+
+    The outermost letter is the axis that stays out, so the operand that does not use it has
+    everything inside: M out leaves B(K,N), N out leaves A(K,M), K out leaves both using it.
+    """
+    return {"M": "B", "N": "A"}.get(innerWord(value)[:1], "")
+
+
 def forcedFactors(kernel) -> dict:
   """`{role: extent}` that TDMSplit PINS, 1 where it leaves the factor free.
 
