@@ -389,22 +389,22 @@ class Block:
 
 
 class ExitBlock(Block):
-    """The program's exit: no body to put an instruction in, and no successor to name.
+    """The program's exit: nothing to run, and no successor to name.
 
-    `phis` stay writable -- a phi is not work, it is this join reconciling its predecessors.
+    `phis` and `body` stay writable, and for the same reason: neither a phi nor a Mark is WORK.
+    A phi is this join reconciling its predecessors; a Mark here is the exit stating what the
+    code past it requires, which is the only way a consumer outside the program can be served.
+    No instruction belongs in it -- there is nowhere for one to run.
     """
 
     def __init__(self):
         self.phase = EXIT
         self.phis = []
+        self.body = []
         self.term = None
         self.role = "all"
         self.block_role = BlockRole()
         self.model_only = False
-
-    @property
-    def body(self):
-        return ()
 
 
 @dataclass(frozen=True)

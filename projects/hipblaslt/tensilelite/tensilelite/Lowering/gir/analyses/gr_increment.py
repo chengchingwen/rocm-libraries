@@ -18,7 +18,7 @@ from ..nodes import (
     reference_origin,
     RelativePhase,
 )
-from ..nodes import copy_unit, Region, PendingMark, EARLIEST
+from ..nodes import copy_unit, Region, PendingMark, EARLIEST, BLOCK_ENTRY, BLOCK_EXIT
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
 from .cfg import BackEdges, successors
@@ -116,7 +116,8 @@ class GrIncrementRegions(Analysis):
 
         A `chunk_pin` Mark is a requirement with no copy behind it: a conditionally-executed
         successor consumes the address, so the advance that serves it must be established here,
-        on the path both arms take.
+        on the path both arms take.  A pin that names NO chunk is not a requirement at all --
+        see `_exit_advances` -- so it is skipped here.
         """
         blk = prog.blocks[lab]
         # LOADS per chunk, which is only the region count while each region is its own movement.
@@ -124,7 +125,8 @@ class GrIncrementRegions(Analysis):
         out = []
         for inst in blk.body:
             if isinstance(inst, Mark) and inst.kind == "chunk_pin":
-                if tuple(inst.at.get("unit") or ()) == tuple(unit):
+                if tuple(inst.at.get("unit") or ()) == tuple(unit) \
+                        and inst.at.get("chunk") is not None:
                     out.append((inst, int(inst.at["chunk"])))
                 continue
             acc = _copy_of(inst, prog)
@@ -189,7 +191,38 @@ class GrIncrementRegions(Analysis):
                                                   "to_chunk": pl.to_value}),
                             Region(pl.block, after=pl.after, before=pl.before,
                                    policy=EARLIEST))
-                for pl in solver.solve(on_conflict)]
+                for pl in solver.solve(on_conflict)] \
+            + self._exit_advances(prog, all_preds, all_succs, reqs, unit)
+
+    @staticmethod
+    def _exit_advances(prog, all_preds, all_succs, reqs, unit):
+        """One advance per edge into a `chunk_pin` that names no chunk.
+
+        It names none because there is none to name: the pinned block is reached in more than one
+        frame -- a skipped loop leaves the address one chunk behind a loop that ran -- and no
+        single number is the right one on both.  What IS true on both is that the consumer past
+        the block reads ONE past whatever arrived, so the pin is a DELTA and gets placed rather
+        than required.  The edge into the block is where that delta is on every path exactly once.
+        """
+        out = []
+        for lab, blk in prog.blocks.items():
+            if not any(isinstance(inst, Mark) and inst.kind == "chunk_pin"
+                       and tuple(inst.at.get("unit") or ()) == tuple(unit)
+                       and inst.at.get("chunk") is None for inst in blk.body):
+                continue
+            for pred in all_preds.get(lab, ()):
+                other = sorted(set(all_succs.get(pred, ())) - {lab})
+                if other:
+                    raise RuntimeError(
+                        f"GrIncrementRegions: {unit!r} is pinned at {lab!r}, but {pred!r} also "
+                        f"reaches {other!r}, so an advance at its exit would also run on a path "
+                        f"that must not have it. Split the edge.")
+                last = reqs.get(pred) or ()
+                out.append(PendingMark(
+                    Mark("gr_increment", {"unit": unit, "chunks": 1}),
+                    Region(pred, after=last[-1][0] if last else BLOCK_ENTRY,
+                           before=BLOCK_EXIT, policy=EARLIEST)))
+        return out
 
 
 def _topo_order_gr(prog, fwd_succs, fwd_preds):
