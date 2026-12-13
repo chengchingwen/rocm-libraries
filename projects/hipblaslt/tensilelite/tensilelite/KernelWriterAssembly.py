@@ -232,7 +232,7 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems, seg_component_fold
 from .Components.LoopModel.Program import (
-    loopModelGirProgram,
+    loopModelGirProgram, tail_peel_lead,
     early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
     peel_entry_label, prefetch_guard_label)
 from .Components.LoopModel.Registers import (
@@ -29352,9 +29352,10 @@ class KernelWriterAssembly(KernelWriter):
     #   (needResetLROffsets or isPersistent(kernel)) in KernelWriter, keeping write/read consistent.
     #   the loop model always rebinds: GIR swaps this pointer and the local-read pointer
     #   independently, so at a coalesced count of 1 the loop leaves them on opposite buffers.
-    #   HalfPLR is the exception: its own tail arm moves the READS to meet these writes.
+    #   The rebind is an ABSOLUTE set to buffer 0 on both sides, so it is idempotent -- a loop
+    #   that already landed there pays a redundant write, never a wrong buffer.
     needLdsReset = (isPersistent(kernel)
-                    or (kernel.get("UseLoopModel", False) and not self.halfPlrOwnsTailAlignment(kernel))
+                    or kernel.get("UseLoopModel", False)
                     or self.states.numReadsIterCoalescedA > 1
                     or self.states.numReadsIterCoalescedB > 1)
     if not kernel["1LDSBuffer"] and needLdsReset:
@@ -29432,14 +29433,11 @@ class KernelWriterAssembly(KernelWriter):
       return mod
     from .Lowering.gir.nodes import BlockRoleKind
     prog = loopModelGirProgram(self, kernel)
-    prologue = next(
-      (
-        block for block in prog.blocks.values()
-        if block.block_role.kind is BlockRoleKind.PROLOGUE
-      ),
-      None,
-    )
-    peel = 0 if prologue is None else int(prologue.block_role.count)
+    # THE LEAD IS PER DESCRIPTOR, not per block: the prologue's step count is one number for the
+    # kernel, and two operands prefetched to different depths -- a halved one, or one whose
+    # members the prologue silences -- do not stand at it. Rewinding by the block count walks the
+    # shallower descriptor back past data the tail still has to read.
+    peel = tail_peel_lead(prog, tc)
     du = int(kernel["DepthU"])
     if peel < 1 or du & (du - 1):
       return mod
@@ -29450,7 +29448,9 @@ class KernelWriterAssembly(KernelWriter):
       block.block_role.kind is BlockRoleKind.DRAIN
       for block in prog.blocks.values()
     )
-    floor = peel - int(drain_steps)
+    # A drain deeper than this descriptor's own lead consumed every chunk it held; the floor is
+    # then zero, not a negative step that would advance the descriptor instead of backing it off.
+    floor = max(0, peel - int(drain_steps))
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
       # T IS THE TRIPS THIS WORKGROUP RAN, which is `OrigLoopCounter` -- the counter the loop was

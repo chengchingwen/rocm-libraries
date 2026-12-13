@@ -87,13 +87,24 @@ def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
         % (ring, cap, per))
 
 
-def half_plr_owns_tail(kernel) -> bool:
-    """HalfPLR's skip block already hands the tail an aligned descriptor.
+def tail_peel_lead(prog, member) -> int:
+    """Chunks THIS descriptor stands advanced by when the steady loop starts.
 
-    The tail arm re-enables the silenced descriptor and swaps the local-read
-    pointer, so a second peel rewind would correct the same buffer twice.
+    The prologue's STEP COUNT is not that number: its last step loads the chunk the steady loop
+    is about to read and does not advance past it, so the lead is what the steady block's first
+    increment moves OFF, and it is per descriptor rather than per kernel. The tail's rewind is a
+    signed step, so a lead taken from the block count walks the descriptor off its own data.
     """
-    return bool(kernel["SuppressNoLoadLoop"] and kernel["_HalfPLR"])
+    from ...Lowering.gir.nodes import BlockRoleKind
+    for block in prog.blocks.values():
+        if block.block_role.kind is not BlockRoleKind.STEADY_COPY:
+            continue
+        for inst in block.body:
+            if (getattr(inst, "kind", None) == "gr_increment"
+                    and member in (inst.at.get("unit") or ())):
+                return max(0, int(inst.at.get("to_chunk", 0) or 0)
+                           - int(inst.at.get("chunks", 0) or 0))
+    return 0
 
 
 def lowerLoopModelProgram(

@@ -74,7 +74,7 @@ from .Components import TDMSplit as _tdm_split
 from .Components.LoopModel.Emit import (
     loopModelDrainIter, loopModelPrologue, loopModelSteadyBlocks, loopModelSteadyIter)
 from .Components.LoopModel.Program import (
-    attachFrameContract, half_plr_owns_tail, early_exit_label)
+    attachFrameContract, early_exit_label)
 from .Components.LoopModel.Registers import loopModelRegBuffers, \
     loopModelRegisterLayout, loopModelValuRegs, operandValuPuVaVg
 from .SolutionStructs import Solution, isPackedIndex
@@ -7819,9 +7819,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
       # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Every
       # descriptor the owners map names: (MXSA,MXSB) is a second one and owes its own chunk.
-      # HalfPLR never over-advances: `graIncrementMask` zeroes the increments over the same
-      # iterations the descriptor is silenced, so there is nothing to rewind.
-      if kernel.get("UseLoopModel", False) and not self.halfPlrOwnsTailAlignment(kernel):
+      # A descriptor the prologue never advanced reads its own lead as 0 and emits nothing, so
+      # the decision is per descriptor rather than a kernel-wide exemption.
+      if kernel.get("UseLoopModel", False):
         _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
         if _tailOwners:
           _skipTailRewind = Label(self.labels.getNameInc("SkipTdmTailUndoPeel"), "")
@@ -8094,10 +8094,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # (no forced buffer 0), unless wider local read needs the offset recomputed.
       # the loop model always resets: it must match the write-side rebind in
       # resetTDMDescriptorForTail, and the token reset that is already unconditional.
-      # HalfPLR's own tail arm already swapped the reads onto the write side's buffer.
+      # Both sides are set to buffer 0 absolutely, so the pair cannot be left disagreeing.
       needResetLROffsets = not kernel["1LDSBuffer"] and (
-          not tdm or tdmTailWasWiderLR
-          or (kernel.get("UseLoopModel", False) and not self.halfPlrOwnsTailAlignment(kernel)))
+          not tdm or tdmTailWasWiderLR or kernel.get("UseLoopModel", False))
       # change local read policy from wider local read to one unit of K at a time
       # DirectToVgpr case, use original wider local read instead of recalculating local read address
       if not (kernel["DirectToVgprA"] or kernel["DirectToVgprB"]):
@@ -13052,10 +13051,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   @abc.abstractmethod
   def closePrefetchGlobalRead2orMore(self, kernel, tensorParametersA, tensorParametersB, idxPgr):
     return ""
-
-  def halfPlrOwnsTailAlignment(self, kernel):
-    """HalfPLR's skip block already aligned the descriptor. See ``half_plr_owns_tail``."""
-    return half_plr_owns_tail(kernel)
 
   ##############################################################################
   # Function End
