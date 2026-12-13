@@ -232,7 +232,7 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems, seg_component_fold
 from .Components.LoopModel.Program import (
-    loopModelGirProgram, tail_peel_lead, tail_unconditional_lead,
+    loopModelGirProgram, tail_peel_lead,
     early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
     peel_entry_label, prefetch_guard_label)
 from .Components.LoopModel.Registers import (
@@ -29419,38 +29419,15 @@ class KernelWriterAssembly(KernelWriter):
     """
     return tdmSetIncsSgpr(kernel, tc)
 
-  def tdmTailUndoZeroTripAdvance(self, kernel: Mapping, tc: str) -> Module:
-    """Back off the peel steps a kernel that never entered the loop DID take.
-
-    Not all of the peel is on that path: the solver may place a step inside the loop's first
-    copy, which a zero-trip kernel skips.  Only the steps outside the loop ran, and leaving
-    them on puts the descriptor past the end of the tensor.
-    """
-    mod = Module("TDM tail: undo the peel the zero-trip path took")
-    if not kernel.get("UseLoopModel", False) or not self.tdmIssuesOwnLoad(kernel, tc):
-      return mod
-    prog = loopModelGirProgram(self, kernel)
-    chunks = tail_unconditional_lead(prog, tc)
-    du = int(kernel["DepthU"])
-    if chunks < 1 or du & (du - 1):
-      return mod
-    inc = self._tdmChunkStrideSgpr(kernel, tc)
-    with self.allocTmpSgpr(1, tag="tdmTailZeroTrip") as t:
-      mod.add(SMulI32(sgpr(t.idx), chunks, sgpr(inc),
-                      f"{chunks} chunk(s) the peel took without the loop -> bytes"))
-      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(t.idx),
-                      "rewind to the chunk the tail wants"))
-      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
-                       src1=0, comment="borrow"))
-    return mod
-
   def tdmTailUndoPeelOverAdvance(self, kernel: Mapping, tc: str) -> Module:
-    """Back the descriptor off chunks advanced by an unconsumed peel.
+    """Back the descriptor off the chunks the peel fetched and the loop never consumed.
 
-    Under StaggerU each advance chooses between the stride and wrap value at
-    runtime, so only the difference between adjacent chunks is known.
+    The lead is per PREFETCH ARM: the peel arm fetches one chunk more than the single-trip arm,
+    which fetches none of its own.  `OrigLoopCounter` is what chose the arm, so it chooses the
+    lead here too.  Under StaggerU each advance picks between stride and wrap at runtime, so only
+    the difference between adjacent chunks is known.
     """
-    mod = Module("TDM tail: undo the peel's unconsumed advance")
+    mod = Module("TDM tail: undo the peel's unconsumed fetch")
     if not kernel.get("UseLoopModel", False):
       return mod
     # Under wave separation B rides A's descriptor, so only the owner rewinds.
@@ -29458,32 +29435,34 @@ class KernelWriterAssembly(KernelWriter):
       return mod
     from .Lowering.gir.nodes import BlockRoleKind
     prog = loopModelGirProgram(self, kernel)
-    peel = tail_peel_lead(prog, tc)
+    peelLead, skipLead = tail_peel_lead(prog, tc)
     du = int(kernel["DepthU"])
-    if peel < 1 or du & (du - 1):
+    if peelLead < 1 or du & (du - 1):
       return mod
-    # The loop runs `T - drain` trips and the prologue advanced `M`, so the descriptor sits
-    # `M - drain` chunks past T whenever the drain does not absorb the whole lead -- which is the
-    # whole lead when the no-load loop is suppressed. `M - T` still covers a loop cut short.
     drain_steps = sum(
       block.block_role.kind is BlockRoleKind.DRAIN
       for block in prog.blocks.values()
     )
-    floor = peel - int(drain_steps)
+    floor = peelLead - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
-    with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
-      # T IS THE TRIPS THIS WORKGROUP RAN, which is `OrigLoopCounter` -- the counter the loop was
-      # entered with, already divided by GlobalSplitU and already carrying the remainder WGs' +1.
-      # `SizeL / DepthU` is the WHOLE summation's trip count, so under GSU it overstates T by the
-      # split factor and the rewind clamps itself away on exactly the short halves that need it.
-      # The guard above reads the same register, so the two cannot disagree about which trip
-      # count decides this.
-      mod.add(SSubI32(sgpr(t.idx), peel, sgpr("OrigLoopCounter"), f"M({peel}) - T"))
-      mod.add(SMaxI32(sgpr(t.idx), sgpr(t.idx), floor,
-                      "0 when the loop ran its full peel" if not floor
+    with self.allocTmpSgpr(2, tag="tdmTailUndoPeel") as t:
+      lead, tmp = t.idx, t.idx + 1
+      # T IS THE TRIPS THIS WORKGROUP RAN -- `OrigLoopCounter`, already divided by GlobalSplitU
+      # and already carrying the remainder WGs' +1. `SizeL / DepthU` is the whole summation and
+      # overstates it under GSU.
+      if skipLead != peelLead:
+        mod.add(SCmpLeU32(src0=sgpr("OrigLoopCounter"), src1=1,
+                          comment="did the single-trip prefetch arm run?"))
+        mod.add(SCSelectB32(sgpr(lead), skipLead, peelLead,
+                            f"lead is {skipLead} on that arm, {peelLead} on the peel"))
+      else:
+        mod.add(SMovB32(sgpr(lead), peelLead, f"both arms fetch {peelLead} chunk(s) ahead"))
+      mod.add(SSubI32(sgpr(tmp), sgpr(lead), sgpr("OrigLoopCounter"), "lead - T"))
+      mod.add(SMaxI32(sgpr(tmp), sgpr(tmp), floor,
+                      "0 when the loop consumed the whole lead" if not floor
                       else f"at least the {floor} chunk(s) no drain consumed"))
-      mod.add(SMulI32(sgpr(t.idx), sgpr(t.idx), sgpr(inc), "chunks -> bytes"))
-      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(t.idx),
+      mod.add(SMulI32(sgpr(tmp), sgpr(tmp), sgpr(inc), "chunks -> bytes"))
+      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(tmp),
                       "rewind to the chunk the tail actually wants"))
       mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
                        src1=0, comment="borrow"))

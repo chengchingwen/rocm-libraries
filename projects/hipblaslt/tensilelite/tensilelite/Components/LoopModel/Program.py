@@ -87,47 +87,45 @@ def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
         % (ring, cap, per))
 
 
-def tail_peel_lead(prog, _member) -> int:
-    """Chunks the peel left in flight when the steady loop starts.
+def _loaded_chunks(prog, member, labels) -> set:
+    """The chunks `member` LOADS in these blocks, by the chunk each load names."""
+    from ...Lowering.gir.nodes import AbsolutePhase, copy_unit
+    out = set()
+    for label in labels:
+        for inst in prog.blocks[label].body:
+            unit, refs = copy_unit(inst)
+            if unit is None or member not in tuple(unit):
+                continue
+            phase = getattr(refs[0], "phase", None)
+            if isinstance(phase, AbsolutePhase):
+                out.add(int(phase.value))
+    return out
 
-    The prologue's STEP COUNT is that number WHEN THE LOOP RUNS: each step loads one chunk ahead
-    and none is consumed before the loop. It holds however the solver spreads those steps, because
-    a step it moves into the loop's first copy still runs exactly once on the way in.  What it does
-    NOT survive is the loop not running at all -- see `tail_unconditional_lead`.
+
+def tail_peel_lead(prog, member) -> int:
+    """Chunks the peel left in flight on each prefetch arm: `(peel, skip)`.
+
+    COUNT THE LOADS.  A chunk is in flight because it was FETCHED and not yet consumed, and
+    nothing consumes before the loop, so the count of distinct chunks the peel loads is the
+    lead.  The prologue's step count and the number of `gr_increment`s are different quantities
+    that happen to coincide on a symmetric kernel: here the prologue loads chunk 0 and steps to
+    1 while `prefetch_peel` loads chunk 1 and steps nowhere, so the steps say one and the loads
+    say two.  Spending either in the other's place is a chunk off, which the tail reads as data
+    one chunk early or one chunk past the tensor.
+
+    The arms differ because `prefetch_skip` -- the single-trip arm -- loads nothing, so only the
+    prologue's chunk is in flight there.  One number for both over-rewinds whichever arm is
+    shorter.
     """
     from ...Lowering.gir.nodes import BlockRoleKind
-    prologue = next(
-        (block for block in prog.blocks.values()
-         if block.block_role.kind is BlockRoleKind.PROLOGUE),
-        None,
-    )
-    return 0 if prologue is None else int(prologue.block_role.count)
-
-
-def tail_unconditional_lead(prog, member) -> int:
-    """Chunks in flight when the loop body never ran.
-
-    The peel's steps are not all on the path a zero-trip kernel takes: the solver may place one
-    inside the loop's first copy, which a kernel that skips the loop never executes.  Only the
-    steps OUTSIDE the loop happened, so only those are owed back -- the scaffold used to assume
-    none had, and left the descriptor past the end of the tensor.
-    """
-    from ...Lowering.gir.nodes import BlockRoleKind, EXIT, Mark
-    from ...Lowering.gir.analyses.gr_increment import GrIncrementRegions
-
-    unit = next((u for u in GrIncrementRegions._units(prog, list(prog.blocks))
-                 if member in tuple(u)), None)
-    inLoop = (BlockRoleKind.STEADY_COPY, BlockRoleKind.DRAIN)
-    lead = 0
+    byRole = {}
     for label, block in prog.blocks.items():
-        if label == EXIT or block.block_role.kind in inLoop:
-            continue
-        for inst in block.body:
-            if not isinstance(inst, Mark) or inst.kind != "gr_increment":
-                continue
-            if unit is None or tuple(inst.at.get("unit") or ()) == tuple(unit):
-                lead += 1
-    return lead
+        byRole.setdefault(block.block_role.kind, []).append(label)
+    base = byRole.get(BlockRoleKind.PROLOGUE, [])
+    peel = base + byRole.get(BlockRoleKind.PREFETCH_PEEL, [])
+    skip = base + byRole.get(BlockRoleKind.PREFETCH_SKIP, [])
+    return (len(_loaded_chunks(prog, member, peel)),
+            len(_loaded_chunks(prog, member, skip)))
 
 
 def lowerLoopModelProgram(
