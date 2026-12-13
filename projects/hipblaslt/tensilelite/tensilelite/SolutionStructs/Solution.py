@@ -1339,6 +1339,39 @@ def setPerOperandUnderLoopModel(state, name, value) -> None:
       state[name + side] = value
 
 
+def halfPlrRingCutByTheOtherOperand(state, printRejectionReason) -> bool:
+  """Reject HalfPLR when the halved operand walks entirely inside the other operand's axis.
+
+  HalfPLR spells the ring `VgprAlloc = PrefetchLocalRead + 1`: the ring of an operand whose
+  OWN outermost axis cuts the prefetch unit. When every axis this operand varies over is inner
+  to an axis only the other operand varies over, that foreign axis is what rotates the buffer,
+  and the ring it needs is not PLR + 1 -- so the count has to be stated rather than spelled.
+  """
+  # `_HalfPLR` is the LEGACY request and is 0 under the loop model; the dial is `HalfPLR`,
+  # which `halfPlrLoopModelDials` has already finalized by here.
+  half = int(state.get("HalfPLR", 0) or 0)
+  if not half or not state.get("LoopOrder"):
+    return False
+  walked = Order.axes(state)["axes"]
+  for side, bit, own, other in (("A", 0x1, "M", "N"), ("B", 0x2, "N", "M")):
+    if not half & bit:
+      continue
+    mine = [index for index, (name, extent) in enumerate(walked)
+            if name[0] in (own, "K") and extent > 1]
+    theirs = [index for index, (name, extent) in enumerate(walked)
+              if name[0] == other and extent > 1]
+    if mine and theirs and min(theirs) < min(mine):
+      reject(state, printRejectionReason,
+             "HalfPLR halves %s, but LoopOrder=%s walks %s outside every axis %s varies over "
+             "(%s), so %s rotates %s's buffer and its ring is not PrefetchLocalRead%s + 1; "
+             "drop HalfPLR for %s and state VgprGroup%s with the VgprAlloc%s this ring needs"
+             % (side, state["LoopOrder"], walked[min(theirs)][0], side,
+                ".".join(walked[index][0] for index in mine),
+                walked[min(theirs)][0], side, side, side, side, side))
+      return True
+  return False
+
+
 def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   """Apply Registers once LoopIters is known, then restore the scalar prefetch.
 
@@ -1356,6 +1389,10 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   try:
     # LoopIters is known only here, so this is also where WmmaFactorK is checked to
     # divide it -- Order.axes factors every axis and raises ValueError when one does not.
+    # It is also the first point where both LoopOrder and LoopIters exist, so the walk the
+    # HalfPLR ring is spelled against can finally be read.
+    if halfPlrRingCutByTheOtherOperand(state, printRejectionReason):
+      return True
     Solution.assignLoopModelRegisters(state, Registers.calculate(state))
   except (RuntimeError, ValueError) as error:
     reject(state, printRejectionReason, str(error))
