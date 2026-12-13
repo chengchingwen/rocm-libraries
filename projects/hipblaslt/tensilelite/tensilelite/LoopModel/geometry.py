@@ -901,7 +901,13 @@ def vgpr_group(theta, operand) -> int:
 
     Not a group count and not a region count: it divides the current prefetch unit after structural
     TDMSplit factors have already been removed from that unit.
+
+    A COMPANION DOES NOT CARRY VG.  Its slot comes from the tile coverage of the parent tile it
+    rides, which already spans at least as many tiles as the parent, so it never needs more
+    rotation than the parent -- dividing it again would state a slot no read can fill.
     """
+    if str(operand.name) in _COMPANIONS:
+        return 1
     return max(1, int(getattr(operand.fragment, "vgpr_group", 1) or 1))
 
 
