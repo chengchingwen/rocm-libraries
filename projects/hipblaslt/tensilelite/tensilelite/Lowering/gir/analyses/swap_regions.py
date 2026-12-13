@@ -21,7 +21,6 @@ from ..nodes import (
     read_pointer_unit,
     Region,
     PendingMark,
-    pin_steps,
     EARLIEST,
     MIDPOINT,
 )
@@ -218,8 +217,7 @@ class SwapRegions(Analysis):
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs,
                                       lambda a, b: _edge_delta(prog, a, b, unit),
-                                      prog.entry, ENTRY_GENERATION, modulus=ring,
-                                      pins=pin_steps(prog, "buffer_pin", unit, hop=hop))
+                                      prog.entry, ENTRY_GENERATION, modulus=ring)
         # The Mark names the pointer the way its hop names pointers: a read swap belongs to an
         # operand (`operand`), a copy swap to the Phi movement (`unit`, a member tuple).  Carrying
         key = "operand" if hop == "ds_load" else "unit"

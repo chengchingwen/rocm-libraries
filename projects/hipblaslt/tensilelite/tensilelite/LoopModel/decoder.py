@@ -118,11 +118,13 @@ class ThetaTargetProfile:
     def exit_hands_off_to_tail(self) -> bool:
         """Whether a consumer PAST the modelled region reads the next chunk.
 
-        A tail loop is that consumer.  SuppressNoLoadLoop keeps the last trip's past-K load
-        inside the loop, which has already moved onto the tail's chunk, so there the exit
-        owes nothing and the two facts have to be read together.
+        A tail loop is that consumer, so a tail loop is the whole condition.  SuppressNoLoadLoop
+        used to switch this off, on the reading that the last trip's past-K load stays inside the
+        loop and has already moved onto the tail's chunk -- true only WHEN THE LOOP RAN.  The exit
+        is reached both ways, so excluding SNLL left the tail with no stated requirement at all and
+        handed the job to a static scaffold constant instead.
         """
-        return bool(self.theta.tail_loop and not self.theta.suppress_no_load_loop)
+        return bool(self.theta.tail_loop)
 
     def register_refill_in_place(self, operand: str) -> bool:
         """Whether the finalized read schedule reuses its physical register slot."""

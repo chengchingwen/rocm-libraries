@@ -87,23 +87,41 @@ def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
         % (ring, cap, per))
 
 
-def tail_peel_lead(prog, _member) -> int:
-    """Chunks the peel left in flight when the steady loop starts.
+def tail_exit_owed(prog, member) -> tuple:
+    """Chunks the tail owes this descriptor, per steady copy the loop may leave from.
 
-    The prologue's STEP COUNT is that number: each step loads one chunk ahead and none of them
-    is consumed before the loop runs.  Three other readings were measured against it and none
-    reduces to it on a symmetric kernel -- the descriptor's position at steady entry is one
-    short, and the descriptor's own load count is unrelated (4 where the count is 2) -- so this
-    is NOT per descriptor today.  A kernel whose two operands prefetch to different depths needs
-    a per-descriptor count, which is still underived; do not substitute a guess for it.
+    Read off the placements rather than off block shape: the copy's last access names the chunk
+    it consumed, its last `gr_increment` names where it leaves the pointer, and the pin names how
+    far past the consumed chunk the consumer reads.  A copy whose advance the solver put at its
+    exit already carries it and owes nothing; one whose rotation rides the back edge instead owes
+    the step -- the exit path never takes that edge.
     """
-    from ...Lowering.gir.nodes import BlockRoleKind
-    prologue = next(
-        (block for block in prog.blocks.values()
-         if block.block_role.kind is BlockRoleKind.PROLOGUE),
-        None,
-    )
-    return 0 if prologue is None else int(prologue.block_role.count)
+    from ...Lowering.gir.nodes import (
+        EXIT, BlockRoleKind, Mark, blocks_for_role, pin_steps)
+    from ...Lowering.gir.analyses.gr_increment import GrIncrementRegions
+
+    unit = next((u for u in GrIncrementRegions._units(prog, list(prog.blocks))
+                 if member in tuple(u)), None)
+    if unit is None:
+        return ()
+    step = pin_steps(prog, "chunk_pin", unit).get(EXIT, 0)
+    owed, npeel = [], 0
+    for block in blocks_for_role(prog, BlockRoleKind.STEADY_COPY):
+        reqs, npeel = GrIncrementRegions._reqs(prog, block.label, unit, npeel)
+        if not reqs:
+            return ()
+        consumed = reqs[-1][1]
+        # No advance after the last access means the copy leaves the pointer where it read: its
+        # rotation rides the back edge, which the exit path never takes.
+        leaves, seen_last = consumed, False
+        for inst in block.body:
+            if inst is reqs[-1][0]:
+                seen_last = True
+            elif (seen_last and isinstance(inst, Mark) and inst.kind == "gr_increment"
+                    and tuple(inst.at.get("unit") or ()) == tuple(unit)):
+                leaves = int(inst.at["to_chunk"])
+        owed.append(consumed + step - leaves)
+    return tuple(owed)
 
 
 def lowerLoopModelProgram(

@@ -68,24 +68,28 @@ class TestTailWaveKOffset:
             assert_assembles(source, name)
 
 
-class TestTailPeelRewindTripCount:
-    """`M - T` must use the trips THIS workgroup ran, not the whole summation's.
+class TestTailExitOwedChunks:
+    """What the tail is owed is GIR's, and no trip count decides it.
 
-    `OrigLoopCounter` is the loop counter the unrolled loop was entered with: already divided by
-    GlobalSplitU and already carrying the remainder workgroups' +1. `SizeL / DepthU` is the whole
-    summation, so at GSU=2 it overstates T by the split factor and `max(M - T, floor)` clamps the
-    rewind away on exactly the halves that ran short and need it.
+    `tail_exit_owed` reads it off the placements per steady copy, and the scaffold emits it on
+    that copy's exit edge, where which copy ran is still known. The old form spent `max(M - T,
+    floor)` with `M` taken from the prologue block's shape, which agreed with the placement only
+    while the advance sat in the unconditional PGR2 join; once the solver moved it, the constant
+    stayed put and the tail read the wrong chunk.
     """
 
-    def test_rewind_reads_the_loop_counter(self, peel_gsu_kernels):
-        rewound = [s for _, s, _ in peel_gsu_kernels if "- T" in s]
-        assert rewound, "no kernel in this config emits the peel rewind"
-        for source in rewound:
-            lines = [line for line in source.splitlines() if "- T" in line]
-            assert lines
-            for line in lines:
-                assert "sgprOrigLoopCounter" in line, line
-                assert "sgprSizeL" not in line, line
+    def test_the_exit_owes_a_static_chunk_count(self, peel_gsu_kernels):
+        owed = [s for _, s, _ in peel_gsu_kernels if "owes -> bytes" in s]
+        assert owed, "no kernel in this config emits the exit's owed chunks"
+        for source in owed:
+            for line in source.splitlines():
+                if "owes -> bytes" in line:
+                    assert "sgprOrigLoopCounter" not in line, line
+                    assert "sgprSizeL" not in line, line
+
+    def test_no_kernel_still_spends_the_prologue_block_count(self, peel_gsu_kernels):
+        for name, source, _error in peel_gsu_kernels:
+            assert " - T" not in source, name
 
     def test_kernels_assemble(self, peel_gsu_kernels):
         for name, source, _error in peel_gsu_kernels:

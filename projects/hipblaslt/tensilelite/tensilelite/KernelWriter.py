@@ -7817,24 +7817,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       moduleMacroDTLLWVgpr, vgprLW = self.tailLoopAllocDTLLWVgpr(kernel)
       module.add(moduleMacroDTLLWVgpr)
 
-      # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Every
-      # descriptor the owners map names: (MXSA,MXSB) is a second one and owes its own chunk.
-      # A descriptor the prologue never advanced reads its own lead as 0 and emits nothing, so
-      # the decision is per descriptor rather than a kernel-wide exemption.
-      if kernel.get("UseLoopModel", False):
-        _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
-        if _tailOwners:
-          _skipTailRewind = Label(self.labels.getNameInc("SkipTdmTailUndoPeel"), "")
-          module.add(SCmpEQU32(
-              src0=sgpr("OrigLoopCounter"), src1=0,
-              comment="skip peel rewind when the main loop never ran"))
-          module.add(SCBranchSCC1(
-              labelName=_skipTailRewind.getLabelName(),
-              comment="K < DepthU: peel issued no descriptor advance"))
-          for _tcTail in _tailOwners:
-            module.add(self.tdmTailUndoPeelOverAdvance(kernel, _tcTail))
-          module.add(_skipTailRewind)
-
       is_wmma_v3 = self.states.asmCaps.get("HasWMMA_V3", False)
       if not is_wmma_v3:
         module.add(self.calculateLoopNumIter(kernel, tensorParametersA, tensorParametersB, -1))

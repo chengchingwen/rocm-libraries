@@ -232,7 +232,7 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems, seg_component_fold
 from .Components.LoopModel.Program import (
-    loopModelGirProgram, tail_peel_lead,
+    loopModelGirProgram, tail_exit_owed,
     early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
     peel_entry_label, prefetch_guard_label)
 from .Components.LoopModel.Registers import (
@@ -12145,13 +12145,28 @@ class KernelWriterAssembly(KernelWriter):
       # in this case, odd or/and even code is generated and use odd/even exit to avoid skipping odd/even code
       # (end label is generated after odd/even code)
       jumpLabel = loopLabelEndOddExit if oddLabel else loopLabelEndEvenExit
+    _owedCopy = loopCopy if (not tailLoop and loopIdx == self.states.unrollIdx) else -1
     if not finalLoop:
       if jumpNeeded:
-        # just an exit check, else fall through to the next loop copy
-        module.add(SCBranchSCC1(labelName=jumpLabel.getLabelName(), comment="exit Loop%s"%loopChar ))
+        # One branch has no site only its taken side runs, so a copy that owes chunks on its early
+        # exit gets the arm inverted: stay-in-loop jumps over, and the exit pays on its way out.
+        _owed = self.tdmExitOwedAdvance(kernel, _owedCopy) if _owedCopy >= 0 else Module()
+        if _owed.count():
+          _stay = Label(self.labels.getNameInc("TdmExitOwed%s"%loopChar), "")
+          module.add(SCBranchSCC0(labelName=_stay.getLabelName(),
+                                  comment="stay in Loop%s"%loopChar))
+          module.add(_owed)
+          module.add(SBranch(labelName=jumpLabel.getLabelName(), comment="exit Loop%s"%loopChar))
+          module.add(_stay)
+        else:
+          # just an exit check, else fall through to the next loop copy
+          module.add(SCBranchSCC1(labelName=jumpLabel.getLabelName(), comment="exit Loop%s"%loopChar ))
     else: #finalLoop:
       if jumpNeeded and not rapNoBackEdge:
         module.add(finalJump(labelName=loopLabelBegin.getLabelName(), comment="restart Loop%s"%(loopChar)))
+      # Past the back edge only the exit path runs, so this copy's owed chunks go here.
+      if _owedCopy >= 0:
+        module.add(self.tdmExitOwedAdvance(kernel, _owedCopy))
 
       if not tailLoop and loopIdx == self.states.unrollIdx:
         oddIterPreCode = Module()
@@ -29419,49 +29434,37 @@ class KernelWriterAssembly(KernelWriter):
     """
     return tdmSetIncsSgpr(kernel, tc)
 
-  def tdmTailUndoPeelOverAdvance(self, kernel: Mapping, tc: str) -> Module:
-    """Back the descriptor off chunks advanced by an unconsumed peel.
+  def tdmExitOwedAdvance(self, kernel: Mapping, loopCopy: int) -> Module:
+    """What this steady copy still owes the consumer past the loop, on ITS exit edge.
 
-    Under StaggerU each advance chooses between the stride and wrap value at
-    runtime, so only the difference between adjacent chunks is known.
+    `tail_exit_owed` states it per copy because each copy leaves the pointer in its own place: a
+    copy whose advance the solver put at its exit already carries the step, a copy whose rotation
+    rides the back edge does not.  The exits converge at the loop end, so the chunks have to go
+    on the edge, where which copy ran is still known.
     """
-    mod = Module("TDM tail: undo the peel's unconsumed advance")
+    mod = Module("TDM exit: the chunk this copy owes the tail")
     if not kernel.get("UseLoopModel", False):
       return mod
-    # Under wave separation B rides A's descriptor, so only the owner rewinds.
-    if not self.tdmIssuesOwnLoad(kernel, tc):
-      return mod
-    from .Lowering.gir.nodes import BlockRoleKind
-    prog = loopModelGirProgram(self, kernel)
-    peel = tail_peel_lead(prog, tc)
     du = int(kernel["DepthU"])
-    if peel < 1 or du & (du - 1):
+    if du & (du - 1):
       return mod
-    # The loop runs `T - drain` trips and the prologue advanced `M`, so the descriptor sits
-    # `M - drain` chunks past T whenever the drain does not absorb the whole lead -- which is the
-    # whole lead when the no-load loop is suppressed. `M - T` still covers a loop cut short.
-    drain_steps = sum(
-      block.block_role.kind is BlockRoleKind.DRAIN
-      for block in prog.blocks.values()
-    )
-    floor = peel - int(drain_steps)
-    inc = self._tdmChunkStrideSgpr(kernel, tc)
-    with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
-      # T IS THE TRIPS THIS WORKGROUP RAN, which is `OrigLoopCounter` -- the counter the loop was
-      # entered with, already divided by GlobalSplitU and already carrying the remainder WGs' +1.
-      # `SizeL / DepthU` is the WHOLE summation's trip count, so under GSU it overstates T by the
-      # split factor and the rewind clamps itself away on exactly the short halves that need it.
-      # The guard above reads the same register, so the two cannot disagree about which trip
-      # count decides this.
-      mod.add(SSubI32(sgpr(t.idx), peel, sgpr("OrigLoopCounter"), f"M({peel}) - T"))
-      mod.add(SMaxI32(sgpr(t.idx), sgpr(t.idx), floor,
-                      "0 when the loop ran its full peel" if not floor
-                      else f"at least the {floor} chunk(s) no drain consumed"))
-      mod.add(SMulI32(sgpr(t.idx), sgpr(t.idx), sgpr(inc), "chunks -> bytes"))
-      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(t.idx),
-                      "rewind to the chunk the tail actually wants"))
-      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
-                       src1=0, comment="borrow"))
+    prog = loopModelGirProgram(self, kernel)
+    for tc in self.tdmDescriptorOwners(kernel):
+      if not self.tdmIssuesOwnLoad(kernel, tc):
+        continue                       # wave separation: B rides A's descriptor
+      owed = tail_exit_owed(prog, tc)
+      if not owed or not 0 <= int(loopCopy) < len(owed) or not owed[int(loopCopy)]:
+        continue
+      chunks = int(owed[int(loopCopy)])
+      inc = self._tdmChunkStrideSgpr(kernel, tc)
+      # One 64-bit add: an s_add_u32/s_addc_u32 pair only carries while it stays adjacent, and
+      # the scheduler interleaves the operands' sequences here.
+      with self.allocTmpSgpr(2, alignment=2, tag="tdmExitOwed") as t:
+        mod.add(SMulI32(sgpr(t.idx), chunks, sgpr(inc),
+                        f"{chunks} chunk(s) copy {loopCopy} owes -> bytes"))
+        mod.add(SMovB32(sgpr(t.idx + 1), 0, "high half"))
+        mod.add(SAddU64(sgpr(f"tdm{tc}Group0+2", 2), sgpr(f"tdm{tc}Group0+2", 2),
+                        sgpr(t.idx, 2), "advance to the chunk the tail reads"))
     return mod
 
   def tdmSetTailRegionDim(self, kernel: Mapping, tP: Mapping, region: int) -> Module:
