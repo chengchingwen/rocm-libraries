@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from ..cfg_edit import CfgEdit
 from ..nodes import (AbsolutePhase, BlockRole, BlockRoleKind, Bound, Mark, Move,
-                     Pred, copy_unit, descriptor_unit, first_shared_ref, read_operand)
+                     Pred, copy_unit, first_shared_ref, read_operand)
 from .base import Pass
 from .early_exit import _drain_chain
 from .fold_short_path import folded
@@ -101,13 +101,12 @@ class SplitPrefetchGuardPass(Pass):
         keep = {id(i) for i in guarded}
         head, rest = entry.body[:first], [i for i in entry.body[first:] if id(i) not in keep]
 
-        # The guarded loads name the CHUNK each arm fetches; a chunk_pin repeating it says the
-        # skipped arm holds the generation it skipped, and every advance then rides on both arms.
-        # The ROTATING POINTER has no such witness -- a copy carries no generation requirement --
-        # so the peel still states its own, at the join the two arms must agree on.
-        descs = list(dict.fromkeys(descriptor_unit(prog, copy_unit(i)[0]) for i in guarded))
-        bufpins = [Mark("buffer_pin", {"hop": "tensor_load", "unit": d, "gen": gen}) for d in descs]
-        rest = list(bufpins) + rest
+        # THE ARMS DO NOT CONVERGE.  Pinning both to `gen` -- the chunk before the branch, the
+        # buffer at the join -- says the skipped arm holds the generation it just skipped, so
+        # every advance and every rotation placed afterwards rides on both arms and the short
+        # trip reaches the tail one step past what it read.  The guarded copies already witness
+        # the generation they fetch, on the chunk AND on the pointer, so the pins only repeated
+        # it untruthfully; what the two arms leave is the solver's to read off the copies.
 
         # Taken == the short trip, which skips the generation -- the sense TensileLite's ladder uses.
         pred = Pred("T", "==", Bound(const=gen), _SCAFFOLD_LABEL["prefetch_guard"])

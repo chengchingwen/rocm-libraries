@@ -113,6 +113,7 @@ class ValuePlacementSolver:
         self._block_of = block_of or (lambda node: node)
         self._pins = {node: int(step) for node, step in (pins or {}).items()
                       if node in accesses and int(step)}
+        self._memo = {}
         self._head = {}
         for node in sorted(accesses, key=repr):
             self._head.setdefault(self._block_of(node), node)
@@ -141,6 +142,17 @@ class ValuePlacementSolver:
         return value if step is None else self._norm(value + step)
 
     def _walk(self, steps):
+        """Memoized `_walk_paths`: the walk is a function of the sites alone, and the search asks
+        for the same sites many times over -- once per candidate it scores, again when it takes
+        one."""
+        key = frozenset(steps.items())
+        hit = self._memo.get(key)
+        if hit is None:
+            hit = self._walk_paths(steps)
+            self._memo[key] = hit
+        return hit
+
+    def _walk_paths(self, steps):
         """Carry the value along every path from the entry.
 
         Returns `(wrong, order, crossed)`.  `wrong[(node, index)]` is every value that access
@@ -154,17 +166,23 @@ class ValuePlacementSolver:
         pinned node owe different amounts when they produced different amounts, and a marker
         standing where both cross cannot settle both.
         """
-        work = [((self._entry,), self._norm(self._entry_value), None, None)]
-        wrong, order, crossed = {}, [], {}
+        work = [((self._entry,), self._norm(self._entry_value), None, None,
+                 {self._block_of(self._entry): 1})]
+        wrong, order, crossed, logged = {}, [], {}, set()
         while work:
-            chain, value, produced, trips = work.pop()
+            chain, value, produced, trips, seen_blocks = work.pop()
             node = chain[-1]
             value = self._step(steps, node, 0, value, crossed)
             for index, req in enumerate(self._reqs(node)):
                 if value != req:
+                    # ONE ENTRY PER PATH, not per value.  Two arms can reach the same access with
+                    # the same wrong value, and each is fixed by a site on ITS OWN arm.  Keeping
+                    # only the first chain hides the other arm's sites from `_candidates`, so the
+                    # placement that arm needs is never offered and the search exhausts.
                     key = (node, index)
-                    if value not in wrong.setdefault(key, set()):
-                        wrong[key].add(value)
+                    wrong.setdefault(key, set()).add(value)
+                    if (key, value, chain) not in logged:
+                        logged.add((key, value, chain))
                         order.append((key, chain, index))
                     value = req
                 produced = req
@@ -174,17 +192,17 @@ class ValuePlacementSolver:
                 want = self._norm(produced + pin)
                 if value != want:
                     key = (node, len(self._reqs(node)))
-                    if value not in wrong.setdefault(key, set()):
-                        wrong[key].add(value)
+                    wrong.setdefault(key, set()).add(value)
+                    if (key, value, chain) not in logged:
+                        logged.add((key, value, chain))
                         order.append((key, chain, key[1]))
                     value = want
-            # RE-ENTERING A BLOCK ENDS THE PATH.  A loop body always holds the consumer that
-            # fixes what the next trip is entered with, so a second trip reads what the first
-            # one did and tells the walk nothing new.  Stopping there is what makes the paths
-            # finite -- no frame to compare, no cap on how far a value may drift.
-            visited = {self._block_of(n) for n in chain}
+            # A BLOCK MAY BE RE-ENTERED ONCE.  The second trip is what tells a marker that fires
+            # once per trip from one that fires once -- cut the path at the first re-entry and the
+            # loop-carried def is lost, so the body rotates nothing.  A third trip repeats what
+            # the second already showed, so twice is both enough and finite.
             for succ in self._succs.get(node, ()):
-                if succ not in self._acc or self._block_of(succ) in visited:
+                if succ not in self._acc or seen_blocks.get(self._block_of(succ), 0) >= 1:
                     continue
                 ahead = trips
                 if self._trips is not None:
@@ -193,7 +211,9 @@ class ValuePlacementSolver:
                         ahead = admits if trips is None else (trips & admits)
                         if not ahead:
                             continue      # no trip count takes this edge after this path
-                work.append((chain + (succ,), self._fwd(value, node, succ), produced, ahead))
+                nxt = dict(seen_blocks)
+                nxt[self._block_of(succ)] = nxt.get(self._block_of(succ), 0) + 1
+                work.append((chain + (succ,), self._fwd(value, node, succ), produced, ahead, nxt))
         return wrong, order, crossed
 
     def _want(self, node, index):
@@ -221,14 +241,15 @@ class ValuePlacementSolver:
 
     @staticmethod
     def _settles(before, after, key):
-        """Keep a candidate when it CHANGES what the program leaves wrong.
+        """Keep a candidate that CHANGES what the program leaves wrong.
 
-        NOTHING ELSE IS A REASON TO DROP ONE.  A marker that settles the access it was placed for
-        necessarily moves what the accesses behind it see, and a marker on the way to settling it
-        can leave that access wrong with a DIFFERENT value -- real progress the old subset test
-        read as none.  Both rules kept only the trials that needed no further work, which is why
-        a placeable program reported as unplaceable.  Which trials lead anywhere is the SEARCH's
-        question; `_search` answers it by backtracking, and the frame memo keeps it bounded.
+        NOTHING ELSE IS A REASON TO DROP ONE.  Settling one access moves what the ones behind it
+        see, so a rule admitting only harmless trials admits only the ones needing no further
+        work; and on a two-generation ring a target reached by two predecessors can never have
+        its wrong set emptied by a single marker, so a subset test refuses every trial there and
+        a placeable program reports as unplaceable.  Which trials lead anywhere is the SEARCH's
+        question -- `_search` backtracks over both the site and which access to settle, and the
+        site memo is what keeps that finite.
         """
         return after != before
 
@@ -249,7 +270,13 @@ class ValuePlacementSolver:
         already stands where its consumer reads, asks for nothing.
         """
         stuck = []
-        found = self._search({}, set(), stuck, 0)
+        _sn = set()
+        found = self._search({}, _sn, stuck, 0)
+        import os as _o
+        if _o.environ.get('VPC') and found is None:
+            with open(_o.environ['VPC'],'a') as _f:
+                _f.write('EXHAUST states=%d stuck=%d mod=%r pins=%d acc=%d\n' % (
+                    len(_sn), len(stuck), self._mod, len(self._pins), len(self._acc)))
         if found is None:
             if not stuck:
                 wrong, order, _crossed = self._walk({})
@@ -267,15 +294,22 @@ class ValuePlacementSolver:
         return self._emit(found)
 
     def _pin_want(self, node, index, chain):
-        """What this access requires: its own value, or for a pin, one past this path's last."""
+        """What this access requires, read off THIS path -- never a number of its own.
+
+        A plain access states its value.  A pin states a STEP, so what it requires is whatever
+        this path last produced, that much further on; a path that produced nothing is a path
+        the pin asks nothing of, and saying "zero" there would invent the producer it lacks.
+        """
         want = self._want(node, index)
         if want is not None:
             return want
-        produced = 0
+        produced = None
         for walked in chain:
             reqs = self._reqs(walked)
             if reqs:
                 produced = reqs[-1]
+        if produced is None:
+            return None
         return self._norm(produced + self._pins.get(node, 0))
 
     def _candidates(self, steps, wrong, target):
@@ -286,6 +320,8 @@ class ValuePlacementSolver:
         """
         (node, index), chain, _idx = target
         want = self._pin_want(node, index, chain)
+        if want is None:
+            return []                      # a pin with no producer on this path asks nothing
         out = []
         for rank, site in enumerate(self._path_sites(chain, index)):
             for got in sorted(wrong[(node, index)]):
