@@ -29433,10 +29433,6 @@ class KernelWriterAssembly(KernelWriter):
       return mod
     from .Lowering.gir.nodes import BlockRoleKind
     prog = loopModelGirProgram(self, kernel)
-    # THE LEAD IS PER DESCRIPTOR, not per block: the prologue's step count is one number for the
-    # kernel, and two operands prefetched to different depths -- a halved one, or one whose
-    # members the prologue silences -- do not stand at it. Rewinding by the block count walks the
-    # shallower descriptor back past data the tail still has to read.
     peel = tail_peel_lead(prog, tc)
     du = int(kernel["DepthU"])
     if peel < 1 or du & (du - 1):
@@ -29448,9 +29444,7 @@ class KernelWriterAssembly(KernelWriter):
       block.block_role.kind is BlockRoleKind.DRAIN
       for block in prog.blocks.values()
     )
-    # A drain deeper than this descriptor's own lead consumed every chunk it held; the floor is
-    # then zero, not a negative step that would advance the descriptor instead of backing it off.
-    floor = max(0, peel - int(drain_steps))
+    floor = peel - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
       # T IS THE TRIPS THIS WORKGROUP RAN, which is `OrigLoopCounter` -- the counter the loop was
