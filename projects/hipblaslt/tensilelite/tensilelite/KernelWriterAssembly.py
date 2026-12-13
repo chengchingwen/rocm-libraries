@@ -29444,6 +29444,13 @@ class KernelWriterAssembly(KernelWriter):
       block.block_role.kind is BlockRoleKind.DRAIN
       for block in prog.blocks.values()
     )
+    # A SUPPRESSED no-load loop consumed the lead; it did not skip it. The body kills its own
+    # past-K load on the last trip -- the descriptor is SILENCED there, which is why the tail
+    # re-enables it -- so the advance this would wind back was never taken. Counting the absent
+    # DRAIN blocks as zero asks the tail to rewind an advance that never happened, and the floor
+    # then fires on EVERY trip count rather than only on a loop cut short.
+    if kernel["SuppressNoLoadLoop"]:
+      drain_steps = peel
     floor = peel - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(1, tag="tdmTailUndoPeel") as t:
