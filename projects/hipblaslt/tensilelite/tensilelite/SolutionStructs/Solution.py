@@ -1167,7 +1167,13 @@ def tailFoldable(state):
     or (isMX and (state.get("MXLoadInst") != "TDM"             # the scale K dim lives in its TDM descriptor
                   or (tdmScaleSharesDataSet(state) and not mixedSets)))
     or state["ProblemType"]["Sparse"]
-    or state.get("TDMSplit", 0) or state["DirectToVgprA"] or state["DirectToVgprB"]
+    # The scalar is DERIVED: a per-operand pair that happens to be symmetric collapses to it
+    # (`TDMSplitA == TDMSplitB == 1`), so excluding it here denies folding to a split the loop
+    # model can carry -- and an ASYMMETRIC pair, which leaves the scalar False, keeps folding.
+    # Under the loop model `loopModelCarriesFoldedKRegionWalk` is the one that answers this; it
+    # refuses the DU splits and row-counted K dims that genuinely cannot carry the extent.
+    or (state.get("TDMSplit", 0) and not state.get("UseLoopModel", False))
+    or state["DirectToVgprA"] or state["DirectToVgprB"]
     or state.get("UseSubtileImpl", False)
     or not state["BufferLoad"]                                 # global read increments in VGPRs
     or pt["SwizzleTensorA"] or pt["SwizzleTensorB"]
