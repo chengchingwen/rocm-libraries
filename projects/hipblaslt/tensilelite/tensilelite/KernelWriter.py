@@ -7817,9 +7817,21 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       moduleMacroDTLLWVgpr, vgprLW = self.tailLoopAllocDTLLWVgpr(kernel)
       module.add(moduleMacroDTLLWVgpr)
 
-      # NO DESCRIPTOR REWIND HERE.  The tail is the unseen consumer the exit-block pin names, so
-      # the placement already advanced every descriptor to the chunk the tail reads -- that is
-      # the whole purpose of the pin.  Subtracting here double-counts against it.
+      # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Per
+      # descriptor the owners map names: (MXSA,MXSB) is a second one and owes its own chunks.
+      if kernel.get("UseLoopModel", False) and kernel["PrefetchGlobalRead"] >= 2:
+        _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
+        if _tailOwners:
+          _skipSkipped = Label(self.labels.getNameInc("SkipTdmTailSkippedPrefetch"), "")
+          module.add(SCmpEQU32(
+              src0=sgpr("OrigLoopCounter"), src1=0,
+              comment="the main loop never ran: no prefetch arm to undo"))
+          module.add(SCBranchSCC1(
+              labelName=_skipSkipped.getLabelName(), comment="K < DepthU"))
+          for _tcTail in _tailOwners:
+            module.add(self.tdmTailUndoSkippedPrefetch(kernel, _tcTail))
+          module.add(_skipSkipped)
+
       is_wmma_v3 = self.states.asmCaps.get("HasWMMA_V3", False)
       if not is_wmma_v3:
         module.add(self.calculateLoopNumIter(kernel, tensorParametersA, tensorParametersB, -1))

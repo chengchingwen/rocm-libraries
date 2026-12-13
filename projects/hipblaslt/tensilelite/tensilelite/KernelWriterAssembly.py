@@ -29419,6 +29419,39 @@ class KernelWriterAssembly(KernelWriter):
     """
     return tdmSetIncsSgpr(kernel, tc)
 
+  def tdmTailUndoSkippedPrefetch(self, kernel: Mapping, tc: str) -> Module:
+    """Back off the advances whose paired prefetch `skipPGR` skipped.
+
+    `skipPGR` drops a prefetch's LOAD but not its INCREMENT -- the increment sits on the path
+    both arms take, the load on the conditional one -- so the descriptor reaches the tail
+    `PGR - T` chunks past the one the tail reads.  The placement equalises the modelled
+    accesses, and the tail is not one of them, so it does not equalise this.
+
+    `T` is `OrigLoopCounter`, the trips THIS workgroup ran: already divided by GlobalSplitU and
+    already carrying the remainder workgroups' +1.  A pipeline that filled skipped none and
+    clamps to zero; `T == 0` never reaches here.
+    """
+    mod = Module(f"TDM tail: undo the prefetch skipPGR skipped ({tc})")
+    if not kernel.get("UseLoopModel", False) or int(kernel["PrefetchGlobalRead"]) < 2:
+      return mod
+    # Under wave separation B rides A's descriptor, so only the owner backs off.
+    if not self.tdmIssuesOwnLoad(kernel, tc):
+      return mod
+    pgr = int(kernel["PrefetchGlobalRead"])
+    inc = self._tdmChunkStrideSgpr(kernel, tc)
+    with self.allocTmpSgpr(1, tag="tdmTailSkippedPrefetch") as t:
+      n = t.idx
+      mod.add(SSubI32(dst=sgpr(n), src0=pgr, src1=sgpr("OrigLoopCounter"),
+                      comment=f"PGR({pgr}) - T: prefetch loads the skipPGR arm never issued"))
+      mod.add(SMaxI32(dst=sgpr(n), src0=sgpr(n), src1=0,
+                      comment="a pipeline that filled skipped none"))
+      mod.add(SMulI32(dst=sgpr(n), src0=sgpr(n), src1=sgpr(inc), comment="chunks -> bytes"))
+      mod.add(SSubU32(dst=sgpr(f"tdm{tc}Group0+2"), src0=sgpr(f"tdm{tc}Group0+2"), src1=sgpr(n),
+                      comment="back to the chunk the tail reads"))
+      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
+                       src1=0, comment="borrow"))
+    return mod
+
   def tdmSetTailRegionDim(self, kernel: Mapping, tP: Mapping, region: int) -> Module:
     """The K extent region `region` of the tail's descriptor should load.
 
