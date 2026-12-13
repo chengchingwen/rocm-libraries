@@ -7824,16 +7824,25 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if kernel.get("UseLoopModel", False):
         _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
         if _tailOwners:
-          _skipTailRewind = Label(self.labels.getNameInc("SkipTdmTailUndoPeel"), "")
+          # A zero-trip kernel still took the peel steps that sit OUTSIDE the loop, so it owes
+          # those back. Only the steps the solver placed inside the first copy are skipped with
+          # the loop, which is why the two arms rewind different amounts.
+          _zeroTrip = Label(self.labels.getNameInc("TdmTailZeroTrip"), "")
+          _tailRewindEnd = Label(self.labels.getNameInc("TdmTailRewindEnd"), "")
           module.add(SCmpEQU32(
               src0=sgpr("OrigLoopCounter"), src1=0,
-              comment="skip peel rewind when the main loop never ran"))
+              comment="did the main loop run at all?"))
           module.add(SCBranchSCC1(
-              labelName=_skipTailRewind.getLabelName(),
-              comment="K < DepthU: peel issued no descriptor advance"))
+              labelName=_zeroTrip.getLabelName(),
+              comment="K < DepthU: only the peel outside the loop ran"))
           for _tcTail in _tailOwners:
             module.add(self.tdmTailUndoPeelOverAdvance(kernel, _tcTail))
-          module.add(_skipTailRewind)
+          module.add(SBranch(labelName=_tailRewindEnd.getLabelName(),
+                             comment="the loop ran: full peel undone"))
+          module.add(_zeroTrip)
+          for _tcTail in _tailOwners:
+            module.add(self.tdmTailUndoZeroTripAdvance(kernel, _tcTail))
+          module.add(_tailRewindEnd)
 
       is_wmma_v3 = self.states.asmCaps.get("HasWMMA_V3", False)
       if not is_wmma_v3:

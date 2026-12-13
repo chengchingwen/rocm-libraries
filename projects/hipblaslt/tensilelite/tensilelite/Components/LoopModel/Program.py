@@ -90,17 +90,33 @@ def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
 def tail_peel_lead(prog, _member) -> int:
     """Chunks the peel left in flight when the steady loop starts.
 
-    COUNT THE ADVANCES, do not read the prologue's step count.  The two agree only while the
-    solver puts every peel advance in the prologue's own blocks; it is free to put one anywhere
-    that serves its accesses, and when it does the step count keeps saying what the shape implies
-    instead of what the code does -- which is how the tail came to rewind chunks nobody advanced.
-    `gr_increment` marks name the advances, so counting the ones outside the loop is the number.
+    The prologue's STEP COUNT is that number WHEN THE LOOP RUNS: each step loads one chunk ahead
+    and none is consumed before the loop. It holds however the solver spreads those steps, because
+    a step it moves into the loop's first copy still runs exactly once on the way in.  What it does
+    NOT survive is the loop not running at all -- see `tail_unconditional_lead`.
+    """
+    from ...Lowering.gir.nodes import BlockRoleKind
+    prologue = next(
+        (block for block in prog.blocks.values()
+         if block.block_role.kind is BlockRoleKind.PROLOGUE),
+        None,
+    )
+    return 0 if prologue is None else int(prologue.block_role.count)
+
+
+def tail_unconditional_lead(prog, member) -> int:
+    """Chunks in flight when the loop body never ran.
+
+    The peel's steps are not all on the path a zero-trip kernel takes: the solver may place one
+    inside the loop's first copy, which a kernel that skips the loop never executes.  Only the
+    steps OUTSIDE the loop happened, so only those are owed back -- the scaffold used to assume
+    none had, and left the descriptor past the end of the tensor.
     """
     from ...Lowering.gir.nodes import BlockRoleKind, EXIT, Mark
     from ...Lowering.gir.analyses.gr_increment import GrIncrementRegions
 
     unit = next((u for u in GrIncrementRegions._units(prog, list(prog.blocks))
-                 if _member in tuple(u)), None)
+                 if member in tuple(u)), None)
     inLoop = (BlockRoleKind.STEADY_COPY, BlockRoleKind.DRAIN)
     lead = 0
     for label, block in prog.blocks.items():

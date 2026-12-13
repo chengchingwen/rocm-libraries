@@ -232,7 +232,7 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems, seg_component_fold
 from .Components.LoopModel.Program import (
-    loopModelGirProgram, tail_peel_lead,
+    loopModelGirProgram, tail_peel_lead, tail_unconditional_lead,
     early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
     peel_entry_label, prefetch_guard_label)
 from .Components.LoopModel.Registers import (
@@ -29418,6 +29418,31 @@ class KernelWriterAssembly(KernelWriter):
     `GlobalReadIncs*` to the pool, so only an unfused operand keeps its own.
     """
     return tdmSetIncsSgpr(kernel, tc)
+
+  def tdmTailUndoZeroTripAdvance(self, kernel: Mapping, tc: str) -> Module:
+    """Back off the peel steps a kernel that never entered the loop DID take.
+
+    Not all of the peel is on that path: the solver may place a step inside the loop's first
+    copy, which a zero-trip kernel skips.  Only the steps outside the loop ran, and leaving
+    them on puts the descriptor past the end of the tensor.
+    """
+    mod = Module("TDM tail: undo the peel the zero-trip path took")
+    if not kernel.get("UseLoopModel", False) or not self.tdmIssuesOwnLoad(kernel, tc):
+      return mod
+    prog = loopModelGirProgram(self, kernel)
+    chunks = tail_unconditional_lead(prog, tc)
+    du = int(kernel["DepthU"])
+    if chunks < 1 or du & (du - 1):
+      return mod
+    inc = self._tdmChunkStrideSgpr(kernel, tc)
+    with self.allocTmpSgpr(1, tag="tdmTailZeroTrip") as t:
+      mod.add(SMulI32(sgpr(t.idx), chunks, sgpr(inc),
+                      f"{chunks} chunk(s) the peel took without the loop -> bytes"))
+      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(t.idx),
+                      "rewind to the chunk the tail wants"))
+      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
+                       src1=0, comment="borrow"))
+    return mod
 
   def tdmTailUndoPeelOverAdvance(self, kernel: Mapping, tc: str) -> Module:
     """Back the descriptor off chunks advanced by an unconsumed peel.
