@@ -69,23 +69,33 @@ class TestTailWaveKOffset:
 
 
 class TestTailPeelRewindTripCount:
-    """`M - T` must use the trips THIS workgroup ran, not the whole summation's.
+    """`lead - min(T, D)` must use the trips THIS workgroup ran, not the whole summation's.
 
     `OrigLoopCounter` is the loop counter the unrolled loop was entered with: already divided by
     GlobalSplitU and already carrying the remainder workgroups' +1. `SizeL / DepthU` is the whole
-    summation, so at GSU=2 it overstates T by the split factor and `max(M - T, floor)` clamps the
-    rewind away on exactly the halves that ran short and need it.
+    summation, so at GSU=2 it overstates T by the split factor and the rewind clamps itself away
+    on exactly the halves that ran short and need it.
     """
 
+    #: the one line T enters the rewind on
+    TRIP_TERM = "the drain consumes at most what ran"
+
     def test_rewind_reads_the_loop_counter(self, peel_gsu_kernels):
-        rewound = [s for _, s, _ in peel_gsu_kernels if "- T" in s]
+        rewound = [s for _, s, _ in peel_gsu_kernels if self.TRIP_TERM in s]
         assert rewound, "no kernel in this config emits the peel rewind"
         for source in rewound:
-            lines = [line for line in source.splitlines() if "- T" in line]
+            lines = [line for line in source.splitlines() if self.TRIP_TERM in line]
             assert lines
             for line in lines:
                 assert "sgprOrigLoopCounter" in line, line
                 assert "sgprSizeL" not in line, line
+
+    def test_every_min_feeds_one_subtract(self, peel_gsu_kernels):
+        # `lead` reaching the subtract from two places is how one arm takes the other's floor.
+        for name, source, _error in peel_gsu_kernels:
+            if self.TRIP_TERM not in source:
+                continue
+            assert source.count("lead - min(T, D)") == source.count(self.TRIP_TERM), name
 
     def test_kernels_assemble(self, peel_gsu_kernels):
         for name, source, _error in peel_gsu_kernels:

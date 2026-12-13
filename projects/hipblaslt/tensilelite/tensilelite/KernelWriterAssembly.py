@@ -29439,14 +29439,16 @@ class KernelWriterAssembly(KernelWriter):
     du = int(kernel["DepthU"])
     if peelLead < 1 or du & (du - 1):
       return mod
-    drain_steps = sum(
+    drains = sum(
       block.block_role.kind is BlockRoleKind.DRAIN
       for block in prog.blocks.values()
     )
-    floor = peelLead - int(drain_steps)
     inc = self._tdmChunkStrideSgpr(kernel, tc)
     with self.allocTmpSgpr(2, tag="tdmTailUndoPeel") as t:
       lead, tmp = t.idx, t.idx + 1
+      # `lead - min(T, D)` names `lead` ONCE. Writing it as `max(lead - T, lead - D)` invites the
+      # second term to be folded to a constant off one arm, and then the arm that leads by less
+      # rewinds by the other arm's floor -- chunks it never advanced.
       # T IS THE TRIPS THIS WORKGROUP RAN -- `OrigLoopCounter`, already divided by GlobalSplitU
       # and already carrying the remainder WGs' +1. `SizeL / DepthU` is the whole summation and
       # overstates it under GSU.
@@ -29457,10 +29459,9 @@ class KernelWriterAssembly(KernelWriter):
                             f"lead is {skipLead} on that arm, {peelLead} on the peel"))
       else:
         mod.add(SMovB32(sgpr(lead), peelLead, f"both arms fetch {peelLead} chunk(s) ahead"))
-      mod.add(SSubI32(sgpr(tmp), sgpr(lead), sgpr("OrigLoopCounter"), "lead - T"))
-      mod.add(SMaxI32(sgpr(tmp), sgpr(tmp), floor,
-                      "0 when the loop consumed the whole lead" if not floor
-                      else f"at least the {floor} chunk(s) no drain consumed"))
+      mod.add(SMinU32(sgpr(tmp), sgpr("OrigLoopCounter"), drains,
+                      f"min(T, D={drains}) -- the drain consumes at most what ran"))
+      mod.add(SSubI32(sgpr(tmp), sgpr(lead), sgpr(tmp), "lead - min(T, D)"))
       mod.add(SMulI32(sgpr(tmp), sgpr(tmp), sgpr(inc), "chunks -> bytes"))
       mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(tmp),
                       "rewind to the chunk the tail actually wants"))
