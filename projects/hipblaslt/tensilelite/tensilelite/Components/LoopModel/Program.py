@@ -87,41 +87,31 @@ def ring_fit_refusal(reg_caps, valu_alloc, *, force=False):
         % (ring, cap, per))
 
 
-def tail_exit_owed(prog, member) -> tuple:
-    """Chunks the tail owes this descriptor, per steady copy the loop may leave from.
+def tail_peel_lead(prog, _member) -> int:
+    """Chunks the peel left in flight when the steady loop starts.
 
-    Read off the placements rather than off block shape: the copy's last access names the chunk
-    it consumed, its last `gr_increment` names where it leaves the pointer, and the pin names how
-    far past the consumed chunk the consumer reads.  A copy whose advance the solver put at its
-    exit already carries it and owes nothing; one whose rotation rides the back edge instead owes
-    the step -- the exit path never takes that edge.
+    COUNT THE ADVANCES, do not read the prologue's step count.  The two agree only while the
+    solver puts every peel advance in the prologue's own blocks; it is free to put one anywhere
+    that serves its accesses, and when it does the step count keeps saying what the shape implies
+    instead of what the code does -- which is how the tail came to rewind chunks nobody advanced.
+    `gr_increment` marks name the advances, so counting the ones outside the loop is the number.
     """
-    from ...Lowering.gir.nodes import (
-        EXIT, BlockRoleKind, Mark, blocks_for_role, pin_steps)
+    from ...Lowering.gir.nodes import BlockRoleKind, EXIT, Mark
     from ...Lowering.gir.analyses.gr_increment import GrIncrementRegions
 
     unit = next((u for u in GrIncrementRegions._units(prog, list(prog.blocks))
-                 if member in tuple(u)), None)
-    if unit is None:
-        return ()
-    step = pin_steps(prog, "chunk_pin", unit).get(EXIT, 0)
-    owed, npeel = [], 0
-    for block in blocks_for_role(prog, BlockRoleKind.STEADY_COPY):
-        reqs, npeel = GrIncrementRegions._reqs(prog, block.label, unit, npeel)
-        if not reqs:
-            return ()
-        consumed = reqs[-1][1]
-        # No advance after the last access means the copy leaves the pointer where it read: its
-        # rotation rides the back edge, which the exit path never takes.
-        leaves, seen_last = consumed, False
+                 if _member in tuple(u)), None)
+    inLoop = (BlockRoleKind.STEADY_COPY, BlockRoleKind.DRAIN)
+    lead = 0
+    for label, block in prog.blocks.items():
+        if label == EXIT or block.block_role.kind in inLoop:
+            continue
         for inst in block.body:
-            if inst is reqs[-1][0]:
-                seen_last = True
-            elif (seen_last and isinstance(inst, Mark) and inst.kind == "gr_increment"
-                    and tuple(inst.at.get("unit") or ()) == tuple(unit)):
-                leaves = int(inst.at["to_chunk"])
-        owed.append(consumed + step - leaves)
-    return tuple(owed)
+            if not isinstance(inst, Mark) or inst.kind != "gr_increment":
+                continue
+            if unit is None or tuple(inst.at.get("unit") or ()) == tuple(unit):
+                lead += 1
+    return lead
 
 
 def lowerLoopModelProgram(

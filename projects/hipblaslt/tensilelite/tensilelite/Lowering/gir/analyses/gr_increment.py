@@ -15,6 +15,7 @@ from ..nodes import (
     Mark,
     Move,
     peel_unit_skew,
+    pin_steps,
     reference_origin,
     RelativePhase,
 )
@@ -185,7 +186,8 @@ class GrIncrementRegions(Analysis):
                 f"that must not. Split the edge. Reported, not resolved by preferring a side.")
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs, delta,
-                                      prog.entry, first, modulus=None)
+                                      prog.entry, first, modulus=None,
+                                      pins=pin_steps(prog, "chunk_pin", unit))
         return [PendingMark(Mark("gr_increment", {"unit": unit,
                                                   "chunks": pl.to_value - pl.from_value,
                                                   "to_chunk": pl.to_value}),
