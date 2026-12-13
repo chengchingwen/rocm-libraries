@@ -232,7 +232,7 @@ import os
 from .Components import TDMSplit as _tdm_split
 from .Lowering.lds_geometry import region_row_elems, seg_component_fold
 from .Components.LoopModel.Program import (
-    loopModelGirProgram, tail_peel_lead,
+    loopModelGirProgram,
     early_exit_label, loop_end_exit_label, loop_end_label, peel_entry_end_label,
     peel_entry_label, prefetch_guard_label)
 from .Components.LoopModel.Registers import (
@@ -29418,56 +29418,6 @@ class KernelWriterAssembly(KernelWriter):
     `GlobalReadIncs*` to the pool, so only an unfused operand keeps its own.
     """
     return tdmSetIncsSgpr(kernel, tc)
-
-  def tdmTailUndoPeelOverAdvance(self, kernel: Mapping, tc: str) -> Module:
-    """Back the descriptor off the chunks the peel fetched and the loop never consumed.
-
-    The lead is per PREFETCH ARM: the peel arm fetches one chunk more than the single-trip arm,
-    which fetches none of its own.  `OrigLoopCounter` is what chose the arm, so it chooses the
-    lead here too.  Under StaggerU each advance picks between stride and wrap at runtime, so only
-    the difference between adjacent chunks is known.
-    """
-    mod = Module("TDM tail: undo the peel's unconsumed fetch")
-    if not kernel.get("UseLoopModel", False):
-      return mod
-    # Under wave separation B rides A's descriptor, so only the owner rewinds.
-    if not self.tdmIssuesOwnLoad(kernel, tc):
-      return mod
-    from .Lowering.gir.nodes import BlockRoleKind
-    prog = loopModelGirProgram(self, kernel)
-    peelLead, skipLead = tail_peel_lead(prog, tc)
-    du = int(kernel["DepthU"])
-    if peelLead < 1 or du & (du - 1):
-      return mod
-    drains = sum(
-      block.block_role.kind is BlockRoleKind.DRAIN
-      for block in prog.blocks.values()
-    )
-    inc = self._tdmChunkStrideSgpr(kernel, tc)
-    with self.allocTmpSgpr(2, tag="tdmTailUndoPeel") as t:
-      lead, tmp = t.idx, t.idx + 1
-      # `lead - min(T, D)` names `lead` ONCE. Writing it as `max(lead - T, lead - D)` invites the
-      # second term to be folded to a constant off one arm, and then the arm that leads by less
-      # rewinds by the other arm's floor -- chunks it never advanced.
-      # T IS THE TRIPS THIS WORKGROUP RAN -- `OrigLoopCounter`, already divided by GlobalSplitU
-      # and already carrying the remainder WGs' +1. `SizeL / DepthU` is the whole summation and
-      # overstates it under GSU.
-      if skipLead != peelLead:
-        mod.add(SCmpLeU32(src0=sgpr("OrigLoopCounter"), src1=1,
-                          comment="did the single-trip prefetch arm run?"))
-        mod.add(SCSelectB32(sgpr(lead), skipLead, peelLead,
-                            f"lead is {skipLead} on that arm, {peelLead} on the peel"))
-      else:
-        mod.add(SMovB32(sgpr(lead), peelLead, f"both arms fetch {peelLead} chunk(s) ahead"))
-      mod.add(SMinU32(sgpr(tmp), sgpr("OrigLoopCounter"), drains,
-                      f"min(T, D={drains}) -- the drain consumes at most what ran"))
-      mod.add(SSubI32(sgpr(tmp), sgpr(lead), sgpr(tmp), "lead - min(T, D)"))
-      mod.add(SMulI32(sgpr(tmp), sgpr(tmp), sgpr(inc), "chunks -> bytes"))
-      mod.add(SSubU32(sgpr(f"tdm{tc}Group0+2"), sgpr(f"tdm{tc}Group0+2"), sgpr(tmp),
-                      "rewind to the chunk the tail actually wants"))
-      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
-                       src1=0, comment="borrow"))
-    return mod
 
   def tdmSetTailRegionDim(self, kernel: Mapping, tP: Mapping, region: int) -> Module:
     """The K extent region `region` of the tail's descriptor should load.

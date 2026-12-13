@@ -68,34 +68,34 @@ class TestTailWaveKOffset:
             assert_assembles(source, name)
 
 
-class TestTailPeelRewindTripCount:
-    """`lead - min(T, D)` must use the trips THIS workgroup ran, not the whole summation's.
+class TestTailTakesThePlacedDescriptor:
+    """The tail must read the descriptor the placement left it -- no rewind, no recount.
 
-    `OrigLoopCounter` is the loop counter the unrolled loop was entered with: already divided by
-    GlobalSplitU and already carrying the remainder workgroups' +1. `SizeL / DepthU` is the whole
-    summation, so at GSU=2 it overstates T by the split factor and the rewind clamps itself away
-    on exactly the halves that ran short and need it.
+    The tail is the unseen consumer the exit-block pin names, so the placement has ALREADY
+    advanced every descriptor to the chunk the tail reads; that is the entire purpose of the
+    pin. A subtract here double-counts against it. The rewind this replaces spelled the
+    correction `lead - min(T, D)` with `lead` counted over GIR blocks in Python and `D` the
+    drain-block count -- two static numbers standing in for a quantity the solver owns, which is
+    why retuning it fixed one prefetch arm and broke the other.
     """
 
-    #: the one line T enters the rewind on
-    TRIP_TERM = "the drain consumes at most what ran"
+    #: terms the removed rewind emitted; none may come back
+    REWIND_TERMS = ("lead - min(T, D)", "the drain consumes at most what ran",
+                    "rewind to the chunk the tail actually wants", "SkipTdmTailUndoPeel")
 
-    def test_rewind_reads_the_loop_counter(self, peel_gsu_kernels):
-        rewound = [s for _, s, _ in peel_gsu_kernels if self.TRIP_TERM in s]
-        assert rewound, "no kernel in this config emits the peel rewind"
-        for source in rewound:
-            lines = [line for line in source.splitlines() if self.TRIP_TERM in line]
-            assert lines
-            for line in lines:
-                assert "sgprOrigLoopCounter" in line, line
-                assert "sgprSizeL" not in line, line
-
-    def test_every_min_feeds_one_subtract(self, peel_gsu_kernels):
-        # `lead` reaching the subtract from two places is how one arm takes the other's floor.
+    def test_no_kernel_rewinds_the_descriptor(self, peel_gsu_kernels):
         for name, source, _error in peel_gsu_kernels:
-            if self.TRIP_TERM not in source:
-                continue
-            assert source.count("lead - min(T, D)") == source.count(self.TRIP_TERM), name
+            for term in self.REWIND_TERMS:
+                assert term not in source, "%s: tail rewinds past the placement (%r)" % (name, term)
+
+    def test_the_tail_still_sets_its_own_extent(self, peel_gsu_kernels):
+        # The guard against deleting too much: clamping the K extent is a SEPARATE obligation
+        # from the cursor and must survive. Asserting a tail exists first keeps this from
+        # passing vacuously if the config ever folds its remainder away.
+        tailed = [(n, s) for n, s, _e in peel_gsu_kernels if "label_TailLoopBeginL" in s]
+        assert tailed, "config emits no tail loop -- it can no longer gate the tail"
+        for name, source in tailed:
+            assert "sgprSizeL" in source, name
 
     def test_kernels_assemble(self, peel_gsu_kernels):
         for name, source, _error in peel_gsu_kernels:

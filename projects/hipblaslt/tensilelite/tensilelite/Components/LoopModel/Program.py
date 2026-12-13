@@ -102,32 +102,6 @@ def _loaded_chunks(prog, member, labels) -> set:
     return out
 
 
-def tail_peel_lead(prog, member) -> int:
-    """Chunks the peel left in flight on each prefetch arm: `(peel, skip)`.
-
-    COUNT THE LOADS.  A chunk is in flight because it was FETCHED and not yet consumed, and
-    nothing consumes before the loop, so the count of distinct chunks the peel loads is the
-    lead.  The prologue's step count and the number of `gr_increment`s are different quantities
-    that happen to coincide on a symmetric kernel: here the prologue loads chunk 0 and steps to
-    1 while `prefetch_peel` loads chunk 1 and steps nowhere, so the steps say one and the loads
-    say two.  Spending either in the other's place is a chunk off, which the tail reads as data
-    one chunk early or one chunk past the tensor.
-
-    The arms differ because `prefetch_skip` -- the single-trip arm -- loads nothing, so only the
-    prologue's chunk is in flight there.  One number for both over-rewinds whichever arm is
-    shorter.
-    """
-    from ...Lowering.gir.nodes import BlockRoleKind
-    byRole = {}
-    for label, block in prog.blocks.items():
-        byRole.setdefault(block.block_role.kind, []).append(label)
-    base = byRole.get(BlockRoleKind.PROLOGUE, [])
-    peel = base + byRole.get(BlockRoleKind.PREFETCH_PEEL, [])
-    skip = base + byRole.get(BlockRoleKind.PREFETCH_SKIP, [])
-    return (len(_loaded_chunks(prog, member, peel)),
-            len(_loaded_chunks(prog, member, skip)))
-
-
 def lowerLoopModelProgram(
     source,
     profile=None,
