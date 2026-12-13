@@ -29422,10 +29422,11 @@ class KernelWriterAssembly(KernelWriter):
   def tdmTailUndoSkippedPrefetch(self, kernel: Mapping, tc: str) -> Module:
     """Back off the advances whose paired prefetch `skipPGR` skipped.
 
-    `skipPGR` drops a prefetch's LOAD but not its INCREMENT -- the increment sits on the path
-    both arms take, the load on the conditional one -- so the descriptor reaches the tail
-    `PGR - T` chunks past the one the tail reads.  The placement equalises the modelled
-    accesses, and the tail is not one of them, so it does not equalise this.
+    `skipPGR` drops a prefetch's LOAD but not its INCREMENT, so the single-trip arm reaches the
+    tail `PGR - T` chunks past the one it reads.  Without SuppressNoLoadLoop the scaffold has an
+    escape -- `LoopCounter == 1` leaves for `toPGR1` before the advance -- and the placement puts
+    that advance where only the arm that loaded takes it.  SNLL has no escape: the single trip
+    still runs the body for its compute, so both arms cross the advance and the tail corrects.
 
     `T` is `OrigLoopCounter`, the trips THIS workgroup ran: already divided by GlobalSplitU and
     already carrying the remainder workgroups' +1.  A pipeline that filled skipped none and
@@ -29433,6 +29434,8 @@ class KernelWriterAssembly(KernelWriter):
     """
     mod = Module(f"TDM tail: undo the prefetch skipPGR skipped ({tc})")
     if not kernel.get("UseLoopModel", False) or int(kernel["PrefetchGlobalRead"]) < 2:
+      return mod
+    if not kernel["SuppressNoLoadLoop"]:
       return mod
     # Under wave separation B rides A's descriptor, so only the owner backs off.
     if not self.tdmIssuesOwnLoad(kernel, tc):
@@ -29934,6 +29937,11 @@ class KernelWriterAssembly(KernelWriter):
             dst=sgpr("SrdB+2"), src=0,
             comment="Set limit to 0 for last iteration"))
 
+  def graPrefetchSilenceIsLive(self, kernel) -> bool:
+    """Whether the in-loop prefetch silence is emitted. `graIncrementMask` reads it too, so
+    the silenced load and its suppressed advance cannot disagree about whether it was taken."""
+    return bool(kernel["SuppressNoLoadLoop"]) and not self.rapTdmPrefetchIsDead(kernel)
+
   def graPrefetchSilenceMask(self, kernel, mod) -> None:
     """Silence the in-loop prefetch over the last PGR iterations, appended to `mod`.
 
@@ -29953,7 +29961,7 @@ class KernelWriterAssembly(KernelWriter):
     # that silences it needs to be there. Every A-side load below is skipped
     # together, TDMSplit's included, so dropping the zeroing cannot leave one
     # behind that would reach past the K this tile covers.
-    if not kernel["SuppressNoLoadLoop"] or self.rapTdmPrefetchIsDead(kernel):
+    if not self.graPrefetchSilenceIsLive(kernel):
       return
     # The metadata descriptor is one of the body's movers, so it is silenced with the rest:
     # the sentence above is only true when NO descriptor is left loading past this tile's K.
@@ -29965,13 +29973,21 @@ class KernelWriterAssembly(KernelWriter):
 
   def graIncrementMask(self, kernel, tPA, tPB) -> Module:
     mod = Module("graIncrementMask")
-    if not kernel["_HalfPLR"]:
+    # A silenced load must not advance: `_HalfPLR` is the legacy arm's proxy for that and
+    # masks the last iteration only, so the loop model needs the silence's own gate and width.
+    snll = bool(kernel["UseLoopModel"]) and not kernel["_HalfPLR"] \
+        and self.graPrefetchSilenceIsLive(kernel)
+    if not kernel["_HalfPLR"] and not snll:
       return mod
     # Only support TDM
-    if self.hplrMasksLoopIncrement(kernel, 0):
+    if not snll and self.hplrMasksLoopIncrement(kernel, 0):
       # tdmIncrementAB masks each single-wave increment itself.
       return mod
-    if kernel["PrefetchAcrossPersistent"]:
+    if snll:
+      mod.add(SCmpLeI32(src0=self.loopCounter(kernel, self.states.unrollIdx),
+                        src1=kernel["PrefetchGlobalRead"],
+                        comment="is this the last iters (load silenced -> do not advance)"))
+    elif kernel["PrefetchAcrossPersistent"]:
       with self.allocTmpSgpr(1, tag="graIncrementMask_notPrimed") as tmpSgprRes:
         mod.add(self.hplrLastIterCompare(kernel, tmpSgprRes.idx))
     else:

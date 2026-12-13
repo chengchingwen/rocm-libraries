@@ -27,6 +27,7 @@ from ..nodes import (
 )
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
+from .trip_domains import TripDomains
 from .cfg import BackEdges, successors
 from ..edge_state import Advance
 
@@ -160,6 +161,23 @@ def _edge_delta(prog, src, dst, unit):
     return deltas.pop() if deltas else 0
 
 
+
+def _edge_trips(prog, am):
+    """`(src, dst) -> admitted trips`, or None when the program names no trip symbol.
+
+    The CFG offers the walk every syntactic path; the frame graph says which of them a trip
+    count actually takes.  Two arms written by different passes test the same symbol, so a
+    path through one can be unreachable in the other, and a marker placed for it is placed
+    for nothing.
+    """
+    try:
+        domains = am.get(TripDomains(), prog)
+    except Exception:
+        return None
+    if not domains.universe:
+        return None
+    return lambda src, dst: domains.live(src, dst)
+
 class SwapRegions(Analysis):
     def run(self, prog, am):
         back = am.get(BackEdges(), prog)
@@ -179,12 +197,13 @@ class SwapRegions(Analysis):
                 all_succs[p].append(t)
 
         pending = []
+        trips = _edge_trips(prog, am)
         for hop in ("ds_load", "tensor_load"):
             for unit in _units(prog, hop):
-                pending += self._flow(prog, hop, unit, all_preds, all_succs)
+                pending += self._flow(prog, hop, unit, all_preds, all_succs, trips)
         return pending
 
-    def _flow(self, prog, hop, unit, all_preds, all_succs):
+    def _flow(self, prog, hop, unit, all_preds, all_succs, trips=None):
         """Place the swaps for ONE physical pointer, via the shared ValuePlacementSolver.
 
         This analysis owns only what is specific to this register -- which instructions access it,
@@ -219,7 +238,8 @@ class SwapRegions(Analysis):
         solver = ValuePlacementSolver(accesses, all_preds, all_succs,
                                       lambda a, b: _edge_delta(prog, a, b, unit),
                                       prog.entry, ENTRY_GENERATION, modulus=ring,
-                                      pins=pin_steps(prog, "buffer_pin", unit, hop=hop))
+                                      pins=pin_steps(prog, "buffer_pin", unit, hop=hop),
+                                      edge_trips=trips)
         # The Mark names the pointer the way its hop names pointers: a read swap belongs to an
         # operand (`operand`), a copy swap to the Phi movement (`unit`, a member tuple).  Carrying
         key = "operand" if hop == "ds_load" else "unit"

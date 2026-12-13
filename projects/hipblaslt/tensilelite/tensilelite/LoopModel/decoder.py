@@ -118,11 +118,11 @@ class ThetaTargetProfile:
     def exit_hands_off_to_tail(self) -> bool:
         """Whether a consumer PAST the modelled region reads the next chunk.
 
-        A tail loop is that consumer.  SuppressNoLoadLoop keeps the last trip's past-K load
-        inside the loop, which has already moved onto the tail's chunk, so there the exit
-        owes nothing and the two facts have to be read together.
+        A tail loop is that consumer, and nothing else bears on it.  How the loop was scheduled
+        does not change what the tail reads: `SuppressNoLoadLoop` moves the last trip's load, it
+        does not stop the tail wanting the chunk after it.
         """
-        return bool(self.theta.tail_loop and not self.theta.suppress_no_load_loop)
+        return bool(self.theta.tail_loop)
 
     def register_refill_in_place(self, operand: str) -> bool:
         """Whether the finalized read schedule reuses its physical register slot."""

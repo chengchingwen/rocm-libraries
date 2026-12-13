@@ -101,16 +101,13 @@ class SplitPrefetchGuardPass(Pass):
         keep = {id(i) for i in guarded}
         head, rest = entry.body[:first], [i for i in entry.body[first:] if id(i) not in keep]
 
-        # Both arms must enter the join with the same address AND buffer, and neither may host the
-        # step the other misses -- so pin both before the branch and again at the join, keyed on
-        # the DESCRIPTOR, which is what the two analyses walk.
+        # The guarded loads name the CHUNK each arm fetches; a chunk_pin repeating it says the
+        # skipped arm holds the generation it skipped, and every advance then rides on both arms.
+        # The ROTATING POINTER has no such witness -- a copy carries no generation requirement --
+        # so the peel still states its own, at the join the two arms must agree on.
         descs = list(dict.fromkeys(descriptor_unit(prog, copy_unit(i)[0]) for i in guarded))
-
-        def _pins():
-            return ([Mark("chunk_pin", {"unit": d, "chunk": gen}) for d in descs] +
-                    [Mark("buffer_pin", {"hop": "tensor_load", "unit": d, "gen": gen}) for d in descs])
-
-        head, rest = head + _pins(), _pins() + rest
+        bufpins = [Mark("buffer_pin", {"hop": "tensor_load", "unit": d, "gen": gen}) for d in descs]
+        rest = list(bufpins) + rest
 
         # Taken == the short trip, which skips the generation -- the sense TensileLite's ladder uses.
         pred = Pred("T", "==", Bound(const=gen), _SCAFFOLD_LABEL["prefetch_guard"])

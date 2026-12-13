@@ -22,6 +22,7 @@ from ..nodes import (
 from ..nodes import copy_unit, Region, PendingMark, EARLIEST, BLOCK_ENTRY, BLOCK_EXIT
 from .value_placement import RequiredValue, ValuePlacementSolver
 from ..analysis import Analysis
+from .trip_domains import TripDomains
 from .cfg import BackEdges, successors
 from .swap_regions import _unemitted_edges
 # IMPORTED, not re-derived: a second reading of how many regions a movement has is exactly
@@ -55,6 +56,23 @@ def _chunk_of(prog, blk, ref, peel_seq=None):
         return peel_seq          # positional index among this operand's peel copies
     return None
 
+
+
+def _edge_trips(prog, am):
+    """`(src, dst) -> admitted trips`, or None when the program names no trip symbol.
+
+    The CFG offers the walk every syntactic path; the frame graph says which of them a trip
+    count actually takes.  Two arms written by different passes test the same symbol, so a
+    path through one can be unreachable in the other, and a marker placed for it is placed
+    for nothing.
+    """
+    try:
+        domains = am.get(TripDomains(), prog)
+    except Exception:
+        return None
+    if not domains.universe:
+        return None
+    return lambda src, dst: domains.live(src, dst)
 
 class GrIncrementRegions(Analysis):
     """Forward dataflow over the GIR CFG for one global-read address per Phi MOVEMENT.
@@ -93,7 +111,8 @@ class GrIncrementRegions(Analysis):
 
         pending = []
         for unit in self._units(prog, order):
-            pending += self._flow(prog, order, all_preds, all_succs, back, back_pairs, unit)
+            pending += self._flow(prog, order, all_preds, all_succs, back, back_pairs, unit,
+                                  _edge_trips(prog, am))
         return pending
 
     @staticmethod
@@ -140,7 +159,7 @@ class GrIncrementRegions(Analysis):
                 out.append((inst, c))
         return out, npeel
 
-    def _flow(self, prog, order, all_preds, all_succs, back, back_pairs, unit):
+    def _flow(self, prog, order, all_preds, all_succs, back, back_pairs, unit, trips=None):
         """Place the advances for ONE global-read address, via the shared ValuePlacementSolver.
 
         This analysis owns only what is specific to this register: which instructions consume the
@@ -187,7 +206,8 @@ class GrIncrementRegions(Analysis):
 
         solver = ValuePlacementSolver(accesses, all_preds, all_succs, delta,
                                       prog.entry, first, modulus=None,
-                                      pins=pin_steps(prog, "chunk_pin", unit))
+                                      pins=pin_steps(prog, "chunk_pin", unit),
+                                      edge_trips=trips)
         return [PendingMark(Mark("gr_increment", {"unit": unit,
                                                   "chunks": pl.to_value - pl.from_value,
                                                   "to_chunk": pl.to_value}),

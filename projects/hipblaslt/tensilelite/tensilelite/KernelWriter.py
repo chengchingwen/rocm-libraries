@@ -7819,7 +7819,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
       # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Per
       # descriptor the owners map names: (MXSA,MXSB) is a second one and owes its own chunks.
-      if kernel.get("UseLoopModel", False) and kernel["PrefetchGlobalRead"] >= 2:
+      if kernel.get("UseLoopModel", False) and kernel["PrefetchGlobalRead"] >= 2 \
+         and kernel["SuppressNoLoadLoop"]:
         _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
         if _tailOwners:
           _skipSkipped = Label(self.labels.getNameInc("SkipTdmTailSkippedPrefetch"), "")
