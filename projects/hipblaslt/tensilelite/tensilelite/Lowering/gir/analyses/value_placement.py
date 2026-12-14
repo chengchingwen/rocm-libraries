@@ -202,7 +202,7 @@ class ValuePlacementSolver:
             # loop-carried def is lost, so the body rotates nothing.  A third trip repeats what
             # the second already showed, so twice is both enough and finite.
             for succ in self._succs.get(node, ()):
-                if succ not in self._acc or seen_blocks.get(self._block_of(succ), 0) >= 1:
+                if succ not in self._acc or seen_blocks.get(self._block_of(succ), 0) >= 2:
                     continue
                 ahead = trips
                 if self._trips is not None:
@@ -213,7 +213,9 @@ class ValuePlacementSolver:
                             continue      # no trip count takes this edge after this path
                 nxt = dict(seen_blocks)
                 nxt[self._block_of(succ)] = nxt.get(self._block_of(succ), 0) + 1
-                work.append((chain + (succ,), self._fwd(value, node, succ), produced, ahead, nxt))
+                # The producer crosses the edge in the same frame as the value it is compared to.
+                carried = None if produced is None else self._fwd(produced, node, succ)
+                work.append((chain + (succ,), self._fwd(value, node, succ), carried, ahead, nxt))
         return wrong, order, crossed
 
     def _want(self, node, index):
@@ -226,13 +228,19 @@ class ValuePlacementSolver:
 
         Reading the candidates off the walk is the point: a site the path never runs through
         cannot change what the access at its end is entered with.
+
+        Only phase boundaries are sites: a marker between two accesses wanting the same value
+        leaves one of them wrong, so no placement ever uses one.
         """
         out, seen = [], set()
         for position, node in enumerate(chain):
             if node in self._pins:
                 continue          # a sealed sink emits nothing, so it can host no marker
-            last = index if position == len(chain) - 1 else len(self._reqs(node))
+            reqs = self._reqs(node)
+            last = index if position == len(chain) - 1 else len(reqs)
             for window in range(last + 1):
+                if 0 < window < len(reqs) and reqs[window - 1] == reqs[window]:
+                    continue
                 site = _Site(node, window)
                 if site not in seen:
                     seen.add(site)
@@ -304,7 +312,9 @@ class ValuePlacementSolver:
         if want is not None:
             return want
         produced = None
-        for walked in chain:
+        for position, walked in enumerate(chain):
+            if position and produced is not None:
+                produced = self._fwd(produced, chain[position - 1], walked)
             reqs = self._reqs(walked)
             if reqs:
                 produced = reqs[-1]
