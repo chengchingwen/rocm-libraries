@@ -735,10 +735,15 @@ def paired_buffer_reason(state):
     for key in ("ExpandPointerSwap", "TDMSplit", "UseSubtileImpl", "DirectToVgprA",
                 "DirectToVgprB", "DirectToLdsA", "DirectToLdsB", "enableLDSTrA",
                 "enableLDSTrB", "UseDotInstruction", "UseCustomMainLoopSchedule",
-                "PrefetchAcrossPersistent", "TDMFuse"):
+                "PrefetchAcrossPersistent"):
         v = state.get(key)
         if v is True or (isinstance(v, int) and v > 0):
             return "%s is not supported" % key
+    # Rows 0/1 give each data tensor a set of its own or share one pair-wise, which the
+    # per-set swap masks carry.  2/3 share a BLOCK-layout set and collapse a scale onto one
+    # wave; 4 stages a later region.  Neither is modelled by this two-component layout.
+    if state.get("TDMFuse", 0) not in (0, 1):
+        return "TDMFuse=%d is not supported" % state.get("TDMFuse", 0)
     # LocalSplitU only offsets each wave's read address by its K slice, which the paired
     # swap carries unchanged; evaluate() admits it for 4-wave kernels only.
     if state.get("NumWaveSplitK", 1) > 1:

@@ -11580,8 +11580,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if mxsbRotateMidGroup(kernel):
         self.defineSgpr("MXSBRotateMidDelta", 1)
     if (kernel.get("LDSSegInterleaveOffsets") or {}).get("pairedBuffers"):
-      # One mask per live descriptor SET: fused A|B alias onto one set and share it, unfused
-      # own a set each and need one apiece. Scales own their sets the same way.
+      # One mask per name tdmPairedSwapMask gives: a mask per live descriptor SET under
+      # TDMFuse=1 with B-rotate, otherwise one data mask and one scale mask.
       _owners = list(tdmPairedSwapOwners(kernel) or ["A"])
       if kernel["ProblemType"]["MXBlockA"] or kernel["ProblemType"]["MXBlockB"]:
         _owners += tdmPairedSwapOwners(kernel, True) or ["MXSA"]

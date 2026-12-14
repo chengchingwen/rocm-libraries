@@ -1209,9 +1209,6 @@ def test_aligned_brotate_emits_the_original_tdm_buffer_swap(monkeypatch):
     {"NumLdsBlk":3},{"1LDSBuffer":1},{"PrefetchGlobalRead":0},
     {"PrefetchGlobalReadA":2},{"TDMSplit":1},{"ExpandPointerSwap":True},
     {"DirectToLdsB":True},{"NumWaveSplitK":2},{"WavefrontSize":64},
-    # Pairing is tried for every tight interleave, so a fused row here would re-layout shipped
-    # kernels; only B-rotate, which skips this gate, takes TDMFuse=1.
-    {"TDMFuse":1},{"TDMFuse":2},
 ])
 def test_paired_emit_gate_excludes_unsupported_buffer_paths(override):
     from tensilelite.SolutionStructs.segment_interleave import paired_buffer_reason

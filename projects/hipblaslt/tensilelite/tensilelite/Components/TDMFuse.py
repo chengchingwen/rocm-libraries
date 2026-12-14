@@ -358,10 +358,15 @@ def tdmPairedSwapMask(ks, tc):
 
     The name comes from the SET's owner, not from `tc`: a scale riding a data tensor's set
     shares that set's one descriptor, so it must name that set's one mask.
+
+    Only TDMFuse=1 with B-rotate takes a mask per set. Every other layout keeps one data mask
+    and one scale mask, each wave holding the value for the set it programs.
     """
     owner = tdmSetOwner(ks, tc)
     scales = owner.startswith("MXS")
     base = "PairedTDMScaleSwap" if scales else "PairedTDMSwap"
+    if not (ks.get("TDMFuse", 0) == 1 and ks.get("LDSSegmentBRotate")):
+        return base
     owners = tdmPairedSwapOwners(ks, scales)
     return base if (not owners or owner == owners[0]) else base + owner
 
