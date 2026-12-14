@@ -8,16 +8,23 @@ that path reaches it.  So nothing read off the boundary it sits on can say wheth
 a block ENTRY looks like one marker and IS one per trip when that block is a loop header.  Only
 walking the paths can tell the two apart, so that is what this does.
 
-The solver walks every path from the entry carrying the value, takes the first access that is
-entered with the wrong one, and tries each site that failing path crossed.  A site is kept only
-when a re-walk shows that access fixed and no other access entered with a value it was not already
-entered with.  A site that MOVES a still-wrong access has not placed the move, it has displaced it:
-that path now needs a second marker for one transition, and a path carrying two markers for one
-move is exactly the placement being rejected.
+The frame graph is cut into PATHS, each from a producer (the last access, or the entry) to the
+next consumer.  A pin is a consumer too: it marks a required endpoint, so it adds the path from the
+last use to the exit.  A marker advances the register one step and a site holds at most one, so a
+path requires exactly as many markers as the steps from what it carries to what its consumer
+reads -- none between equal values.  Nothing steps backwards: a path wanting that is reported.
+
+The search covers the paths that require markers.  It takes the first path still short of its
+count and tries the sites on it, the site serving the most such paths first, then the earliest.
+A site on a path already covered, or on a path requiring none, would give that path a marker more
+than it needs, so it is never a candidate.  When the only sites left for a path are such places,
+the search backs out and rejects the placement before; only when every placement is rejected is it
+an error.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from ..nodes import BLOCK_ENTRY, BLOCK_EXIT
 
@@ -78,6 +85,21 @@ class _Site:
     index: int
 
 
+@dataclass(frozen=True)
+class _Path:
+    """One producer -> consumer path: the sites it crosses, and how many markers it requires.
+
+    `got` is what reaches the consumer with no marker on the way, `want` what it requires, and
+    `chain` the nodes from the producer to the consumer, for the report.
+    """
+    sites:    tuple
+    move:     int
+    consumer: tuple
+    chain:    tuple
+    got:      int
+    want:     int
+
+
 class ValuePlacementSolver:
     """Solve def placement for one register.
 
@@ -87,12 +109,12 @@ class ValuePlacementSolver:
                    lost -- and the walk takes them, which is how a marker that fires once per trip
                    is told from one that fires once.
     `block_of`   -- node -> the BLOCK that emits it, when a caller expands one block into several
-                   nodes (one per frame it runs under).  A marker is static, so it is on every
-                   node of its block at once.  Identity by default, which is one node per block.
-    `pins`       -- {node: step}.  An access this graph cannot see: a consumer runs PAST `node`
-                   and reads `step` further on than WHAT THAT PATH LAST PRODUCED.  No constant
-                   would be right -- the node is reached in more than one frame -- so the walk
-                   carries the producer and checks the pin against it, like any other access.
+                   nodes (one per frame it runs under).  Identity by default, which is one node
+                   per block.
+    `pins`       -- {node: step}.  A required endpoint this graph cannot see: a consumer runs PAST
+                   `node` and reads `step` further on than WHAT THAT PATH LAST PRODUCED.  It adds
+                   the path from that producer to `node`; a sealed sink emits nothing, so its own
+                   windows host no marker.
     `edge_trips` -- `(src, dst) -> trips`, the frame graph: which trip counts an edge admits.
                    Two arms written by different passes can be mutually exclusive, and the CFG
                    alone cannot say so -- it offers the walk paths no trip count takes, and a
@@ -113,10 +135,6 @@ class ValuePlacementSolver:
         self._block_of = block_of or (lambda node: node)
         self._pins = {node: int(step) for node, step in (pins or {}).items()
                       if node in accesses and int(step)}
-        self._memo = {}
-        self._head = {}
-        for node in sorted(accesses, key=repr):
-            self._head.setdefault(self._block_of(node), node)
 
     # ------------------------------------------------------------------ domain
     def _norm(self, v):
@@ -133,273 +151,163 @@ class ValuePlacementSolver:
         """The window boundaries of `node`: ENTRY, each access, EXIT."""
         return [BLOCK_ENTRY] + [a.node for a in (self._acc.get(node) or ())] + [BLOCK_EXIT]
 
-    # ------------------------------------------------------------------ the walk
-    def _step(self, steps, node, index, value, crossed):
-        """Cross one window, applying the marker standing in it."""
-        site = _Site(node, index)
-        crossed.setdefault(site, set()).add(value)
-        step = steps.get(site)
-        return value if step is None else self._norm(value + step)
+    def _walk_succs(self, node, trips, seen_blocks):
+        """The successors a walk at `node` may take, with the trips and visit counts past each.
 
-    def _walk(self, steps):
-        """Memoized `_walk_paths`: the walk is a function of the sites alone, and the search asks
-        for the same sites many times over -- once per candidate it scores, again when it takes
-        one."""
-        key = frozenset(steps.items())
-        hit = self._memo.get(key)
-        if hit is None:
-            hit = self._walk_paths(steps)
-            self._memo[key] = hit
-        return hit
-
-    def _walk_paths(self, steps):
-        """Carry the value along every path from the entry.
-
-        Returns `(wrong, order, crossed)`.  `wrong[(node, index)]` is every value that access
-        was entered with and should not have been; a wrong access CONTINUES with what it
-        required, so one missing def is reported where it is missing instead of colouring every
-        access behind it.  `order` carries each failure's own CHAIN -- the path that reached it,
-        and the only sites that can change what it is entered with.
-
-        A pin is checked here, like every other access.  It requires `step` past WHAT THIS PATH
-        LAST PRODUCED, so the walk carries that producer alongside the value: two paths into one
-        pinned node owe different amounts when they produced different amounts, and a marker
-        standing where both cross cannot settle both.
+        A BLOCK MAY BE RE-ENTERED ONCE.  The second trip is what tells a marker that fires once
+        per trip from one that fires once; a third repeats what the second already showed.
         """
-        work = [((self._entry,), self._norm(self._entry_value), None, None,
-                 {self._block_of(self._entry): 1})]
-        wrong, order, crossed, logged = {}, [], {}, set()
-        while work:
-            chain, value, produced, trips, seen_blocks = work.pop()
-            node = chain[-1]
-            value = self._step(steps, node, 0, value, crossed)
-            for index, req in enumerate(self._reqs(node)):
-                if value != req:
-                    # ONE ENTRY PER PATH, not per value.  Two arms can reach the same access with
-                    # the same wrong value, and each is fixed by a site on ITS OWN arm.  Keeping
-                    # only the first chain hides the other arm's sites from `_candidates`, so the
-                    # placement that arm needs is never offered and the search exhausts.
-                    key = (node, index)
-                    wrong.setdefault(key, set()).add(value)
-                    if (key, value, chain) not in logged:
-                        logged.add((key, value, chain))
-                        order.append((key, chain, index))
-                    value = req
-                produced = req
-                value = self._step(steps, node, index + 1, value, crossed)
-            pin = self._pins.get(node)
-            if pin is not None and produced is not None:
-                want = self._norm(produced + pin)
-                if value != want:
-                    key = (node, len(self._reqs(node)))
-                    wrong.setdefault(key, set()).add(value)
-                    if (key, value, chain) not in logged:
-                        logged.add((key, value, chain))
-                        order.append((key, chain, key[1]))
-                    value = want
-            # A BLOCK MAY BE RE-ENTERED ONCE.  The second trip is what tells a marker that fires
-            # once per trip from one that fires once -- cut the path at the first re-entry and the
-            # loop-carried def is lost, so the body rotates nothing.  A third trip repeats what
-            # the second already showed, so twice is both enough and finite.
-            for succ in self._succs.get(node, ()):
-                if succ not in self._acc or seen_blocks.get(self._block_of(succ), 0) >= 2:
-                    continue
-                ahead = trips
-                if self._trips is not None:
-                    admits = self._trips(self._block_of(node), self._block_of(succ))
-                    if admits is not None:
-                        ahead = admits if trips is None else (trips & admits)
-                        if not ahead:
-                            continue      # no trip count takes this edge after this path
-                nxt = dict(seen_blocks)
-                nxt[self._block_of(succ)] = nxt.get(self._block_of(succ), 0) + 1
-                # The producer crosses the edge in the same frame as the value it is compared to.
-                carried = None if produced is None else self._fwd(produced, node, succ)
-                work.append((chain + (succ,), self._fwd(value, node, succ), carried, ahead, nxt))
-        return wrong, order, crossed
+        for succ in self._succs.get(node, ()):
+            if succ not in self._acc or seen_blocks.get(self._block_of(succ), 0) >= 2:
+                continue
+            ahead = trips
+            if self._trips is not None:
+                admits = self._trips(self._block_of(node), self._block_of(succ))
+                if admits is not None:
+                    ahead = admits if trips is None else (trips & admits)
+                    if not ahead:
+                        continue      # no trip count takes this edge after this path
+            nxt = dict(seen_blocks)
+            nxt[self._block_of(succ)] = nxt.get(self._block_of(succ), 0) + 1
+            yield succ, ahead, nxt
 
-    def _want(self, node, index):
-        """The value access `index` of `node` requires. The pin's index is past the last one."""
-        reqs = self._reqs(node)
-        return reqs[index] if index < len(reqs) else None
-
-    def _path_sites(self, chain, index):
-        """The sites the path to this failing access crossed BEFORE it, earliest first.
-
-        Reading the candidates off the walk is the point: a site the path never runs through
-        cannot change what the access at its end is entered with.
-
-        Only phase boundaries are sites: a marker between two accesses wanting the same value
-        leaves one of them wrong, so no placement ever uses one.
-        """
+    # ------------------------------------------------------------------ the paths
+    def _paths(self):
+        """Every producer -> consumer path the frame graph takes, in discovery order."""
         out, seen = [], set()
-        for position, node in enumerate(chain):
-            if node in self._pins:
-                continue          # a sealed sink emits nothing, so it can host no marker
+
+        def record(sites, move, consumer, chain, got, want):
+            key = (sites, move, consumer)
+            if key not in seen:
+                seen.add(key)
+                out.append(_Path(sites, move, consumer, chain, got, want))
+
+        start = self._norm(self._entry_value)
+        work = [(self._entry, start, False, (), (self._entry,), None,
+                 {self._block_of(self._entry): 1})]
+        while work:
+            node, value, produced, sites, chain, trips, seen_blocks = work.pop()
+            sites += (_Site(node, 0),)
             reqs = self._reqs(node)
-            last = index if position == len(chain) - 1 else len(reqs)
-            for window in range(last + 1):
-                if 0 < window < len(reqs) and reqs[window - 1] == reqs[window]:
-                    continue
-                site = _Site(node, window)
-                if site not in seen:
-                    seen.add(site)
-                    out.append(site)
+            for index, req in enumerate(reqs):
+                record(sites, self._norm(req - value), (node, index), chain, value, req)
+                value, produced = req, True
+                sites, chain = (_Site(node, index + 1),), (node,)
+            pin = self._pins.get(node)
+            if pin is not None and produced:
+                want = self._norm(value + pin)
+                record(sites, self._norm(pin), (node, len(reqs)), chain, value, want)
+            for succ, ahead, nxt in self._walk_succs(node, trips, seen_blocks):
+                work.append((succ, self._fwd(value, node, succ), produced, sites,
+                             chain + (succ,), ahead, nxt))
         return out
-
-    @staticmethod
-    def _settles(before, after, key):
-        """Keep a candidate that CHANGES what the program leaves wrong.
-
-        NOTHING ELSE IS A REASON TO DROP ONE.  Settling one access moves what the ones behind it
-        see, so a rule admitting only harmless trials admits only the ones needing no further
-        work; and on a two-generation ring a target reached by two predecessors can never have
-        its wrong set emptied by a single marker, so a subset test refuses every trial there and
-        a placeable program reports as unplaceable.  Which trials lead anywhere is the SEARCH's
-        question -- `_search` backtracks over both the site and which access to settle, and the
-        site memo is what keeps that finite.
-        """
-        return after != before
 
     # ------------------------------------------------------------------ placement
     def solve(self, on_conflict):
-        """[Placement], deterministically ordered.  `on_conflict(kind, detail)` reports a move no
-        static site can carry; it is expected to raise.
-
-        A SEARCH, not one greedy walk down a branch.  Each round takes the first access still
-        entered with the wrong value and tries the sites its failing path crossed, best first --
-        fewest left wrong, then the EARLIEST on the path, which is where the old value stops
-        being live.  A choice that strands a later access is abandoned and the next site tried
-        in its place; only when every site of every choice is spent is the move uncarryable.
-
-        A pin is one of those accesses -- nothing seeds it and nothing resolves it afterwards.
-        It is checked in the walk against what its path last produced, so a site only the
-        longer path crosses is the only one that can settle it, and the shorter path, which
-        already stands where its consumer reads, asks for nothing.
-        """
-        stuck = []
-        _sn = set()
-        found = self._search({}, _sn, stuck, 0)
-        import os as _o
-        if _o.environ.get('VPC') and found is None:
-            with open(_o.environ['VPC'],'a') as _f:
-                _f.write('EXHAUST states=%d stuck=%d mod=%r pins=%d acc=%d\n' % (
-                    len(_sn), len(stuck), self._mod, len(self._pins), len(self._acc)))
-        if found is None:
-            if not stuck:
-                wrong, order, _crossed = self._walk({})
-                target = next((item for item in order), None)
-                if target is not None:
-                    stuck = [(0, wrong, target, {})]
-            if not stuck:
+        """[Placement], deterministically ordered.  `on_conflict(kind, detail)` reports a path no
+        placement can serve; it is expected to raise."""
+        paths = self._paths()
+        for path in paths:
+            if path.move < 0:
+                self._report(on_conflict, path)
                 return []
-            _depth, wrong, target, _at = max(stuck, key=lambda item: item[0])
-            (node, index), chain, _idx = target
-            source = chain[-2] if len(chain) > 1 else node
-            self._report(on_conflict, node, source,
-                         sorted(wrong[(node, index)])[0], self._pin_want(node, index, chain))
+        chosen, failed = self._search(paths)
+        if chosen is None:
+            self._report(on_conflict, failed)
             return []
-        return self._emit(found)
+        return self._emit(chosen)
 
-    def _pin_want(self, node, index, chain):
-        """What this access requires, read off THIS path -- never a number of its own.
+    def _search(self, paths):
+        """Give every path exactly the markers it requires, backtracking over the choices.
 
-        A plain access states its value.  A pin states a STEP, so what it requires is whatever
-        this path last produced, that much further on; a path that produced nothing is a path
-        the pin asks nothing of, and saying "zero" there would invent the producer it lacks.
+        Returns `(sites, None)`, or `(None, path)` with the path the deepest attempt could not
+        cover.
         """
-        want = self._want(node, index)
-        if want is not None:
-            return want
-        produced = None
-        for position, walked in enumerate(chain):
-            if position and produced is not None:
-                produced = self._fwd(produced, chain[position - 1], walked)
-            reqs = self._reqs(walked)
-            if reqs:
-                produced = reqs[-1]
-        if produced is None:
-            return None
-        return self._norm(produced + self._pins.get(node, 0))
+        need = [i for i, path in enumerate(paths) if path.move > 0]
+        barred = {site for path in paths if path.move == 0 for site in path.sites}
+        on = {}
+        for i in need:
+            for site, count in Counter(paths[i].sites).items():
+                on.setdefault(site, []).append((i, count))
 
-    def _candidates(self, steps, wrong, target):
-        """Every placement that settles `target`, best first.
+        placed = {i: 0 for i in need}
+        chosen, failed = [], set()
+        deepest = [(-1, None)]
 
-        One that unsettles another access is kept: whether the program can be placed at all is
-        the SEARCH's answer, and refusing them here refuses placements that exist.
-        """
-        (node, index), chain, _idx = target
-        want = self._pin_want(node, index, chain)
-        if want is None:
-            return []                      # a pin with no producer on this path asks nothing
-        out = []
-        for rank, site in enumerate(self._path_sites(chain, index)):
-            for got in sorted(wrong[(node, index)]):
-                trial = dict(steps)
-                move = self._norm(trial.pop(site, 0) + want - got)
-                if move:
-                    trial[site] = move
-                after = self._walk(trial)[0]
-                if not self._settles(wrong, after, (node, index)):
+        def short(j):
+            return placed[j] < paths[j].move
+
+        def candidates(i):
+            out = []
+            for position, site in enumerate(dict.fromkeys(paths[i].sites)):
+                if site.node in self._pins or site in barred or site in chosen:
                     continue
-                out.append(((sum(len(v) for v in after.values()), rank), trial))
-        out.sort(key=lambda item: item[0])
-        return [trial for _score, trial in out]
+                hits = on[site]
+                if any(placed[j] + count > paths[j].move for j, count in hits):
+                    continue
+                out.append((-sum(1 for j, _count in hits if short(j)), position, site))
+            out.sort(key=lambda item: item[:2])
+            return [site for _hits, _position, site in out]
 
-    def _search(self, steps, seen, stuck, depth):
-        """Settle every access, backtracking over the choice made for each.
+        def cover():
+            key = frozenset(chosen)
+            if key in failed:
+                return False
+            target = next((i for i in need if short(i)), None)
+            if target is None:
+                return True
+            for site in candidates(target):
+                chosen.append(site)
+                for j, count in on[site]:
+                    placed[j] += count
+                if cover():
+                    return True
+                chosen.pop()
+                for j, count in on[site]:
+                    placed[j] -= count
+            if len(chosen) > deepest[0][0]:
+                deepest[0] = (len(chosen), paths[target])
+            failed.add(key)
+            return False
 
-        The memo is THE CHOSEN SITES, not what they leave wrong.  The walk is a function of the
-        sites alone, so meeting the same sites twice is pure repetition -- but two different site
-        sets that happen to leave the same accesses wrong are NOT interchangeable, and memoising
-        on the wrongness throws away every branch whose first move merely looked alike.  That is
-        the pruning that made a placeable program report as unplaceable.
-        """
-        work = [(steps, depth)]
-        while work:
-            steps, depth = work.pop()
-            key = frozenset(steps.items())
-            if key in seen:
-                continue
-            seen.add(key)
-            wrong, order, _crossed = self._walk(steps)
-            targets = list(order)
-            if not targets:
-                return steps
-            # WHICH ACCESS TO SETTLE IS ALSO A CHOICE.  Settling the earliest one first is only a
-            # preference: the site it needs can be the very site a later access needs left alone,
-            # and a search that never reconsiders the order has no way back out of that.  So every
-            # still-wrong access is a branch, earliest first, and the memo keeps repetition out.
-            branches = []
-            for target in targets:
-                branches.extend(self._candidates(steps, wrong, target))
-            if not branches:
-                stuck.append((depth, wrong, targets[0], steps))
-            # Explicit stack, not recursion: the frame memo is what bounds this walk, and a
-            # call stack would bound it first -- at Python's limit, on a graph it had not
-            # finished searching, which reads as "no placement exists".
-            for trial in reversed(branches):
-                work.append((trial, depth + 1))
-        return None
+        if cover():
+            return list(chosen), None
+        return None, deepest[0][1]
 
-    def _report(self, on_conflict, node, source, got, want):
-        """A move no site on its path can carry.  A JOIN names the block and the predecessor that
+    def _report(self, on_conflict, path):
+        """A path no placement can serve.  A JOIN names the block and the predecessor that
         delivered the wrong value; anything else names the edge."""
+        node = path.consumer[0]
+        source = path.chain[-2] if len(path.chain) > 1 else node
         kind = "join" if len(self._preds.get(node, ())) > 1 else "edge"
         block, other = self._block_of(node), self._block_of(source)
-        on_conflict(kind, (block, other, got, want) if kind == "join"
-                    else (other, block, got, want))
+        on_conflict(kind, (block, other, path.got, path.want) if kind == "join"
+                    else (other, block, path.got, path.want))
 
-    def _emit(self, steps):
-        """The chosen sites as Placements, with the value each is entered with read off a final
-        walk -- the one place that value is a fact rather than a fixpoint's opinion."""
-        crossed = self._walk(steps)[2]
+    def _emit(self, chosen):
+        """The chosen sites as Placements, with the value each is entered with read off a walk
+        that carries the markers."""
+        marked = set(chosen)
+        arrive = {}
+        work = [(self._entry, self._norm(self._entry_value), None,
+                 {self._block_of(self._entry): 1})]
+        while work:
+            node, value, trips, seen_blocks = work.pop()
+            for index, req in [(-1, None)] + list(enumerate(self._reqs(node))):
+                if req is not None:
+                    value = req
+                site = _Site(node, index + 1)
+                if site in marked:
+                    arrive.setdefault(site, set()).add(value)
+                    value = self._norm(value + 1)
+            for succ, ahead, nxt in self._walk_succs(node, trips, seen_blocks):
+                work.append((succ, self._fwd(value, node, succ), ahead, nxt))
         out = []
-        for site in sorted(steps, key=lambda s: (repr(s.node), s.index)):
+        for site in sorted(chosen, key=lambda s: (repr(s.node), s.index)):
             anchors = self._anchors(site.node)
-            arrive = sorted(crossed.get(site) or (0,))[0]
+            value = sorted(arrive.get(site) or (0,))[0]
             out.append(Placement(self._block_of(site.node),
                                  anchors[site.index], anchors[site.index + 1],
-                                 arrive, self._norm(arrive + steps[site]),
+                                 value, self._norm(value + 1),
                                  at_exit=(site.index == len(anchors) - 2)))
         return out

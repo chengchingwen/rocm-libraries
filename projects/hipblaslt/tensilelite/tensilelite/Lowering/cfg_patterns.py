@@ -729,20 +729,17 @@ class NestedPipeline(PipelinePhases):
 class TailedPipeline(PipelinePhases):
     """A pipeline the scaffold follows with a TAIL LOOP -- nested or not.
 
-    The tail consumes the pointers PAST the exit, where the solver cannot see them, so the exit
-    says what the code past it needs and the solver places it.  EVERY pointer is pinned: the
-    address (`chunk_pin`) and each rotating pointer (`buffer_pin`, which names its hop), because
-    pinning only what one analysis reads is how half a requirement gets stated.
+    The tail consumes the global-read address PAST the exit, where the solver cannot see it, so
+    the exit pins it (`chunk_pin`) and the solver places the step.  The rotating LDS pointers are
+    not pinned: the tail rebinds the read and the copy pointer to buffer 0 absolutely, so nothing
+    past the exit reads the value the loop leaves them at.
 
     It is a pattern because it is topology: whether the modelled region is the whole loop nest
     is a target fact the profile carries, not something LoopIR states.
     """
 
-    #: the rotating pointers a swap moves, in the order `SwapRegions` walks them
-    HOPS = ("ds_load", "tensor_load")
-
     #: How far past the program the tail reads: a tail is the summation REMAINDER, shorter than
-    #: one DepthU, so one chunk -- and one chunk is one turn of every ring it rides.
+    #: one DepthU, so one chunk.
     STEP = 1
 
     def match(self, fragment, profile=None):
@@ -754,7 +751,6 @@ class TailedPipeline(PipelinePhases):
 
     def emit(self, fragment, profile, *, include_dependencies=True):
         from .gir.analyses.gr_increment import GrIncrementRegions
-        from .gir.analyses.swap_regions import _units as _pointer_units
 
         gir = super().emit(
             fragment, profile, include_dependencies=include_dependencies
@@ -764,10 +760,6 @@ class TailedPipeline(PipelinePhases):
         exit_body = gir.blocks[EXIT].body
         for unit in GrIncrementRegions._units(gir, list(gir.blocks)):
             exit_body.append(Mark("chunk_pin", {"unit": unit, "step": self.STEP}))
-        for hop in self.HOPS:
-            for unit in _pointer_units(gir, hop):
-                exit_body.append(
-                    Mark("buffer_pin", {"hop": hop, "unit": unit, "step": self.STEP}))
         return gir
 
 
