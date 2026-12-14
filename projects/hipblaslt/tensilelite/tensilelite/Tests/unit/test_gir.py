@@ -437,6 +437,7 @@ def test_refill_scheduler_reports_only_value_safe_orders(vaa, valid):
 def test_value_replay_prevents_the_no_apparent_hazard_early_return(monkeypatch):
     """Reads-before-consumers can still overwrite each other without bracketing a consumer."""
     from tensilelite.LoopModel.skeleton import RefillOrder
+    from tensilelite.LoopModel.loopir import Let, Movement
 
     original = RefillOrder.schedule
     captured = []
@@ -454,10 +455,27 @@ def test_value_replay_prevents_the_no_apparent_hazard_early_return(monkeypatch):
         for refill, operations in captured
         if len(operations) > 52
     )
-    unsafe = tuple(run[index] for index in (4, 5, 38, 39, 26, 52))
-    repaired = original(refill, unsafe)
 
-    assert repaired == tuple(run[index] for index in (4, 5, 26, 38, 39, 52))
+    def pick(operand, **at):
+        """The run member bound to `at`: that operand's read, or the WMMA when `operand` is None."""
+        for op in run:
+            leaf, bound = op, {}
+            while isinstance(leaf, Let):
+                bound[leaf.axis.name] = leaf.value.args[0]
+                leaf = leaf.body[0]
+            names = ({t.local_tile.operand.name for t in leaf.transfers}
+                     if isinstance(leaf, Movement) else None)
+            if bound == {"_steady_copy": 0, **at} and names == (operand and {operand}):
+                return op
+        raise AssertionError((operand, at))
+
+    b00 = (pick("B", No=0, Ki=0, Ni=0), pick("MXSB", No=0, Ki=0, Ni=0))
+    b11 = (pick("B", No=0, Ki=1, Ni=1), pick("MXSB", No=0, Ki=1, Ni=1))
+    use11 = pick(None, No=0, Ki=1, Ni=1, Mi=0)
+    later = pick(None, No=1, Ki=1, Ni=0, Mi=0)
+    repaired = original(refill, (*b00, *b11, use11, later))
+
+    assert repaired == (*b00, use11, *b11, later)
 
 
 def test_multi_key_reads_are_tried_in_the_value_safe_order():
@@ -980,25 +998,25 @@ _WIDE_MI_FACTS = {
              'prologue_join',
              'end'],
         "kinds":
-            {'prefetch_peel': {'tensor_load': 2},
+            {'prefetch_peel': {'swap': 4, 'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
-             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue': {'gr_inc': 2, 'tensor_load': 2},
              'end': {},
-             'prologue_join': {'ds_load': 13},
-             'steady': {'ds_load': 36, 'gr_inc': 4, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
+             'prologue_join': {'ds_load': 13, 'gr_inc': 2},
+             'steady': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160},
              'steady1': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160},
-             'steady2': {'ds_load': 36, 'swap': 2, 'tensor_load': 2, 'wmma': 160}},
+             'steady2': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160}},
         "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [3, 0, 0], 3: [4, 0, 0]},
         "plan":
-            {'prefetch_peel': [2, 'de880a38b974'],
+            {'prefetch_peel': [6, '9d5e29b56cd3'],
              'prefetch_skip': [1, '36af1e7852c0'],
-             'prologue': [6, '4938ba635ff7'],
+             'prologue': [4, '383627f76652'],
              'end': [0, '4f53cda18c2b'],
-             'prologue_join': [13, '390041895ea0'],
-             'steady': [208, '4a8221522c73'],
+             'prologue_join': [15, '1d9b7297e604'],
+             'steady': [204, 'f9a679a13089'],
              'steady1': [204, '5abb3ff37dcc'],
-             'steady2': [200, '0ed93c8e6ae8']},
-        "accesses": [131, '24da9966d065'],
+             'steady2': [204, '6e683db7a08e']},
+        "accesses": [131, '2048e861179f'],
         "edges":
             [['prologue', 'prefetch_peel', 2, 2, False],
              ['prologue', 'prefetch_skip', 2, 1, False],
@@ -1046,21 +1064,21 @@ _WIDE_MI_FACTS = {
             ['prologue', 'steady', 'prefetch_peel', 'prefetch_skip', 'prologue_join',
              'end'],
         "kinds":
-            {'prefetch_peel': {'tensor_load': 2},
+            {'prefetch_peel': {'swap': 4, 'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
-             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue': {'gr_inc': 2, 'tensor_load': 2},
              'end': {},
-             'prologue_join': {'ds_load': 26},
+             'prologue_join': {'ds_load': 26, 'gr_inc': 2},
              'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160}},
         "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0]},
         "plan":
-            {'prefetch_peel': [2, 'f6642e2b9b3e'],
+            {'prefetch_peel': [6, 'ce3723237b99'],
              'prefetch_skip': [1, '36af1e7852c0'],
-             'prologue': [6, 'd02dec85ae5e'],
+             'prologue': [4, '4a8720dd7f29'],
              'end': [0, '4f53cda18c2b'],
-             'prologue_join': [26, 'c32d3f272d11'],
-             'steady': [242, 'b52c40d43aa8']},
-        "accesses": [110, '25a5c051c800'],
+             'prologue_join': [28, '1fb081ba047c'],
+             'steady': [242, '17127ea347a5']},
+        "accesses": [110, '6cabfdc576db'],
         "edges":
             [['prologue', 'prefetch_peel', 4, 2, False],
              ['prologue', 'prefetch_skip', 4, 1, False],
@@ -1104,26 +1122,26 @@ _WIDE_MI_FACTS = {
              'prologue_join',
              'end'],
         "kinds":
-            {'prefetch_peel': {'tensor_load': 2},
+            {'prefetch_peel': {'swap': 4, 'tensor_load': 2},
              'prefetch_skip': {'guard_anchor': 1},
-             'prologue': {'gr_inc': 2, 'swap': 2, 'tensor_load': 2},
+             'prologue': {'gr_inc': 2, 'tensor_load': 2},
              'end': {},
-             'prologue_join': {'ds_load': 26},
-             'steady': {'ds_load': 72, 'gr_inc': 4, 'swap': 8, 'tensor_load': 2, 'wmma': 160},
+             'prologue_join': {'ds_load': 26, 'gr_inc': 2},
+             'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
              'steady1': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160},
-             'steady2': {'ds_load': 72, 'swap': 4, 'tensor_load': 2, 'wmma': 160}},
+             'steady2': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160}},
         "generations":
             {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0], 5: [4, 0, 0]},
         "plan":
-            {'prefetch_peel': [2, 'f6642e2b9b3e'],
+            {'prefetch_peel': [6, 'ce3723237b99'],
              'prefetch_skip': [1, '36af1e7852c0'],
-             'prologue': [6, 'd02dec85ae5e'],
+             'prologue': [4, '4a8720dd7f29'],
              'end': [0, '4f53cda18c2b'],
-             'prologue_join': [26, 'c32d3f272d11'],
-             'steady': [246, '45f272827aa0'],
+             'prologue_join': [28, '1fb081ba047c'],
+             'steady': [242, 'e6a0ce830f0b'],
              'steady1': [242, '9be6f4c445ff'],
-             'steady2': [238, '1fce031eeee3']},
-        "accesses": [262, '94b093ffde2d'],
+             'steady2': [242, 'a13b36264560']},
+        "accesses": [262, '31cf22182157'],
         "edges":
             [['prologue', 'prefetch_peel', 4, 2, False],
              ['prologue', 'prefetch_skip', 4, 1, False],
@@ -1781,10 +1799,10 @@ def test_demand_propagates_back_through_accessless_blocks_to_the_earliest_point(
     assert (places[0].from_value, places[0].to_value) == (0, 1)
 
 
-def test_demand_from_two_successors_must_agree_to_share_one_exit_def():
-    """One register, one exit: two successors demanding different values cannot share a def at the
-    predecessor's exit.  If the fixpoint quietly picked one, the other path would run with the
-    wrong buffer — the silent-wrong-answer this layer exists to prevent."""
+def test_two_successors_share_only_the_steps_both_need():
+    """Each marker advances one step and a window holds at most one.  t needs two steps from a, and
+    its path has only two windows: a's exit and t's head.  The step at a's exit is also on s's path
+    and is all s needs, so s's head stays empty; a third marker there would carry s past 1."""
     a, s, t = N("copy@a"), N("copy@s"), N("copy@t")
     acc = {"a": [RequiredValue("a", a, 0)], "s": [RequiredValue("s", s, 1)], "t": [RequiredValue("t", t, 2)]}
     succs, preds = {"a": ["s", "t"], "s": [], "t": []}, {"a": [], "s": ["a"], "t": ["a"]}
@@ -1792,14 +1810,12 @@ def test_demand_from_two_successors_must_agree_to_share_one_exit_def():
     places = ValuePlacementSolver(acc, preds, succs, lambda x, y: 0, "a", 0, modulus=4).solve(
         lambda kind, detail: seen.append(kind))
     assert seen == [], seen
-    # s and t each have ONE predecessor, so each transition is legally realized at that successor's
-    # HEAD -- two distinct defs, never one shared exit def at `a`.
-    assert not any(pl.at_exit for pl in places), places
     by_block = {pl.block: pl for pl in places}
-    assert set(by_block) == {"s", "t"}, places
-    assert by_block["s"].to_value == 1 and by_block["t"].to_value == 2
-    assert by_block["s"].from_value == 0 and by_block["t"].from_value == 0
-    assert by_block["s"].after == BLOCK_ENTRY and by_block["s"].before is s
+    assert set(by_block) == {"a", "t"} and len(places) == 2, places
+    assert by_block["a"].after is a and by_block["a"].at_exit
+    assert (by_block["a"].from_value, by_block["a"].to_value) == (0, 1)
+    assert by_block["t"].after == BLOCK_ENTRY and by_block["t"].before is t
+    assert (by_block["t"].from_value, by_block["t"].to_value) == (1, 2)
 
 
 # ------------------------------------------------------------------------------------------------

@@ -15,6 +15,7 @@ from tensilelite.LoopModel.loopir import (
 )
 from tensilelite.Lowering.cfg_patterns import CfgPattern, LinearPhase
 from tensilelite.Lowering.gir import check_plan
+from tensilelite.Lowering.gir.nodes import EXIT
 from tensilelite.Lowering.loopir_to_gir import lower_to_gir
 from test_loopmodel import BF16_NT_KMN, decode_theta, theta
 
@@ -46,8 +47,8 @@ def test_rewritten_loopir_relowers_from_the_new_tree():
         rewritten,
         include_dependencies=False,
     )
-    assert set(before.blocks) == {"entry", "entry_exit"}
-    assert set(after.blocks) == {"drain", "drain_exit"}
+    assert set(before.blocks) == {"entry", "entry_exit", EXIT}
+    assert set(after.blocks) == {"drain", "drain_exit", EXIT}
     assert before.edge_semantics != after.edge_semantics
 
 
@@ -114,7 +115,8 @@ def test_opaque_id_gir_reaches_contract_and_emit_plan():
         gir,
         verify=True,
     )
-    assert set(result.emit_plan) == {"node_17"}
+    assert set(result.emit_plan) == {"node_17", EXIT}
+    assert result.emit_plan[EXIT] == []
     assert result.contract.actions
     assert result.program.blocks["node_17"].block_role == BlockRole()
 
