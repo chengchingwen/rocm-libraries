@@ -523,7 +523,7 @@ class Stub:
                      "tdmPairOnEveryWave", "removeStaggerCopies", "tdmHalfPlrReenableSgprs",
                      "removeStaggerIncs", "graIncrementMask", "graIncrementMaskSilenced",
                      "graPrefetchSilenceIsLive", "rapTdmPrefetchIsDead",
-                     "releaseGlobalReadIncsSgprsAfterTdmWaveSep",
+                     "releaseGlobalReadIncsSgprsAfterTdmWaveSep", "tdmTailUndoReadsGlobalReadIncs",
                      "hplrMasksLoopIncrement", "hplrLastIterCompare",
                      "_emitTdmWaveSetSkipSCC"):
             fn = getattr(KernelWriterAssembly, name, None)

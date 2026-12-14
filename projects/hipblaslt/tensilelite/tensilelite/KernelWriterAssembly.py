@@ -1736,18 +1736,31 @@ class KernelWriterAssembly(KernelWriter):
       return module
     if self.tdmSeparateABDescriptors(kernel) and not self.tdmFusePaired(kernel):
       return module
-    if self.states.a.numSgprGlobalReadIncs > 0:
+    if self.states.a.numSgprGlobalReadIncs > 0 and not self.tdmTailUndoReadsGlobalReadIncs(kernel, "A"):
       module.add(self.addSgprVarToPool("GlobalReadIncsA"))
-    if self.states.b.numSgprGlobalReadIncs > 0:
+    if self.states.b.numSgprGlobalReadIncs > 0 and not self.tdmTailUndoReadsGlobalReadIncs(kernel, "B"):
       module.add(self.addSgprVarToPool("GlobalReadIncsB"))
     # A scale alone on its set rides every wave and advances by its own increment in the loop.
     if kernel["ProblemType"]["MXBlockA"] and self.states.mxsa.numSgprGlobalReadIncs > 0 \
-       and not tdmRidesEveryWave(kernel, "MXSA"):
+       and not tdmRidesEveryWave(kernel, "MXSA") and not self.tdmTailUndoReadsGlobalReadIncs(kernel, "MXSA"):
       module.add(self.addSgprVarToPool("GlobalReadIncsMXSA"))
     if kernel["ProblemType"]["MXBlockB"] and self.states.mxsb.numSgprGlobalReadIncs > 0 \
-       and not tdmRidesEveryWave(kernel, "MXSB"):
+       and not tdmRidesEveryWave(kernel, "MXSB") and not self.tdmTailUndoReadsGlobalReadIncs(kernel, "MXSB"):
       module.add(self.addSgprVarToPool("GlobalReadIncsMXSB"))
     return module
+
+  def tdmTailUndoReadsGlobalReadIncs(self, kernel, tc: str) -> bool:
+    """The tail's skipped-prefetch undo reads tc's GlobalReadIncs, so the release right after setup
+    must not take it.
+
+    `tdmTailUndoSkippedPrefetch` rebases from `removeStaggerIncs`, which is GlobalReadIncs for a
+    tensor without an intact copy. With staggerUCode the release waits for removeStaggerAB, which
+    runs after the undo.
+    """
+    return bool(kernel.get("UseLoopModel", False)) and int(kernel["PrefetchGlobalRead"]) >= 2 \
+      and bool(kernel["SuppressNoLoadLoop"]) and not kernel["NoTailLoop"] \
+      and not self.states.staggerUCode \
+      and self._isTdmTensor(kernel, tc) and tc not in self.removeStaggerCopies(kernel)
 
 
   def defineVariableSgprs(self, kernel):
