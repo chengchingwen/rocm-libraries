@@ -1299,7 +1299,8 @@ def deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSk
   # every trip and its ring is `U + P/2` -- a count HalfPLR cannot spell. Say so instead of
   # writing VgprAlloc = PLR + 1, which is the wrong ring for it.
   allInner = Order.allInnerOperand(state["WmmaInnerOrder"])
-  if allInner and int(state["HalfPLR"]) & (0x01 if allInner == "A" else 0x02):
+  spelled = int(state.get("_HalfPLRSpelled", state["HalfPLR"]))
+  if allInner and spelled & (0x01 if allInner == "A" else 0x02):
     reject(state, printRejectionReason,
            "HalfPLR halves %s, but WmmaInnerOrder=%s (%s) leaves %s all-inner, whose ring is "
            "not PrefetchLocalRead%s + 1; state VgprAlloc%s directly"
@@ -1348,9 +1349,9 @@ def halfPlrRingCutByTheOtherOperand(state, printRejectionReason) -> bool:
   to an axis only the other operand varies over, that foreign axis is what rotates the buffer,
   and the ring it needs is not PLR + 1 -- so the count has to be stated rather than spelled.
   """
-  # `_HalfPLR` is the LEGACY request and is 0 under the loop model; the dial is `HalfPLR`,
-  # which `halfPlrLoopModelDials` has already finalized by here.
-  half = int(state.get("HalfPLR", 0) or 0)
+  # `_HalfPLR` is the LEGACY request and is 0 under the loop model. Only a ring HalfPLR spelled
+  # is judged: a VgprAlloc that was stated is already the count this asks for.
+  half = int(state.get("_HalfPLRSpelled", 0) or 0)
   if not half or not state.get("LoopOrder"):
     return False
   walked = Order.axes(state)["axes"]
@@ -5621,6 +5622,9 @@ class Solution(collections.abc.Mapping):
     halfPlr = int(state["HalfPLR"])
     globalPlr = max(0, int(state["PrefetchLocalRead"]))
     plr = 2 * globalPlr
+    # The bits whose VgprAlloc this writes. Only those rings are SPELLED by HalfPLR; a bit the
+    # reverse mark sets, or one stated beside its VgprAlloc, carries a count that was stated.
+    state["_HalfPLRSpelled"] = 0
     for bit, side in ((0x01, "A"), (0x02, "B")):
       vgName, plrName, vaName = "VgprGroup" + side, "PrefetchLocalRead" + side, "VgprAlloc" + side
       # PrefetchLocalRead{A,B}=0 is a real value, so test against -1 rather than falsiness.
@@ -5637,6 +5641,8 @@ class Solution(collections.abc.Mapping):
                         "HalfPLR=%u gives %s VgprAlloc%s=%d (PrefetchLocalRead%s=%d plus the "
                         "half); got %d"
                         % (halfPlr, side, side, plr + 1, side, plr, _stated(vaName)))
+        if _stated(vaName) is None:
+          state["_HalfPLRSpelled"] |= bit
         state[vgName], state[plrName], state[vaName] = 2, plr, plr + 1
       else:
         # An auto PrefetchLocalRead<side> takes the global count, so the half is readable now:
