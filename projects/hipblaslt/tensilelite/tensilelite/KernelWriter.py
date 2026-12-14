@@ -7817,20 +7817,23 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       moduleMacroDTLLWVgpr, vgprLW = self.tailLoopAllocDTLLWVgpr(kernel)
       module.add(moduleMacroDTLLWVgpr)
 
-      # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Per
-      # descriptor the owners map names: (MXSA,MXSB) is a second one and owes its own chunks.
+      # Ahead of removeStaggerAB, which consumes GlobalReadIncs and then UNDEFs it.  Per tensor,
+      # in removeStaggerAB's order: a scale owes its own chunks.
       if kernel.get("UseLoopModel", False) and kernel["PrefetchGlobalRead"] >= 2 \
          and kernel["SuppressNoLoadLoop"]:
-        _tailOwners = tuple(self.tdmDescriptorOwners(kernel))
-        if _tailOwners:
+        _tailTPs = [tensorParametersA]
+        _tailTPs += [tP["MX"] for tP in (tensorParametersA, tensorParametersB) if "MX" in tP]
+        _tailTPs.append(tensorParametersB)
+        _tailUndo = [self.tdmTailUndoSkippedPrefetch(kernel, tP) for tP in _tailTPs]
+        if any(m.count() for m in _tailUndo):
           _skipSkipped = Label(self.labels.getNameInc("SkipTdmTailSkippedPrefetch"), "")
           module.add(SCmpEQU32(
               src0=sgpr("OrigLoopCounter"), src1=0,
               comment="the main loop never ran: no prefetch arm to undo"))
           module.add(SCBranchSCC1(
               labelName=_skipSkipped.getLabelName(), comment="K < DepthU"))
-          for _tcTail in _tailOwners:
-            module.add(self.tdmTailUndoSkippedPrefetch(kernel, _tcTail))
+          for _m in _tailUndo:
+            module.add(_m)
           module.add(_skipSkipped)
 
       is_wmma_v3 = self.states.asmCaps.get("HasWMMA_V3", False)

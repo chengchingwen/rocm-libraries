@@ -521,7 +521,9 @@ class Stub:
                      "graPrefetchSilenceMask", "graSilenceLastPrefetch",
                      "_dcpTokenSide", "_dcpCurrentToken", "_dcpTdmIssueTokens",
                      "tdmPairOnEveryWave", "removeStaggerCopies", "tdmHalfPlrReenableSgprs",
-                     "removeStaggerIncs", "graIncrementMask", "releaseGlobalReadIncsSgprsAfterTdmWaveSep",
+                     "removeStaggerIncs", "graIncrementMask", "graIncrementMaskSilenced",
+                     "graPrefetchSilenceIsLive", "rapTdmPrefetchIsDead",
+                     "releaseGlobalReadIncsSgprsAfterTdmWaveSep",
                      "hplrMasksLoopIncrement", "hplrLastIterCompare",
                      "_emitTdmWaveSetSkipSCC"):
             fn = getattr(KernelWriterAssembly, name, None)
@@ -2341,6 +2343,40 @@ def test_remove_stagger_reads_the_copy_exactly_where_defined(state, staggerUCode
     reads = {tc for tc in TDM_TENSORS if writer.removeStaggerIncs(state, tc).startswith(prefix)}
     copied = staggerUCode and state["NumWaves"] > 1
     assert copies == reads == (set(TF.tdmHalfPlrMaskedIncs(state)) if copied else set())
+
+
+def _silencedMaskStates():
+    return [dict(state, UseLoopModel=1, HalfPLR=1, _HalfPLR=0, SuppressNoLoadLoop=1,
+                 ReuseAcrossPersistent=0, PrefetchGlobalRead=2, PrefetchAcrossPersistent=0,
+                 enableTDMMetadata=False)
+            for state in _acceptedMaskStates((1, 2, 4, 8))]
+
+
+@pytest.mark.parametrize("state", _silencedMaskStates(), ids=_maskStateId)
+def test_silenced_mask_zeroes_exactly_the_increments_it_names(state):
+    """The loop model's mask zeroes in place on every wave count, one wave included."""
+    writer = _definedTdmWriter()
+    zeroed = re.findall(r"s_cmov_b32 s\[sgpr(\w+?)\], 0",
+                        str(writer.graIncrementMask(state, {"tensorChar": "A"}, {"tensorChar": "B"})))
+    own = {name[len("GlobalReadIncs"):] for name in zeroed if name.startswith("GlobalReadIncs")}
+    assert own == set(TF.tdmHalfPlrMaskedIncs(state, silenced=True)), zeroed
+    assert {name for name in zeroed if not name.startswith("GlobalReadIncs")} \
+        <= _definedTdmSgprs(writer, state), zeroed
+
+
+@pytest.mark.parametrize("staggerUCode", [True, False])
+@pytest.mark.parametrize("pgr", [1, 2])
+@pytest.mark.parametrize("state", _silencedMaskStates(), ids=_maskStateId)
+def test_silenced_tail_reads_the_copy_exactly_where_defined(state, pgr, staggerUCode):
+    """The last trip is always silenced, so the tail reads a copy of every increment the mask
+    zeroes: removeStagger does, and so does the skipped-prefetch undo of PrefetchGlobalRead >= 2."""
+    state = dict(state, PrefetchGlobalRead=pgr)
+    writer = _definedTdmWriter(staggerUCode)
+    prefix = "tdmRemoveStaggerIncs"
+    copies = {name[len(prefix):] for name in _definedTdmSgprs(writer, state) if name.startswith(prefix)}
+    reads = {tc for tc in TDM_TENSORS if writer.removeStaggerIncs(state, tc).startswith(prefix)}
+    copied = staggerUCode or pgr >= 2
+    assert copies == reads == (set(TF.tdmHalfPlrMaskedIncs(state, silenced=True)) if copied else set())
 
 
 @pytest.mark.parametrize("mx", ["mx_a", "mx_b", "mx"])

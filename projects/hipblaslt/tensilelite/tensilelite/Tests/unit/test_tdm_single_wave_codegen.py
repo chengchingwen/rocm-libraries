@@ -43,13 +43,23 @@ def test_halfplr_keeps_global_read_increments(kernels):
     # increments after the unrolled loop, so they must not be cleared in place.
     halfPLR = [(name, source) for name, source, _ in kernels if "_HPLR1_" in source]
     assert halfPLR
-    for name, source in halfPLR:
+    scaffold = [(name, source) for name, source in halfPLR if "<GIR:" not in source]
+    for name, source in scaffold:
         for line in _instructions(source):
             assert not re.match(r"s_c?mov_b32 s\[sgprGlobalReadIncs[AB]\]", line), (name, line)
+    # The loop model's mask zeroes them in place, so past the loop the tail reads its copies.
+    for name, source in halfPLR:
+        if "<GIR:" not in source:
+            continue
+        insts = _instructions(source)
+        zeroed = {m.group(1) for line in insts
+                  for m in [re.match(r"s_cmov_b32 s\[sgpr(GlobalReadIncs[AB])\], 0", line)] if m}
+        tail = [line for line in insts[insts.index("label_LoopEndL:"):] if not line.startswith(".")]
+        for line in tail:
+            assert not any(re.search(r"\bsgpr%s\b" % reg, line.split(None, 1)[-1]) for reg in zeroed), \
+                (name, line)
     # The comment is the SCAFFOLD's way of saying it: _HalfPLR is 0 under the loop model, where
-    # GIR silences the last iterations itself and emits no such line. The clearing-in-place
-    # check above is the property, and it is asserted on both paths.
-    scaffold = [(name, source) for name, source in halfPLR if "<GIR:" not in source]
+    # GIR silences the last iterations itself and emits no such line.
     assert scaffold, "no scaffold HalfPLR kernel left to check the marker on"
     for name, source in scaffold:
         assert "no increment on the last iters" in source, name

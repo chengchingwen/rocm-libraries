@@ -702,7 +702,7 @@ def tdmPairOnEveryWave(ks, tcA, tcB):
     return tdmRidesEveryWave(ks, tcA) and tdmRidesEveryWave(ks, tcB)
 
 
-def tdmHalfPlrMaskedIncs(ks):
+def tdmHalfPlrMaskedIncs(ks, silenced=False):
     """Tensors whose own GlobalReadIncs HalfPLR's last-iteration mask zeroes.
 
     Parity and shared sets advance through a shadow increment, which the mask zeroes instead. A
@@ -711,10 +711,16 @@ def tdmHalfPlrMaskedIncs(ks):
     pair, the data tensor beside a shared scale set and a stashed scale there, and a lone scale
     on a parity row. One wave masks its increments in a temporary and keeps GlobalReadIncs, except
     on the subtile path, which zeroes every live tensor's own. Empty for HalfPLR 0.
+
+    `silenced` asks for the loop model's mask instead, which zeroes the advance of every
+    silenced prefetch whatever `_HalfPLR` says, and has no temporary on one wave either.
     """
-    if not ks.get("_HalfPLR"):
+    if silenced:
+        if ks.get("NumWaves", 1) <= 1:
+            return ("A", "B") + tdmLiveScales(ks)
+    elif not ks.get("_HalfPLR"):
         return ()
-    if ks.get("NumWaves", 1) <= 1:
+    elif ks.get("NumWaves", 1) <= 1:
         return ("A", "B") + tdmLiveScales(ks) if ks.get("UseSubtileImpl") else ()
     if tdmSharedScaleSetActive(ks):
         return ("B" if tdmSharedScaleSetOwner(ks) == "A" else "A",) + tdmStashedMembers(ks)

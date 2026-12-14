@@ -2115,8 +2115,8 @@ class KernelWriterAssembly(KernelWriter):
          and not tdmSharedScaleSetActive(kernel):
         module.add(self.defineSgpr("tdmMXSAMXSBIncs", 1))
 
-    # HalfPLR's last-iteration mask zeroes the GlobalReadIncs of a set that advances by its
-    # own increment; removeStagger rebases that set for the K tail from this intact copy.
+    # The last-iteration mask zeroes the GlobalReadIncs of a set that advances by its own
+    # increment; the K tail rebases that set from this intact copy.
     for tc in self.removeStaggerCopies(kernel):
       module.add(self.defineSgpr("tdmRemoveStaggerIncs%s" % tc, 1))
     # Single-wave (NumWaves == 1): descriptors are independent, so TDMSplit
@@ -7491,7 +7491,7 @@ class KernelWriterAssembly(KernelWriter):
     if loopIdx == self.states.unrollIdx and not self.states.globalReadIncsUseVgpr \
         and tc in self.removeStaggerCopies(kernel):
       module.add(SMovB32(dst=sgpr("tdmRemoveStaggerIncs%s" % tc), src=self.globalReadIncsOperand(tc, loopIdx),
-                         comment="HalfPLR's mask zeroes GlobalReadIncs%s; removeStagger reads this copy" % tc))
+                         comment="the last-iteration mask zeroes GlobalReadIncs%s; the tail reads this copy" % tc))
     return Module("graIncrements (Empty)") if self.dontAppendCode else module
 
   ##############################################################################
@@ -9034,19 +9034,27 @@ class KernelWriterAssembly(KernelWriter):
     return module
 
   def removeStaggerCopies(self, kernel) -> tuple:
-    """Tensors that keep an intact increment copy for removeStagger.
+    """Tensors that keep an intact increment copy for the K tail.
 
     tdmHalfPlrMaskedIncs on more than one wave, in kernels that emit removeStagger at all
     (staggerUCode). One-wave kernels read GlobalReadIncs.
+
+    The loop model's silenced mask zeroes in place on every wave count, and its last trip is
+    always silenced, so the tail always finds those increments zeroed. Besides removeStagger, the
+    skipped-prefetch undo of PrefetchGlobalRead >= 2 reads them.
     """
+    if self.graIncrementMaskSilenced(kernel):
+      if not self.states.staggerUCode and kernel["PrefetchGlobalRead"] < 2:
+        return ()
+      return tdmHalfPlrMaskedIncs(kernel, silenced=True)
     if not self.states.staggerUCode or kernel["NumWaves"] <= 1:
       return ()
     return tdmHalfPlrMaskedIncs(kernel)
 
   def removeStaggerIncs(self, kernel, tc: str) -> str:
-    """The SGPR removeStagger rebases tc's descriptor with for the K tail.
+    """The SGPR the K tail rebases tc's descriptor with.
 
-    HalfPLR's last-iteration mask zeroes the GlobalReadIncs of a tensor that advances by its own
+    The last-iteration mask zeroes the GlobalReadIncs of a tensor that advances by its own
     increment, so that tensor reads the copy graIncrements primed before the main loop.
     """
     if tc in self.removeStaggerCopies(kernel):
@@ -29411,15 +29419,7 @@ class KernelWriterAssembly(KernelWriter):
         mod.add(comp.resetTensorDimForTail(descSgprName(1), tmpSgpr.idx, tdmDescIdx, self, sizeShifter, isMXS, isSparseTrack, isMetadata))
     return mod
 
-  def _tdmChunkStrideSgpr(self, kernel: Mapping, tc: str) -> str:
-    """The register holding ONE chunk of `tc`'s descriptor advance, per wave.
-
-    A fused movement folds the stride into its set's shared register and returns the per-operand
-    `GlobalReadIncs*` to the pool, so only an unfused operand keeps its own.
-    """
-    return tdmSetIncsSgpr(kernel, tc)
-
-  def tdmTailUndoSkippedPrefetch(self, kernel: Mapping, tc: str) -> Module:
+  def tdmTailUndoSkippedPrefetch(self, kernel: Mapping, tP: Mapping) -> Module:
     """Back off the advances whose paired prefetch `skipPGR` skipped.
 
     `skipPGR` drops a prefetch's LOAD but not its INCREMENT, so the single-trip arm reaches the
@@ -29431,28 +29431,28 @@ class KernelWriterAssembly(KernelWriter):
     `T` is `OrigLoopCounter`, the trips THIS workgroup ran: already divided by GlobalSplitU and
     already carrying the remainder workgroups' +1.  A pipeline that filled skipped none and
     clamps to zero; `T == 0` never reaches here.
+
+    Per tensor, the way removeStagger rebases: the silenced mask has zeroed the set's shadow
+    increment, and an every-wave pair's own, before any tail runs, so each wave backs its
+    descriptor off by the chunks of the tensor it carries, from removeStaggerIncs.
     """
+    tc = tP["tensorChar"]
     mod = Module(f"TDM tail: undo the prefetch skipPGR skipped ({tc})")
     if not kernel.get("UseLoopModel", False) or int(kernel["PrefetchGlobalRead"]) < 2:
       return mod
-    if not kernel["SuppressNoLoadLoop"]:
-      return mod
-    # Under wave separation B rides A's descriptor, so only the owner backs off.
-    if not self.tdmIssuesOwnLoad(kernel, tc):
+    if not kernel["SuppressNoLoadLoop"] or not self._isTdmTensor(kernel, tc):
       return mod
     pgr = int(kernel["PrefetchGlobalRead"])
-    inc = self._tdmChunkStrideSgpr(kernel, tc)
-    with self.allocTmpSgpr(1, tag="tdmTailSkippedPrefetch") as t:
+    with self.allocTmpSgpr(2, 2, tag="tdmTailSkippedPrefetch") as t:
       n = t.idx
-      mod.add(SSubI32(dst=sgpr(n), src0=pgr, src1=sgpr("OrigLoopCounter"),
-                      comment=f"PGR({pgr}) - T: prefetch loads the skipPGR arm never issued"))
-      mod.add(SMaxI32(dst=sgpr(n), src0=sgpr(n), src1=0,
+      mod.add(SSubI32(dst=sgpr(n), src0=sgpr("OrigLoopCounter"), src1=pgr,
+                      comment=f"T - PGR({pgr}): back off the prefetch loads the skipPGR arm never issued"))
+      mod.add(SMinI32(dst=sgpr(n), src0=sgpr(n), src1=0,
                       comment="a pipeline that filled skipped none"))
-      mod.add(SMulI32(dst=sgpr(n), src0=sgpr(n), src1=sgpr(inc), comment="chunks -> bytes"))
-      mod.add(SSubU32(dst=sgpr(f"tdm{tc}Group0+2"), src0=sgpr(f"tdm{tc}Group0+2"), src1=sgpr(n),
-                      comment="back to the chunk the tail reads"))
-      mod.add(SSubBU32(dst=sgpr(f"tdm{tc}Group0+3"), src0=sgpr(f"tdm{tc}Group0+3"),
-                       src1=0, comment="borrow"))
+      mod.addModuleAsFlatItems(self.s_mul_i64_i32_u32(
+          sgpr(n), sgpr(n + 1), sgpr(n), sgpr(self.removeStaggerIncs(kernel, tc)), "chunks -> bytes"))
+      self._applyStaggerTDM(mod, kernel, tP, n, labelName="SkipTailUndoSkippedPrefetch",
+                            commentTag="skipped prefetch undo")
     return mod
 
   def tdmSetTailRegionDim(self, kernel: Mapping, tP: Mapping, region: int) -> Module:
@@ -29971,12 +29971,19 @@ class KernelWriterAssembly(KernelWriter):
         tdm=bool(kernel.get("enableTDMA", False) and kernel.get("enableTDMB", False)),
         metadata=True)
 
+  def graIncrementMaskSilenced(self, kernel) -> bool:
+    """Whether graIncrementMask zeroes the advances of the silenced prefetches.
+
+    A silenced load must not advance: `_HalfPLR` is the legacy arm's proxy for that and masks the
+    last iteration only, so the loop model needs the silence's own gate and width. The tail reads
+    the increments this zeroes, so it asks here too.
+    """
+    return bool(kernel.get("UseLoopModel", False)) and not kernel["_HalfPLR"] \
+        and self.graPrefetchSilenceIsLive(kernel)
+
   def graIncrementMask(self, kernel, tPA, tPB) -> Module:
     mod = Module("graIncrementMask")
-    # A silenced load must not advance: `_HalfPLR` is the legacy arm's proxy for that and
-    # masks the last iteration only, so the loop model needs the silence's own gate and width.
-    snll = bool(kernel["UseLoopModel"]) and not kernel["_HalfPLR"] \
-        and self.graPrefetchSilenceIsLive(kernel)
+    snll = self.graIncrementMaskSilenced(kernel)
     if not kernel["_HalfPLR"] and not snll:
       return mod
     # Only support TDM
