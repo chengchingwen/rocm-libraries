@@ -48,13 +48,24 @@ def trip_symbol(prog):
 
 
 def trip_limit(prog):
-    """The enumeration bound: every literal a terminator tests, plus headroom."""
-    limit = TRIP_FLOOR
+    """The enumeration bound: every literal a terminator tests, plus headroom, and two laps of
+    the steady copies past the largest of them.
+
+    The literals alone do not bound the loop.  A trip that crosses copy `p` needs a count above
+    `p`, so with more copies than the bound the back edge admits no trip, and a walk that trusts
+    the domains drops every path around it -- with them the advances the late copies owe.  Two
+    laps because the placement walk re-enters a block once: its second lap must still reach
+    every exit.
+    """
+    limit, top = TRIP_FLOOR, 0
     for blk in prog.blocks.values():
         for pred, _t in _preds_of(blk)[0]:
             if not pred.rhs.var:
-                limit = max(limit, int(pred.rhs.const) + TRIP_HEADROOM)
-    return limit
+                top = max(top, int(pred.rhs.const))
+                limit = max(limit, top + TRIP_HEADROOM)
+    copies = sum(1 for blk in prog.blocks.values()
+                 if blk.block_role.kind is BlockRoleKind.STEADY_COPY)
+    return max(limit, top + 2 * copies)
 
 
 def _holds(pred, symbol, trip):

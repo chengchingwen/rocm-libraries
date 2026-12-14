@@ -1944,6 +1944,34 @@ def test_trip_domains_include_direct_and_counted_main_loop_exits():
     assert 4 in domains.admits("steady", "steady")
 
 
+def test_trip_domains_keep_every_copy_of_a_five_copy_loop_live():
+    """More steady copies than the tested literals: the back edge still admits a trip.
+
+    With the bound taken from the literals alone, `steady3 -> steady4` and the back edge admitted
+    no trip, the placement walk dropped them, and the last copy never advanced its descriptor.
+    """
+    from tensilelite.Lowering.gir.nodes import Mark
+
+    k = _kernel(_mxf8(), _mi("fp8", (8, 8), (2, 2)), 2, 1, "KMN", 0, 0, 4)
+    k.update(WmmaInnerOrder=3, PrefetchLocalReadA=1, PrefetchLocalReadB=6,
+             VgprAllocA=2, VgprAllocB=10, SuppressNoLoadLoop=True)
+    prog = build_gir(adapter.params_to_theta(kernel_to_params(k)), loop_copies=5)
+    chain = _steady_labels(prog)
+    domains = AnalysisManager().get(TripDomains(), prog)
+
+    for src, dst in zip(chain, chain[1:] + chain[:1]):
+        assert domains.live(src, dst), (src, dst)
+    for lab in chain:
+        assert any(trip > len(chain) for trip in domains.live(lab, "end")), lab
+
+    chunks = collections.Counter()
+    for lab in chain:
+        for node in prog.blocks[lab].body:
+            if isinstance(node, Mark) and node.kind == "gr_increment":
+                chunks[node.at["unit"]] += node.at["chunks"]
+    assert chunks and all(n == len(chain) for n in chunks.values()), chunks
+
+
 def test_frame_contract_keeps_three_folded_main_loop_exit_frames():
     """Each scaffold exit gets a guard value; counted-loop edges accept only the steady arm."""
     prog = _pgr2_program()
