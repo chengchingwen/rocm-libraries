@@ -1426,9 +1426,10 @@ class PhaseBuilder:
             geometry.summation_names(self.bundle.theta)
         )
         first_body = copy_steps[0].body
+        # The dispatch sits in a reduction Loop, and an axis at extent 1 never gets one.
         reduction_axes = tuple(
             self.bundle.axis_by_name[axis.name]
-            for axis in self.bundle.theta.inner_axes()
+            for axis in self.bundle.theta.stepping_axes()
             if axis.name in summation
         )
         if not reduction_axes:
