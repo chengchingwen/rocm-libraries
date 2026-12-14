@@ -2684,7 +2684,8 @@ def test_prefetch_split_and_loop_order_gir_matrix(
             "VgprGroupB": 1,
             "VgprAllocB": 6,
             "PrefetchLocalReadA": 1,
-                "PrefetchLocalReadB": 2,
+            # One K step a trip leaves B one unit to run ahead over.
+            "PrefetchLocalReadB": 1,
         }, 6),
     ),
 )

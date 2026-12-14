@@ -136,7 +136,9 @@ def test_k_axis_read_ahead_cap_counts_vg_buffers():
     k = _kernel(_mxf8(), _mi("fp8", (8, 8), (2, 2)),
                 2, 8, loopOrder(6, 2, 1, 1), 1, 1, 4)
     k.update(LoopIters=2, WmmaInnerOrder=6, WmmaOuterOrder=2, VgprGroupB=2)
-    assert cap(k, "B") == 8
+    # B walks No2 Ni4 Ki2: sixteen tiles a trip, the No factor axis included, one per
+    # VG2-halved unit.
+    assert cap(k, "B") == 16
 
 
 def _kernel(dover, mi, pgr, plr, order, sa, sb, vw):
@@ -2156,6 +2158,31 @@ def test_read_ahead_cap_follows_the_factor_that_splits_the_unit():
     assert _b_read_ahead(5, 10) == 10
     with pytest.raises(RuntimeError, match="the most B can run ahead"):
         _b_read_ahead(5, 11)
+
+
+@pytest.mark.parametrize("outer_order,cap", ((0, 4), (1, 4), (2, 2)))
+def test_read_ahead_cap_is_the_units_one_trip_holds(outer_order, cap):
+    # loopmodel_mxf8_tn_2x1: B walks Ko2 Ki2 Ni1, four tiles a trip. Under outer order 0 and 1
+    # B's unit is the Ni tile, so four units; under 2 the walk is Ni Ko Mo Ki Mi, B's unit is
+    # both Ki tiles reused across Mo, so two.
+    from tensilelite.Components.LoopModel import Registers
+    from tensilelite.Components.LoopModel.Order import loopOrder as word
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol
+
+    def read_ahead(plr_b):
+        k = _kernel({**_mxf8(), "DepthU": 512}, _mi("fp8", (2, 1), (2, 2)),
+                    2, 1, word(1, outer_order, {"M": 2, "N": 1, "K": 2}), 0, 0, 2)
+        k.update(UseLoopModel=True, LoopIters=4, WmmaInnerOrder=1, WmmaOuterOrder=outer_order,
+                 WmmaFactorM=2, WmmaFactorN=1, WmmaFactorK=2, VectorWidthB=1,
+                 PrefetchLocalReadA=2, PrefetchLocalReadB=plr_b,
+                 ClusterLocalRead=1, ClusterLocalReadA=1, ClusterLocalReadB=0,
+                 VgprGroupA=1, VgprGroupB=1, VgprAllocA=8, VgprAllocB=5)
+        _Sol.assignLoopModelRegisters(k, Registers.calculate(k))
+        return k["PrefetchLocalReadB"]
+
+    assert read_ahead(cap) == cap
+    with pytest.raises(RuntimeError, match="PrefetchLocalReadB=%d exceeds %d" % (cap + 1, cap)):
+        read_ahead(cap + 1)
 
 
 # ---------------------------------------------------------------------------

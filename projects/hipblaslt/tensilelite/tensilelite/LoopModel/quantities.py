@@ -1226,19 +1226,10 @@ def solution_dials(kernel, shape):
                 "VgprGroup%s=%d does not divide %s's %d-tile prefetch unit"
                 % (side, vg, side, unit))
 
-        role_extents = {
-            role: geometry.product(
-                extent for name, extent in role_modes
-                if name[:1] == role
-            )
-            for role in roles
-        }
-        cap_role = next(
-            (name[:1] for name, _extent in role_modes
-             if role_extents[name[:1]] > 1),
-            outer_role,
-        )
-        cap = max(1, role_extents.get(cap_role, 1) * split_unit * vg)
+        # THE PROLOGUE CAN WARM ONE TRIP, so the lead is at most the grouped units in it:
+        # every tile the operand walks, factor axes included, over the tiles one grouped unit
+        # holds. `_preload_cap` is this bound on the built theta.
+        cap = max(1, geometry.product(extent for _name, extent in varying) * vg // max(1, unit))
         plr_name = "PrefetchLocalRead" + side
         plr = value(plr_name)
         if plr == -1:
