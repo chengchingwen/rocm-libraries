@@ -130,7 +130,6 @@ The role helpers give the frame facts of a block:
 | --- | --- |
 | `steady_copy_count(prog)`, `drain_count(prog)` | The counts from the roles |
 | `chunk_index(prog, label)` | The global chunk coordinate of the block |
-| `relative_basis(prog, label)` | The basis of the `RelativePhase` deltas in the block |
 | `frame_contract_basis(prog, label)` | The block phase offset in the StinkyTofu frame |
 | `folded_frame_base(prog)` | The chunk base when the steady loop takes zero trips |
 | `reference_origin(prog, label)` | The absolute origin for timeline analyses |

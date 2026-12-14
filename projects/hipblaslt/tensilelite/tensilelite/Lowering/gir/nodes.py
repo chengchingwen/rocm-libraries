@@ -743,18 +743,6 @@ def chunk_index(prog, block) -> int:
     return 0
 
 
-def relative_basis(prog, block):
-    """Frame basis in which RelativePhase deltas in this block are stated."""
-    role = block.block_role
-    if role is None:
-        return None
-    if role.kind is BlockRoleKind.STEADY_COPY:
-        return int(role.index)
-    if role.kind is BlockRoleKind.DRAIN:
-        return -drain_count(prog) + int(role.index)
-    return None
-
-
 def folded_frame_base(prog, block) -> int:
     """Chunk base used when the steady loop takes zero trips."""
     if block.block_role.kind not in {
@@ -766,15 +754,12 @@ def folded_frame_base(prog, block) -> int:
 
 
 def reference_origin(prog, block) -> int:
-    """Absolute origin added to a RelativePhase delta for timeline analyses."""
-    if block.block_role.kind is BlockRoleKind.STEADY_COPY:
-        return chunk_index(prog, block)
-    basis = relative_basis(prog, block)
-    return (
-        chunk_index(prog, block)
-        if basis is None
-        else chunk_index(prog, block) - int(basis)
-    )
+    """Absolute origin added to a RelativePhase delta for timeline analyses.
+
+    A delta is stated from the chunk the block computes, a drain's as much as a copy's.
+    `frame_contract_basis` re-states it in StinkyTofu's frame, which is a different timeline.
+    """
+    return chunk_index(prog, block)
 
 
 def pin_steps(prog, kind, unit, hop=None):
