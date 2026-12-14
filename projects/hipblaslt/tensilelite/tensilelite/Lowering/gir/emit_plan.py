@@ -311,7 +311,10 @@ def _annotate_l3(prog, phase, actions) -> None:
         if act.kind == "gl2_prefetch":
             claimed.update(act.at.get("unit") or ())
     rest = (set(prog.meta.get("gl2_tensors") or ()) - claimed) if claimed else set()
-    seen_copy = seen_inc = seen_swap = seen_gl2 = False
+    seen_copy = seen_inc = seen_gl2 = False
+    # Units swapped since the shared write offset last advanced. Every descriptor rotates once
+    # per ring step, so a unit swapping again opens the next step and must advance it again.
+    step_units = set()
     for act in actions:
         at = act.at
         if steady and act.kind == "tensor_load" and not seen_copy:
@@ -322,9 +325,12 @@ def _annotate_l3(prog, phase, actions) -> None:
             seen_inc = True
         if act.kind == "swap" and at.get("hop") == "ds_load" and "gen_to" in at:
             at["swap_parity"] = int(at["gen_to"]) % 2
-        if act.kind == "swap" and at.get("hop") != "ds_load" and not seen_swap:
-            at["advance_write"] = True
-            seen_swap = True
+        if act.kind == "swap" and at.get("hop") != "ds_load":
+            unit = tuple(at.get("unit") or ())
+            if not step_units or unit in step_units:
+                at["advance_write"] = True
+                step_units = set()
+            step_units.add(unit)
         if act.kind == "gl2_prefetch":
             unit = tuple(at.get("unit") or ())
             if not unit:

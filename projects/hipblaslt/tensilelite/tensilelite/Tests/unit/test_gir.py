@@ -1008,7 +1008,7 @@ _WIDE_MI_FACTS = {
              'steady2': {'ds_load': 36, 'gr_inc': 2, 'swap': 4, 'tensor_load': 2, 'wmma': 160}},
         "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [3, 0, 0], 3: [4, 0, 0]},
         "plan":
-            {'prefetch_peel': [6, '9d5e29b56cd3'],
+            {'prefetch_peel': [6, '66c7cb7e521e'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [4, '383627f76652'],
              'end': [0, '4f53cda18c2b'],
@@ -1072,7 +1072,7 @@ _WIDE_MI_FACTS = {
              'steady': {'ds_load': 72, 'gr_inc': 2, 'swap': 6, 'tensor_load': 2, 'wmma': 160}},
         "generations": {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0]},
         "plan":
-            {'prefetch_peel': [6, 'ce3723237b99'],
+            {'prefetch_peel': [6, 'fe2952416356'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [4, '4a8720dd7f29'],
              'end': [0, '4f53cda18c2b'],
@@ -1133,7 +1133,7 @@ _WIDE_MI_FACTS = {
         "generations":
             {0: [2, 0, 1], 1: [2, 0, 1], 2: [2, 0, 1], 3: [2, 0, 1], 4: [3, 0, 0], 5: [4, 0, 0]},
         "plan":
-            {'prefetch_peel': [6, 'ce3723237b99'],
+            {'prefetch_peel': [6, 'fe2952416356'],
              'prefetch_skip': [1, '36af1e7852c0'],
              'prologue': [4, '4a8720dd7f29'],
              'end': [0, '4f53cda18c2b'],
@@ -1195,6 +1195,28 @@ def test_wide_mi_shape_derives_the_same_model_facts(name):
     assert set(facts) == set(expected)
     for key in expected:
         assert facts[key] == expected[key], key
+
+
+@pytest.mark.parametrize("name", sorted(_WIDE_MI_SHAPES))
+def test_every_ring_step_advances_the_shared_write_offset(name):
+    """A block that rotates a descriptor twice takes two ring steps, so it advances twice.
+
+    At three or more LDS buffers every descriptor's rotate reads the one shared write offset;
+    a second rotate of the same unit that does not advance it repeats the previous delta and
+    writes past the ring.
+    """
+    from collections import Counter
+
+    from tensilelite.Lowering.gir.emit_plan import plan_program
+
+    theta = adapter.params_to_theta(kernel_to_params(_wide_mi_kernel(**_WIDE_MI_SHAPES[name])))
+    for label, actions in plan_program(build_gir(theta)).items():
+        swaps = [a.at for a in actions if a.kind == "swap" and a.at.get("hop") != "ds_load"]
+        if not swaps:
+            continue
+        steps = max(Counter(tuple(at.get("unit") or ()) for at in swaps).values())
+        assert sum(bool(at.get("advance_write")) for at in swaps) == steps, label
+        assert swaps[0].get("advance_write"), label
 
 
 @pytest.mark.parametrize("vg,va,plr", [(1, 6, 4), (2, 12, 8)])
