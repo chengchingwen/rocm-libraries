@@ -2185,6 +2185,46 @@ def test_read_ahead_cap_is_the_units_one_trip_holds(outer_order, cap):
         read_ahead(cap + 1)
 
 
+@pytest.mark.parametrize("outer_order,cap", ((0, 4), (1, 4), (2, 2)))
+def test_solution_runs_a_stated_read_ahead_at_the_walks_bound(outer_order, cap):
+    # The yaml states PrefetchLocalReadB=4; Solution cuts it to what the walk holds BEFORE the
+    # LoopModel sees it, so the LoopModel is handed the lead the kernel gets.
+    from tensilelite.Components.LoopModel import Registers
+    from tensilelite.Components.LoopModel.Order import loopOrder as word
+    from tensilelite.SolutionStructs.Solution import Solution as _Sol, clampStatedPlrToWalk
+
+    def kernel(**over):
+        k = _kernel({**_mxf8(), "DepthU": 512}, _mi("fp8", (2, 1), (2, 2)),
+                    2, 1, word(1, outer_order, {"M": 2, "N": 1, "K": 2}), 0, 0, 2)
+        k.update(UseLoopModel=True, LoopIters=4, WmmaInnerOrder=1, WmmaOuterOrder=outer_order,
+                 WmmaFactorM=2, WmmaFactorN=1, WmmaFactorK=2, VectorWidthB=1,
+                 PrefetchLocalReadA=2, PrefetchLocalReadB=4, HalfPLR=0,
+                 ClusterLocalRead=1, ClusterLocalReadA=1, ClusterLocalReadB=0,
+                 VgprGroupA=1, VgprGroupB=1, VgprAllocA=8, VgprAllocB=5)
+        k.update(over)
+        return k
+
+    k = kernel()
+    clampStatedPlrToWalk(k)
+    assert k["PrefetchLocalReadB"] == min(4, cap)
+    _Sol.assignLoopModelRegisters(k, Registers.calculate(k))
+    assert k["PrefetchLocalReadB"] == min(4, cap)
+    assert k["VgprAllocB"] == 5          # a stated VgprAlloc is left as stated
+
+    # A request inside the bound is untouched, and so is an unstated one.
+    k = kernel(PrefetchLocalReadB=1)
+    clampStatedPlrToWalk(k)
+    assert k["PrefetchLocalReadB"] == 1
+    k = kernel(PrefetchLocalReadB=-1)
+    clampStatedPlrToWalk(k)
+    assert k["PrefetchLocalReadB"] == -1
+
+    # A HalfPLR operand keeps its stated pair and is judged by the LoopModel as before.
+    k = kernel(HalfPLR=2)
+    clampStatedPlrToWalk(k)
+    assert k["PrefetchLocalReadB"] == 4
+
+
 # ---------------------------------------------------------------------------
 # The ring rotation: a copy of the loop body starts every ring one PERIOD further
 # round, and a check that cannot see a group must say so rather than pass it.

@@ -1374,6 +1374,30 @@ def halfPlrRingCutByTheOtherOperand(state, printRejectionReason) -> bool:
   return False
 
 
+def clampStatedPlrToWalk(state) -> None:
+  halved = int(state.get("HalfPLR", 0) or 0)
+  stated = {}
+  for side, bit in (("A", 0x1), ("B", 0x2)):
+    value = state.get("PrefetchLocalRead" + side)
+    if value is not None and int(value) != -1 and not halved & bit:
+      stated[side] = int(value)
+  if not stated:
+    return
+  probe = dict(state)
+  probe["PrefetchLocalRead"] = 1 << 20
+  probe["PrefetchLocalReadA"] = probe["PrefetchLocalReadB"] = -1
+  try:
+    bound = Registers.calculate(probe)
+  except (RuntimeError, ValueError):
+    return  # the real call below reports whatever is wrong with the walk
+  if not bound:
+    return
+  for side, value in stated.items():
+    cap = bound["operands"][side][0]
+    if value > cap:
+      state["PrefetchLocalRead" + side] = cap
+
+
 def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
   """Apply Registers once LoopIters is known, then restore the scalar prefetch.
 
@@ -1395,6 +1419,7 @@ def deriveLoopModelDepthUParameters(state, printRejectionReason, asmCaps):
     # HalfPLR ring is spelled against can finally be read.
     if halfPlrRingCutByTheOtherOperand(state, printRejectionReason):
       return True
+    clampStatedPlrToWalk(state)
     Solution.assignLoopModelRegisters(state, Registers.calculate(state))
   except (RuntimeError, ValueError) as error:
     reject(state, printRejectionReason, str(error))
@@ -9423,7 +9448,8 @@ class Solution(collections.abc.Mapping):
         if state["LoopIters"] % (state["PrefetchLocalRead"]+1) != 0:
           reject(state, "dot2 kernel does not support LoopIters(%u) %% (PLR+1)(%u) != 0" % (state["LoopIters"], state["PrefetchLocalRead"]+1))
 
-    if (state["EnableMatrixInstruction"] and not state["ClusterLocalRead"] and state["PrefetchLocalRead"] == 2
+    if (not state.get("UseLoopModel", False)
+        and state["EnableMatrixInstruction"] and not state["ClusterLocalRead"] and state["PrefetchLocalRead"] == 2
         and state["LoopIters"] >= 4 and state["ProblemType"]["MacDataTypeA"].numBytes() < 4
         and state["ProblemType"]["MacDataTypeB"].numBytes() < 4):
       reject(state, printRejectionReason, "PrefetchLocalRead=2 with ClusterLocalRead=0 and numByte<4 does not support LoopIters>=4")
